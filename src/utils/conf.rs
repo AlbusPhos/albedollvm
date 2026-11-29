@@ -7,10 +7,10 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 // src/utils/conf.rs
-pub mod bytes_obfuscation;
 pub mod remove_leak;
 pub mod rust_remove_panic;
 pub mod rust_toolchain;
+pub mod slice_obfuscation;
 pub mod target_func;
 
 use std::env;
@@ -35,7 +35,7 @@ pub struct OllvmConfig {
     pub rust_remove_panic: rust_remove_panic::RustRemovePanicConfig,
     pub remove_leak: remove_leak::RemoveLeakConfig,
     pub target_func: target_func::TargetFuncConfig,
-    pub bytes_obfuscation: bytes_obfuscation::BytesObfuscationConfig,
+    pub slice_obfuscation: slice_obfuscation::SliceObfuscationConfig,
 }
 
 impl OllvmConfig {
@@ -44,7 +44,7 @@ impl OllvmConfig {
         cfg.remove_leak.finalize();
         cfg.target_func.finalize();
         cfg.rust_toolchain.finalize();
-        cfg.bytes_obfuscation.finalize();
+        cfg.slice_obfuscation.finalize();
         cfg
     }
 

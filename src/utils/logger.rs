@@ -17,7 +17,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 static LOGGER: Logger = Logger;
 static INIT: Once = Once::new();
 
-static COLOR_STDOUT: AtomicBool = AtomicBool::new(false);
 static COLOR_STDERR: AtomicBool = AtomicBool::new(false);
 
 struct Logger;
@@ -33,12 +32,7 @@ impl Log for Logger {
             return;
         }
 
-        let is_err = record.level() == Level::Error;
-        let use_color = if is_err {
-            COLOR_STDERR.load(Ordering::Relaxed)
-        } else {
-            COLOR_STDOUT.load(Ordering::Relaxed)
-        };
+        let use_color = COLOR_STDERR.load(Ordering::Relaxed);
 
         let prefix = match (record.level(), use_color) {
             (Level::Error, true) => "\x1b[1;31m[x]\x1b[0m", // RED + BOLD
@@ -51,17 +45,11 @@ impl Log for Logger {
             (Level::Debug | Level::Trace, false) => "[-]",
         };
 
-        if is_err {
-            let mut stderr = io::stderr().lock();
-            let _ = writeln!(stderr, "{} {}", prefix, record.args());
-        } else {
-            let mut stdout = io::stdout().lock();
-            let _ = writeln!(stdout, "{} {}", prefix, record.args());
-        }
+        let mut stderr = io::stderr().lock();
+        let _ = writeln!(stderr, "{} {}", prefix, record.args());
     }
 
     fn flush(&self) {
-        let _ = io::stdout().flush();
         let _ = io::stderr().flush();
     }
 }
@@ -90,7 +78,7 @@ fn resolve_log_level() -> LevelFilter {
     }
 }
 
-fn resolve_color_setting() -> (bool, bool) {
+fn resolve_color_setting() -> bool {
     if let Ok(val) = env::var("OLLVM_LOG_COLOR") {
         let s = val.trim();
         if s.eq_ignore_ascii_case("always")
@@ -98,29 +86,27 @@ fn resolve_color_setting() -> (bool, bool) {
             || s.eq_ignore_ascii_case("true")
             || s == "1"
         {
-            return (true, true);
+            return true;
         }
         if s.eq_ignore_ascii_case("never")
             || s.eq_ignore_ascii_case("none")
             || s.eq_ignore_ascii_case("false")
             || s == "0"
         {
-            return (false, false);
+            return false;
         }
     }
 
     if env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty()) {
-        return (false, false);
+        return false;
     }
 
-    (io::stdout().is_terminal(), io::stderr().is_terminal())
+    io::stderr().is_terminal()
 }
 
 pub fn init_logger() {
     INIT.call_once(|| {
-        let (color_out, color_err) = resolve_color_setting();
-        COLOR_STDOUT.store(color_out, Ordering::Relaxed);
-        COLOR_STDERR.store(color_err, Ordering::Relaxed);
+        COLOR_STDERR.store(resolve_color_setting(), Ordering::Relaxed);
 
         let level = resolve_log_level();
         let _ = log::set_logger(&LOGGER);

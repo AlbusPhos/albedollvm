@@ -12,7 +12,7 @@
 mod all_pass;
 mod utils;
 
-use crate::all_pass::{bytes_obfuscation, remove_leak, rust_remove_panic};
+use crate::all_pass::{remove_leak, rust_remove_panic, slice_obfuscation};
 use llvm_pass::*;
 
 export_llvm_plugin! {
@@ -30,8 +30,8 @@ export_llvm_plugin! {
                 mpm.add_global_dce();
                 true
             }
-            "bytes_obfuscation" | "bo" => {
-                mpm.add_pass(bytes_obfuscation::BytesObfuscationPass);
+            "slice_obfuscation" | "so" => {
+                mpm.add_pass(slice_obfuscation::SliceObfuscationPass);
                 true
             }
             _ => false,

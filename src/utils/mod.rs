@@ -7,6 +7,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 pub mod conf;
+pub(crate) mod ir_link;
 pub mod logger;
 mod predicates;
 pub(crate) mod rs2ir;

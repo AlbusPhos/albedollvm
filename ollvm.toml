@@ -44,14 +44,14 @@ other_pct = 0
 [target_func.pass4]
 other_pct = 100
 
-[bytes_obfuscation]
+[slice_obfuscation]
 enabled = true
 other_pct = 0
 
-[[bytes_obfuscation.rules]]
-name = "BoE2ESecret"
+[[slice_obfuscation.rules]]
+name = "SoE2ESecret"
 min_len = 24
 max_len = 256
-substrings = ["sk-live-bo-e2e-"]
-regex = 'sk-live-bo-e2e-[0-9a-f]{16}'
+substr = ["sk-live-so-e2e-"]
+regex = 'sk-live-so-e2e-[0-9a-f]{16}'
 level = 2

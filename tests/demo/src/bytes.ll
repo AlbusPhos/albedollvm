@@ -1,10 +1,10 @@
 ; ModuleID = 'bytes.ll'
 source_filename = "bytes.ll"
 
-; 1. 命中 substrings + regex 规则 (level = 3)，仅被指令引用 -> 应被替换并彻底删除
+; 1. 命中 substr + regex 规则 (level = 3)，仅被指令引用 -> 应被替换并彻底删除
 @secret_key = private unnamed_addr constant [29 x i8] c"sk-live-0123456789abcdef1234\00", align 1
 
-; 2. 命中 subbytesb64 规则 ("Bearer " -> "QmVhcmVyIA==", level = 2)，在 PHI 节点中被引用 -> 应被替换并彻底删除
+; 2. 命中 subb64 规则 ("Bearer " -> "QmVhcmVyIA==", level = 2)，在 PHI 节点中被引用 -> 应被替换并彻底删除
 @phi_secret_a = private unnamed_addr constant [25 x i8] c"Bearer phi-branch-alpha!\00", align 1
 @phi_secret_b = private unnamed_addr constant [25 x i8] c"Bearer phi-branch-bravo!\00", align 1
 

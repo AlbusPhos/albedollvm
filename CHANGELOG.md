@@ -12,23 +12,27 @@
 
 ## [Unreleased]
 
+---
+
+## [0.1.1-rc1] - 2026-11-29
+
 ### Added
 
-- 新增 `BytesObfuscation` Pass（配置名 `bytes_obfuscation`，短名 `bo`），基于规则匹配
-  LLVM IR 中的字节串常量，并调用 `obfstr2` 在编译期生成解密逻辑。
+- 新增 `SliceObfuscation` Pass（配置名 `slice_obfuscation`，短名 `so`），基于规则匹配
+  LLVM IR 中的常量数组，并调用 `obfstr2` 在编译期生成解密逻辑。
   - 支持三级混淆强度（`level = 1..=3`），规则可分别指定等级。
-  - 支持三种预筛方式（互斥）：UTF-8 子串 `substrings`、Base64 字节子串
-    `subbytesb64`、原始字节数组 `subbytesarr`；可叠加 `regex` 精确匹配。
+  - 支持三种预筛方式（互斥）：字符串子序列 `substr`、Base64 字节子序列
+    `subb64`、元素数组 `subarr`；可叠加 `regex` 精确匹配。
   - 支持 `exclude = true` 排除规则，以及 `other_pct` / `other_level` 对未命中规则的
-    字节串按概率抽样混淆。
-- 新增 `BytesObfuscation` 的两种解密驻留方式：
-  - **Lazy 静态堆模式**：解密函数签名为 `fn() -> *const u8`，使用 `OnceLock`
+    8-bit 常量数组按概率抽样混淆。
+- 新增 `SliceObfuscation` 的两种解密驻留方式：
+  - **Lazy 静态堆模式**：解密函数签名为 `fn() -> *const {ty}`，使用 `OnceLock`
     将结果驻留于静态堆缓冲区。
-  - **非 Lazy 栈模式**：解密函数签名为 `fn(out_buf: *mut u8, buf_len: usize) -> i32`，
+  - **非 Lazy 栈模式**：解密函数签名为 `fn(out_buf: *mut {ty}, buf_len: usize) -> i32`，
     在调用点所在函数入口分配栈缓冲区并解密；按单函数 `stack_budget`
     以“混淆等级 / 字节长度 / 引用次数”为优先级贪心分配预算。
-- 新增 `[bytes_obfuscation]` 配置段及 `[[bytes_obfuscation.rules]]` 规则数组
-  （支持单数别名 `[[bytes_obfuscation.rule]]`），支持 `stack_budget`、`other_pct`、
+- 新增 `[slice_obfuscation]` 配置段及 `[[slice_obfuscation.rules]]` 规则数组
+  （支持单数别名 `[[slice_obfuscation.rule]]`），支持 `stack_budget`、`other_pct`、
   `other_level` 等参数，并对长度区间、混淆等级、预筛方式和正则做启动期校验。
 - 新增 `rs2ir` 子系统，用于将 Rust 源码动态编译为 LLVM IR：
   - 按 `[rust_toolchain]` 调用 `cargo +<toolchain> rustc`，支持 `--target`
@@ -40,12 +44,15 @@
 - 新增 `[rust_toolchain]` 配置段，支持 `toolchain`、`target`、`target_dir`
   （别名 `build_dir`）、`allocator`、`talc_heap_size`（别名 `heap_size`）。
 - 新增 `base64` 与 `memchr` 依赖，分别用于规则字节串解码和 SIMD 子串/符号扫描。
-- 新增 `tests/test_bytes_obfuscation.rs` 与 `tests/demo/src/bytes.ll`，覆盖规则匹配、
+- 新增 `tests/test_slice_obfuscation.rs` 与 `tests/demo/src/bytes.ll`，覆盖规则匹配、
   排除规则、PHI 节点替换、共享常量保留、`other_pct` 抽样、Pass 禁用及 Cargo 端到端验证；
-  `tests/demo/atest` 增加 `--check-bo` 运行时自检。
+  `tests/demo/atest` 增加 `--check-so` 运行时自检。
 
 ### Changed
 
+- `so` Pass 的对外命名统一为 `slice_obfuscation` / `SliceObfuscation`：Pass 注册名、
+  配置段名、结构体名与源文件名保持一致，短名统一为 `so`（与 `rl` / `rp` 风格对齐）；
+  规则预筛键名统一为 `substr` / `subb64` / `subarr`，测试、示例配置与文档同步更新。
 - `RemoveLeak` 的规则编译与校验从 Pass 运行时迁移至配置 `finalize()` 阶段：
   统一处理空规则名、`min_len`、无效 `max_len`、空正则和正则编译失败等场景，
   并使用 `memchr::memmem::Finder` 预构建 SIMD 子串搜索器、预编译字节正则。
@@ -92,5 +99,6 @@
 
 ---
 
-[Unreleased]: https://github.com/AlbusPhos/albedollvm/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/AlbusPhos/albedollvm/compare/v0.1.1-rc1...HEAD
+[0.1.1-rc1]: https://github.com/AlbusPhos/albedollvm/compare/b8f54ae0c3b4c7c13a7ca7f3472062d72522da0a...v0.1.1-rc1
 [0.1.0]: https://github.com/AlbusPhos/albedollvm/commit/b8f54ae0c3b4c7c13a7ca7f3472062d72522da0a

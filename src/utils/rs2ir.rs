@@ -27,7 +27,7 @@ static C: AtomicUsize = AtomicUsize::new(0);
 /// 保护共享 `target_cache` 目录，防止并发 `cargo` 扫描与清理线程发生文件系统竞态
 static TARGET_CACHE_LOCK: Mutex<()> = Mutex::new(());
 
-const DEFAULT_DEP: &str = r#"obfstr2 = { version = "=0.5.3", features = ["force_heap"] }"#;
+const DEFAULT_DEP: &str = r#"obfstr2 = { version = "0.6", features = ["force_heap"] }"#;
 
 /// 根据工具链配置生成对应的 `Cargo.toml` 依赖项、`src/lib.rs` 头部代码及锁缓存标识
 fn build_allocator_parts(tc_cfg: &RustToolchainConfig) -> (String, String, &'static str) {
@@ -83,33 +83,80 @@ extern crate alloc;
     }
 }
 
-pub fn to_byte_literal(bytes: &[u8]) -> String {
-    let mut lit = String::with_capacity(bytes.len() * 2 + 3);
-    lit.push_str("b\"");
-    for &b in bytes {
-        for esc in std::ascii::escape_default(b) {
-            lit.push(esc as char);
+/// 支持多态数组混淆的基元位宽描述
+pub trait ObfElement: Copy + std::fmt::LowerHex {
+    const TYPE_NAME: &'static str;
+    const MACRO_PREFIX: &'static str;
+    const SYMBOL_TAG: &'static str;
+}
+
+impl ObfElement for u8 {
+    const TYPE_NAME: &'static str = "u8";
+    const MACRO_PREFIX: &'static str = "b";
+    const SYMBOL_TAG: &'static str = "bytes";
+}
+
+impl ObfElement for u16 {
+    const TYPE_NAME: &'static str = "u16";
+    const MACRO_PREFIX: &'static str = "w";
+    const SYMBOL_TAG: &'static str = "words";
+}
+
+impl ObfElement for u32 {
+    const TYPE_NAME: &'static str = "u32";
+    const MACRO_PREFIX: &'static str = "d";
+    const SYMBOL_TAG: &'static str = "dwords";
+}
+
+impl ObfElement for u64 {
+    const TYPE_NAME: &'static str = "u64";
+    const MACRO_PREFIX: &'static str = "q";
+    const SYMBOL_TAG: &'static str = "qwords";
+}
+
+impl ObfElement for u128 {
+    const TYPE_NAME: &'static str = "u128";
+    const MACRO_PREFIX: &'static str = "dq";
+    const SYMBOL_TAG: &'static str = "dqwords";
+}
+
+/// 将任意支持位宽的切片统一格式化为 `[0x..,0x..]` 数组字面量
+pub fn to_array_literal<T: std::fmt::LowerHex>(items: &[T]) -> String {
+    let mut lit = String::with_capacity(items.len() * 6 + 2);
+    lit.push('[');
+    for (i, item) in items.iter().enumerate() {
+        if i > 0 {
+            lit.push(',');
         }
+        let _ = write!(lit, "0x{item:x}");
     }
-    lit.push('"');
+    lit.push(']');
     lit
 }
 
-pub fn bytes2fn(bytes: &[u8], level: u8, lazy: bool) -> (String, String, bool) {
+/// 通用多态数组混淆函数生成器
+///
+/// - `lazy == true`: 生成 `extern "C" fn() -> *const T`，内部通过 `OnceLock` 缓存堆容器指针
+/// - `lazy == false`: 生成 `extern "C" fn(out_buf: *mut T, buf_len: usize) -> i32`，`buf_len` 为元素个数
+pub fn slice2fn<T: ObfElement>(items: &[T], level: u8, lazy: bool) -> (String, String, bool) {
     let c = C.fetch_add(1, Ordering::Relaxed);
-    let func = format!("_llvm_bytes_{c}_{}", random::<usize>());
-    let len = bytes.len();
-    let bytes_lit = to_byte_literal(bytes);
-    let mut code = String::with_capacity(386 + bytes_lit.len());
+    let tag = T::SYMBOL_TAG;
+    let ty = T::TYPE_NAME;
+    let macro_prefix = T::MACRO_PREFIX;
+    let func = format!("_llvm_{tag}_{c}_{}", random::<usize>());
+    let len = items.len();
+    let array_lit = to_array_literal(items);
+    let mut code = String::with_capacity(420 + array_lit.len());
+
     if lazy {
         let _ = write!(
             code,
             r#"
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn {func}() -> *const u8 {{
-    static S: obfstr2::lazy::OnceLock<obfstr2::types::buffer::HeapBuffer<u8, {len}>> =
+pub unsafe extern "C" fn {func}() -> *const {ty} {{
+    static S: obfstr2::lazy::OnceLock<obfstr2::types::buffer::HeapBuffer<{ty}, {len}>> =
         obfstr2::lazy::OnceLock::new();
-    S.call_once(|| obfstr2::b{level}!({bytes_lit})).as_ptr()
+    S.call_once(|| obfstr2::{macro_prefix}{level}!({array_lit})).as_ptr()
 }}
 "#
         );
@@ -118,13 +165,17 @@ pub unsafe extern "C" fn {func}() -> *const u8 {{
             code,
             r#"
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn {func}(out_buf: *mut u8, buf_len: usize) -> i32 {{
+pub unsafe extern "C" fn {func}(out_buf: *mut {ty}, buf_len: usize) -> i32 {{
     if out_buf.is_null() || buf_len < {len} {{
         return -1;
     }}
-    let tmp = obfstr2::b{level}!({bytes_lit});
+    let tmp = obfstr2::{macro_prefix}{level}!({array_lit});
     unsafe {{
-        core::ptr::copy_nonoverlapping(tmp.as_ptr(), out_buf, {len});
+        core::ptr::copy_nonoverlapping(
+            tmp.as_ptr().cast::<u8>(),
+            out_buf.cast::<u8>(),
+            {len} * core::mem::size_of::<{ty}>(),
+        );
     }}
     0
 }}
@@ -383,14 +434,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_to_byte_literal() {
-        assert_eq!(to_byte_literal(b"hello"), r#"b"hello""#);
-        assert_eq!(to_byte_literal(b"say \"hi\"\n"), r#"b"say \"hi\"\n""#);
-        assert_eq!(to_byte_literal(&[0x00, 0x01, 0xFF]), r#"b"\x00\x01\xff""#);
-        assert_eq!(to_byte_literal(b""), r#"b"""#);
-    }
-
-    #[test]
     fn test_is_unit_artifact() {
         let prefix = "ir_unit_100_1_99";
         assert!(is_unit_artifact("ir_unit_100_1_99", prefix));
@@ -402,7 +445,7 @@ mod tests {
 
     #[test]
     fn test_to_ir_end_to_end() {
-        let (fn_code, fn_name, _) = bytes2fn(b"secret_ke7y_12345\0", 1, true);
+        let (fn_code, fn_name, _) = slice2fn(b"secret_ke7y_12345\0", 1, true);
         let raw_fn = r#"
 #[inline(never)]
 #[unsafe(no_mangle)]
@@ -437,7 +480,7 @@ pub unsafe extern "C" fn straaa(out_buf: *mut u8, buf_len: usize) -> i32 {
             for i in 0..4 {
                 handles.push(s.spawn(move || {
                     let payload = format!("concurrent_secret_{i}\0");
-                    let (fn_code, fn_name, _) = bytes2fn(payload.as_bytes(), 1, i % 2 == 0);
+                    let (fn_code, fn_name, _) = slice2fn(payload.as_bytes(), 1, i % 2 == 0);
                     let ir = to_ir(&[fn_code.as_str()]).expect("并发生成 LLVM IR 应当成功");
                     assert!(
                         ir.contains(&fn_name),
@@ -449,5 +492,38 @@ pub unsafe extern "C" fn straaa(out_buf: *mut u8, buf_len: usize) -> i32 {
                 h.join().expect("工作线程不应发生 panic");
             }
         });
+    }
+
+    #[test]
+    fn test_to_array_literal() {
+        assert_eq!(to_array_literal::<u8>(&[]), "[]");
+        assert_eq!(to_array_literal(&[0x61u8, 0x62, 0xFF]), "[0x61,0x62,0xff]");
+        assert_eq!(to_array_literal(&[0x0041u16, 0x4E2D]), "[0x41,0x4e2d]");
+        assert_eq!(to_array_literal(&[0xDEAD_BEEFu32, 1]), "[0xdeadbeef,0x1]");
+        assert_eq!(
+            to_array_literal(&[0x0123_4567_89AB_CDEFu64]),
+            "[0x123456789abcdef]"
+        );
+        assert_eq!(
+            to_array_literal(&[0x0123_4567_89AB_CDEF_0123_4567_89AB_CDEFu128]),
+            "[0x123456789abcdef0123456789abcdef]"
+        );
+    }
+
+    #[test]
+    fn test_all_widths_to_ir() {
+        let units = [
+            slice2fn(&[0x41u8, 0x42, 0x43], 1, true),
+            slice2fn(&[0x0041u16, 0x0000, 0x4E2D], 1, false),
+            slice2fn(&[0xDEAD_BEEFu32, 0xCAFE_BABE], 1, true),
+            slice2fn(&[0x0123_4567_89AB_CDEFu64], 1, false),
+            slice2fn(&[0x0123_4567_89AB_CDEF_FEDC_BA98_7654_3210u128], 1, true),
+        ];
+
+        let fns: Vec<&str> = units.iter().map(|(code, _, _)| code.as_str()).collect();
+        let ir = to_ir(&fns).expect("全位宽转换函数应当成功编译为 LLVM IR");
+        for (_, fn_name, _) in &units {
+            assert!(ir.contains(fn_name), "生成的 IR 缺少符号 {fn_name}");
+        }
     }
 }

@@ -113,23 +113,23 @@ async fn check_control_flow() {
 }
 
 #[inline(never)]
-fn check_bo() {
-    let secret = black_box("Bearer sk-live-bo-e2e-0123456789abcdef");
-    assert_eq!(secret.len(), 38, "BytesObfuscation 破坏了字符串长度！");
+fn check_so() {
+    let secret = black_box("Bearer sk-live-so-e2e-0123456789abcdef");
+    assert_eq!(secret.len(), 38, "SliceObfuscation 破坏了字符串长度！");
     assert!(
         secret.starts_with("Bearer "),
-        "BytesObfuscation 运行时解密前缀错误！"
+        "SliceObfuscation 运行时解密前缀错误！"
     );
     assert!(
-        secret.ends_with("-bo-e2e-0123456789abcdef"),
-        "BytesObfuscation 运行时解密后缀错误！"
+        secret.ends_with("-so-e2e-0123456789abcdef"),
+        "SliceObfuscation 运行时解密后缀错误！"
     );
     assert_eq!(
         &secret.as_bytes()[7..15],
         b"sk-live-",
-        "BytesObfuscation 运行时解密核心内容错误！"
+        "SliceObfuscation 运行时解密核心内容错误！"
     );
-    println!("[OK] BytesObfuscation 运行时惰性解密自检通过: secret={secret}");
+    println!("[OK] SliceObfuscation 运行时惰性解密自检通过: secret={secret}");
 }
 
 #[tokio::main]
@@ -150,7 +150,7 @@ async fn main() {
         check_control_flow().await;
     }
 
-    if args.iter().any(|a| a == "--check-bo") {
-        check_bo();
+    if args.iter().any(|a| a == "--check-so") {
+        check_so();
     }
 }

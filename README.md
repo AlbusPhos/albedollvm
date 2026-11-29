@@ -37,9 +37,9 @@ Albedollvm 是一个以 `cdylib` 形式构建的 LLVM 树外 Pass 插件，通�
 
 | Pass（短名）              | 作用                                                             |
 |---------------------------|------------------------------------------------------------------|
-| `RemoveLeak` (`rl`)       | 清理字符串常量中的路径、密钥、panic / backtrace 提示与运行时指纹 |
-| `RustRemovePanic` (`rp`)  | 移除 Rust panic 函数体与直接调用点，按配置终止进程               |
-| `BytesObfuscation` (`bo`) | 按规则匹配并混淆字节串常量，运行时解密                           |
+| `RemoveLeak` (`rl`)        | 清理字符串常量中的路径、密钥、panic / backtrace 提示与运行时指纹 |
+| `RustRemovePanic` (`rp`)   | 移除 Rust panic 函数体与直接调用点，按配置终止进程               |
+| `SliceObfuscation` (`so`)  | 按规则匹配并混淆常量数组，运行时解密                             |
 
 
 ## 配置
@@ -99,16 +99,16 @@ other_pct = 0
 [target_func.pass4]
 other_pct = 100
 
-[bytes_obfuscation]
+[slice_obfuscation]
 enabled = true
 other_pct = 0
 
-[[bytes_obfuscation.rules]]
-name = "BoE2ESecret"
+[[slice_obfuscation.rules]]
+name = "SoE2ESecret"
 min_len = 24
 max_len = 256
-substrings = ["sk-live-bo-e2e-"]
-regex = 'sk-live-bo-e2e-[0-9a-f]{16}'
+substr = ["sk-live-so-e2e-"]
+regex = 'sk-live-so-e2e-[0-9a-f]{16}'
 level = 2
 ```
 
@@ -128,7 +128,7 @@ cargo test
 
 ```text
 ├── assets
-│   └── banner.svg
+│   └── banner.svg
 ├── Cargo.lock
 ├── Cargo.toml
 ├── CHANGELOG.md
@@ -136,40 +136,41 @@ cargo test
 ├── ollvm.toml
 ├── README.md
 ├── src
-│   ├── all_pass
-│   │   ├── bytes_obfuscation.rs
-│   │   ├── mod.rs
-│   │   ├── remove_leak.rs
-│   │   └── rust_remove_panic.rs
-│   ├── lib.rs
-│   └── utils
-│       ├── conf
-│       │   ├── bytes_obfuscation.rs
-│       │   ├── remove_leak.rs
-│       │   ├── rust_remove_panic.rs
-│       │   ├── rust_toolchain.rs
-│       │   └── target_func.rs
-│       ├── conf.rs
-│       ├── logger.rs
-│       ├── mod.rs
-│       ├── predicates.rs
-│       └── rs2ir.rs
+│   ├── all_pass
+│   │   ├── mod.rs
+│   │   ├── remove_leak.rs
+│   │   ├── rust_remove_panic.rs
+│   │   └── slice_obfuscation.rs
+│   ├── lib.rs
+│   └── utils
+│       ├── conf
+│       │   ├── remove_leak.rs
+│       │   ├── rust_remove_panic.rs
+│       │   ├── rust_toolchain.rs
+│       │   ├── slice_obfuscation.rs
+│       │   └── target_func.rs
+│       ├── conf.rs
+│       ├── ir_link.rs
+│       ├── logger.rs
+│       ├── mod.rs
+│       ├── predicates.rs
+│       └── rs2ir.rs
 └── tests
     ├── common
-    │   └── mod.rs
+    │   └── mod.rs
     ├── demo
-    │   ├── atest
-    │   │   ├── Cargo.lock
-    │   │   ├── Cargo.toml
-    │   │   └── src
-    │   │       └── main.rs
-    │   └── src
-    │       ├── bytes.ll
-    │       ├── leak.ll
-    │       └── panic.ll
-    ├── test_bytes_obfuscation.rs
+    │   ├── atest
+    │   │   ├── Cargo.lock
+    │   │   ├── Cargo.toml
+    │   │   └── src
+    │   │       └── main.rs
+    │   └── src
+    │       ├── bytes.ll
+    │       ├── leak.ll
+    │       └── panic.ll
     ├── test_remove_leak.rs
-    └── test_rust_remove_panic.rs
+    ├── test_rust_remove_panic.rs
+    └── test_slice_obfuscation.rs
 ```
 
 ## 许可证
