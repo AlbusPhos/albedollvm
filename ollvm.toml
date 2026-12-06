@@ -1,7 +1,7 @@
 [rust_toolchain]
 toolchain = "1.98.0"                # 仅版本或通道：如 1.98.0 / nightly-2026-04-02 / stable
 target = "x86_64-unknown-linux-gnu" # 可选，目标三元组：如 x86_64-unknown-linux-gnu / aarch64-apple-darwin
-target_dir = "/var/cache/albedollvm" # 必须是 POSIX、Windows 盘符或 UNC 绝对路径（别名 build_dir）
+target_dir = "/tmp/albedollvm" # 必须是 POSIX、Windows 盘符或 UNC 绝对路径（别名 build_dir）
 
 [rust_remove_panic]
 enabled = true
