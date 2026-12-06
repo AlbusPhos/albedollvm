@@ -14,37 +14,33 @@ use llvm_pass::inkwell::values::{
     ArrayValue, AsValueRef, BasicValue, BasicValueEnum, GlobalValue, InstructionValue,
 };
 use llvm_pass::llvm_sys::core::{
-    LLVMBuildAddrSpaceCast, LLVMBuildBitCast, LLVMBuildCallWithOperandBundles, LLVMBuildGEP2,
-    LLVMBuildInBoundsGEP2, LLVMBuildIntToPtr, LLVMBuildMemSet, LLVMBuildPtrToInt, LLVMConstInt,
-    LLVMConstIntGetZExtValue, LLVMCountIncoming, LLVMCreateBuilderInContext,
-    LLVMCreateOperandBundle, LLVMDeleteGlobal, LLVMDisposeBuilder, LLVMDisposeMessage,
-    LLVMDisposeOperandBundle, LLVMGetAggregateElement, LLVMGetAlignment, LLVMGetBasicBlockParent,
-    LLVMGetBasicBlockTerminator, LLVMGetCallSiteEnumAttribute, LLVMGetCalledValue,
-    LLVMGetConstOpcode, LLVMGetElementType, LLVMGetEntryBasicBlock, LLVMGetEnumAttributeAtIndex,
-    LLVMGetEnumAttributeKindForName, LLVMGetFirstBasicBlock, LLVMGetFirstInstruction,
-    LLVMGetFirstUse, LLVMGetGEPSourceElementType, LLVMGetIncomingBlock, LLVMGetIncomingValue,
-    LLVMGetInstructionOpcode, LLVMGetInstructionParent, LLVMGetIntTypeWidth, LLVMGetModuleContext,
-    LLVMGetNextBasicBlock, LLVMGetNextInstruction, LLVMGetNextUse, LLVMGetNumArgOperands,
-    LLVMGetNumOperands, LLVMGetNumSuccessors, LLVMGetOperand, LLVMGetPointerAddressSpace,
-    LLVMGetSuccessor, LLVMGetTypeKind, LLVMGetUser, LLVMGetValueName2, LLVMGlobalGetValueType,
-    LLVMInt8TypeInContext, LLVMIsAConstantDataArray, LLVMIsAConstantExpr, LLVMIsAConstantInt,
-    LLVMIsAFunction, LLVMIsAInstruction, LLVMIsATerminatorInst, LLVMIsInBounds,
-    LLVMPositionBuilderBefore, LLVMPrintValueToString, LLVMSetAlignment, LLVMSetOperand,
-    LLVMSetVolatile, LLVMTypeOf,
+    LLVMBuildMemSet, LLVMConstInt, LLVMConstIntGetZExtValue, LLVMCountIncoming,
+    LLVMCreateBuilderInContext, LLVMDeleteGlobal, LLVMDisposeBuilder, LLVMDisposeMessage,
+    LLVMGetAggregateElement, LLVMGetAlignment, LLVMGetBasicBlockParent,
+    LLVMGetCallSiteEnumAttribute, LLVMGetCalledValue, LLVMGetElementType, LLVMGetEntryBasicBlock,
+    LLVMGetEnumAttributeAtIndex, LLVMGetEnumAttributeKindForName, LLVMGetFirstInstruction,
+    LLVMGetFirstUse, LLVMGetIncomingValue, LLVMGetInstructionOpcode, LLVMGetInstructionParent,
+    LLVMGetIntTypeWidth, LLVMGetModuleContext, LLVMGetNextInstruction, LLVMGetNumArgOperands,
+    LLVMGetNumOperands, LLVMGetOperand, LLVMGetPointerAddressSpace, LLVMGetTypeKind,
+    LLVMGetValueName2, LLVMInt8TypeInContext, LLVMIsAConstantDataArray, LLVMIsAConstantInt,
+    LLVMIsAFunction, LLVMIsAInstruction, LLVMIsATerminatorInst, LLVMPositionBuilderBefore,
+    LLVMPrintValueToString, LLVMSetAlignment, LLVMSetOperand, LLVMSetVolatile, LLVMTypeOf,
 };
-use llvm_pass::llvm_sys::prelude::{
-    LLVMBasicBlockRef, LLVMBuilderRef, LLVMContextRef, LLVMOperandBundleRef, LLVMValueRef,
-};
+use llvm_pass::llvm_sys::prelude::{LLVMBasicBlockRef, LLVMContextRef, LLVMValueRef};
 use llvm_pass::llvm_sys::{LLVMAttributeIndex, LLVMOpcode, LLVMTypeKind};
 use llvm_pass::{ModulePass, ModuleRef, PreservedAnalyses};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::utils::conf::CONFIG;
+use crate::utils::ir_rewrite::{
+    FuncletCache, build_funclet_call, for_each_user, get_or_build_funclet_map,
+    get_phi_incoming_terminator, is_non_insertable_eh_opcode, peel_constant_expr_users,
+    replace_instruction_operand,
+};
 use crate::utils::{ir_link, rs2ir};
 use crate::*;
 
 const PASS_NAME: &str = "SliceObfuscation";
-const MAX_CONST_EXPR_DEPTH: usize = 8;
 const MAX_GEP_ESCAPE_DEPTH: usize = 8;
 
 struct Candidate<'ctx> {
@@ -70,29 +66,12 @@ struct Candidate<'ctx> {
 #[inline]
 fn is_internal_or_generated_global(name: &str) -> bool {
     name.starts_with("llvm.")
+        || name.starts_with("_llvm_resolve_")
         || name.starts_with("_llvm_bytes_")
         || name.starts_with("_llvm_words_")
         || name.starts_with("_llvm_dwords_")
         || name.starts_with("_llvm_qwords_")
         || name.starts_with("_llvm_dqwords_")
-}
-
-/// 安全遍历 `LLVMValueRef` 的所有 User（允许在回调中就地修改操作数）
-unsafe fn for_each_user<F>(val: LLVMValueRef, mut f: F)
-where
-    F: FnMut(LLVMValueRef),
-{
-    unsafe {
-        let mut use_ref = LLVMGetFirstUse(val);
-        while !use_ref.is_null() {
-            let next_use = LLVMGetNextUse(use_ref);
-            let user = LLVMGetUser(use_ref);
-            if !user.is_null() {
-                f(user);
-            }
-            use_ref = next_use;
-        }
-    }
 }
 
 /// 解析 128-bit `ConstantInt`（兼容无符号十进制与补码负数字符串输出）
@@ -205,279 +184,6 @@ fn generate_decrypt_fn(
     }
 }
 
-/// 获取 PHI 节点前驱基本块的可插桩终结符（排除空块与 `catchswitch`）
-#[inline]
-unsafe fn get_phi_incoming_terminator(
-    phi_inst: LLVMValueRef,
-    incoming_idx: c_uint,
-) -> Option<(LLVMBasicBlockRef, LLVMValueRef)> {
-    unsafe {
-        let incoming_bb = LLVMGetIncomingBlock(phi_inst, incoming_idx);
-        if incoming_bb.is_null() {
-            return None;
-        }
-        let terminator = LLVMGetBasicBlockTerminator(incoming_bb);
-        if terminator.is_null()
-            || LLVMGetInstructionOpcode(terminator) == LLVMOpcode::LLVMCatchSwitch
-        {
-            return None;
-        }
-        Some((incoming_bb, terminator))
-    }
-}
-
-/// 将指令中等于 `old_val` 的操作数全部替换为 `new_val`，返回替换次数
-#[inline]
-unsafe fn replace_instruction_operand(
-    inst: LLVMValueRef,
-    old_val: LLVMValueRef,
-    new_val: LLVMValueRef,
-) -> usize {
-    let mut replaced = 0usize;
-    unsafe {
-        let num_ops = LLVMGetNumOperands(inst);
-        for idx in 0..num_ops {
-            let idx = idx as c_uint;
-            if LLVMGetOperand(inst, idx) == old_val {
-                LLVMSetOperand(inst, idx, new_val);
-                replaced += 1;
-            }
-        }
-    }
-    replaced
-}
-
-/// 判断指令是否属于不允许在其前方插入普通计算/调用的 EH 指令
-fn is_non_insertable_eh_opcode(opcode: LLVMOpcode) -> bool {
-    matches!(
-        opcode,
-        LLVMOpcode::LLVMLandingPad
-            | LLVMOpcode::LLVMCatchPad
-            | LLVMOpcode::LLVMCleanupPad
-            | LLVMOpcode::LLVMCatchSwitch
-    )
-}
-
-/// 获取基本块首条非 PHI 的 WinEH Pad 指令（catchpad / cleanuppad）
-unsafe fn get_block_eh_pad(bb: LLVMBasicBlockRef) -> Option<LLVMValueRef> {
-    unsafe {
-        let mut first = LLVMGetFirstInstruction(bb);
-        while !first.is_null() && LLVMGetInstructionOpcode(first) == LLVMOpcode::LLVMPHI {
-            first = LLVMGetNextInstruction(first);
-        }
-        if !first.is_null()
-            && matches!(
-                LLVMGetInstructionOpcode(first),
-                LLVMOpcode::LLVMCatchPad | LLVMOpcode::LLVMCleanupPad
-            )
-        {
-            Some(first)
-        } else {
-            None
-        }
-    }
-}
-
-/// 检查常量表达式是否直接或间接引用了目标全局常量
-unsafe fn const_expr_uses_target(expr: LLVMValueRef, target: LLVMValueRef, depth: usize) -> bool {
-    if expr.is_null() || depth > MAX_CONST_EXPR_DEPTH {
-        return false;
-    }
-    if expr == target {
-        return true;
-    }
-    unsafe {
-        if LLVMIsAConstantExpr(expr).is_null() {
-            return false;
-        }
-        let num_ops = LLVMGetNumOperands(expr);
-        for i in 0..num_ops {
-            let op = LLVMGetOperand(expr, i as c_uint);
-            if op == target || const_expr_uses_target(op, target, depth + 1) {
-                return true;
-            }
-        }
-        false
-    }
-}
-
-/// 在指定 builder 位置将依赖目标常量的 ConstantExpr 展开为等价的普通 LLVM 指令
-unsafe fn materialize_const_expr(
-    raw_builder: LLVMBuilderRef,
-    expr: LLVMValueRef,
-    target: LLVMValueRef,
-    depth: usize,
-) -> Option<LLVMValueRef> {
-    if expr.is_null() || depth > MAX_CONST_EXPR_DEPTH {
-        return None;
-    }
-    unsafe {
-        if LLVMIsAConstantExpr(expr).is_null() {
-            return Some(expr);
-        }
-        let num_ops = LLVMGetNumOperands(expr);
-        let mut materialized_ops = Vec::with_capacity(num_ops as usize);
-        for i in 0..num_ops {
-            let op = LLVMGetOperand(expr, i as c_uint);
-            if const_expr_uses_target(op, target, 0) {
-                let sub = materialize_const_expr(raw_builder, op, target, depth + 1)?;
-                materialized_ops.push(sub);
-            } else {
-                materialized_ops.push(op);
-            }
-        }
-
-        let dest_ty = LLVMTypeOf(expr);
-        let empty_name = b"\0".as_ptr() as *const c_char;
-        let inst = match LLVMGetConstOpcode(expr) {
-            LLVMOpcode::LLVMGetElementPtr => {
-                if materialized_ops.is_empty() {
-                    return None;
-                }
-                let src_ty = LLVMGetGEPSourceElementType(expr);
-                let ptr_op = materialized_ops[0];
-                let mut indices = materialized_ops[1..].to_vec();
-                if LLVMIsInBounds(expr) != 0 {
-                    LLVMBuildInBoundsGEP2(
-                        raw_builder,
-                        src_ty,
-                        ptr_op,
-                        indices.as_mut_ptr(),
-                        indices.len() as c_uint,
-                        empty_name,
-                    )
-                } else {
-                    LLVMBuildGEP2(
-                        raw_builder,
-                        src_ty,
-                        ptr_op,
-                        indices.as_mut_ptr(),
-                        indices.len() as c_uint,
-                        empty_name,
-                    )
-                }
-            }
-            LLVMOpcode::LLVMBitCast => {
-                LLVMBuildBitCast(raw_builder, *materialized_ops.first()?, dest_ty, empty_name)
-            }
-            LLVMOpcode::LLVMPtrToInt => {
-                LLVMBuildPtrToInt(raw_builder, *materialized_ops.first()?, dest_ty, empty_name)
-            }
-            LLVMOpcode::LLVMIntToPtr => {
-                LLVMBuildIntToPtr(raw_builder, *materialized_ops.first()?, dest_ty, empty_name)
-            }
-            LLVMOpcode::LLVMAddrSpaceCast => {
-                LLVMBuildAddrSpaceCast(raw_builder, *materialized_ops.first()?, dest_ty, empty_name)
-            }
-            _ => return None,
-        };
-
-        if inst.is_null() { None } else { Some(inst) }
-    }
-}
-
-/// 预处理展开引用目标全局常量的 ConstantExpr（如 GEP 子切片、bitcast），使其暴露为直接指令引用
-unsafe fn peel_constant_expr_users(ctx_ref: LLVMContextRef, global_ref: LLVMValueRef) {
-    unsafe {
-        let mut const_exprs = Vec::new();
-        let mut seen_exprs = FxHashSet::default();
-        let mut worklist = vec![(global_ref, 0usize)];
-
-        while let Some((val, depth)) = worklist.pop() {
-            if depth >= MAX_CONST_EXPR_DEPTH {
-                continue;
-            }
-            for_each_user(val, |user| {
-                if !LLVMIsAConstantExpr(user).is_null() && seen_exprs.insert(user as usize) {
-                    const_exprs.push(user);
-                    worklist.push((user, depth + 1));
-                }
-            });
-        }
-
-        if const_exprs.is_empty() {
-            return;
-        }
-
-        let mut target_insts = Vec::new();
-        let mut seen_insts = FxHashSet::default();
-        for &ce in &const_exprs {
-            for_each_user(ce, |user| {
-                if !LLVMIsAInstruction(user).is_null() && seen_insts.insert(user as usize) {
-                    target_insts.push(user);
-                }
-            });
-        }
-
-        if target_insts.is_empty() {
-            return;
-        }
-
-        let raw_builder = LLVMCreateBuilderInContext(ctx_ref);
-        if raw_builder.is_null() {
-            return;
-        }
-
-        for inst in target_insts {
-            let opcode = LLVMGetInstructionOpcode(inst);
-            if opcode == LLVMOpcode::LLVMPHI {
-                let incoming_count = LLVMCountIncoming(inst);
-                let mut edge_cache: FxHashMap<(usize, usize), LLVMValueRef> = FxHashMap::default();
-                for idx in 0..incoming_count {
-                    let in_val = LLVMGetIncomingValue(inst, idx);
-                    if !seen_exprs.contains(&(in_val as usize)) {
-                        continue;
-                    }
-                    let Some((incoming_bb, terminator)) = get_phi_incoming_terminator(inst, idx)
-                    else {
-                        continue;
-                    };
-                    let cache_key = (incoming_bb as usize, in_val as usize);
-                    let replacement = if let Some(&cached) = edge_cache.get(&cache_key) {
-                        cached
-                    } else {
-                        LLVMPositionBuilderBefore(raw_builder, terminator);
-                        let Some(mat) = materialize_const_expr(raw_builder, in_val, global_ref, 0)
-                        else {
-                            continue;
-                        };
-                        edge_cache.insert(cache_key, mat);
-                        mat
-                    };
-                    LLVMSetOperand(inst, idx, replacement);
-                }
-            } else {
-                if is_non_insertable_eh_opcode(opcode) {
-                    continue;
-                }
-                let num_ops = LLVMGetNumOperands(inst);
-                let mut op_cache: FxHashMap<usize, LLVMValueRef> = FxHashMap::default();
-                for idx in 0..num_ops {
-                    let idx = idx as c_uint;
-                    let op = LLVMGetOperand(inst, idx);
-                    if !seen_exprs.contains(&(op as usize)) {
-                        continue;
-                    }
-                    let replacement = if let Some(&cached) = op_cache.get(&(op as usize)) {
-                        cached
-                    } else {
-                        LLVMPositionBuilderBefore(raw_builder, inst);
-                        let Some(mat) = materialize_const_expr(raw_builder, op, global_ref, 0)
-                        else {
-                            continue;
-                        };
-                        op_cache.insert(op as usize, mat);
-                        mat
-                    };
-                    LLVMSetOperand(inst, idx, replacement);
-                }
-            }
-        }
-
-        LLVMDisposeBuilder(raw_builder);
-    }
-}
-
 /// 收集全局常量的所有指令级 User（去重），并判断是否全部为直接指令引用
 fn collect_instruction_users(global_ref: LLVMValueRef) -> (Vec<LLVMValueRef>, bool) {
     let mut inst_users = Vec::new();
@@ -530,70 +236,10 @@ unsafe fn compute_required_alignment(
     max_align
 }
 
-/// 构建函数内基本块到所属 MSVC WinEH funclet pad（catchpad / cleanuppad）的映射表
-unsafe fn build_funclet_pad_map(
-    function: LLVMValueRef,
-) -> FxHashMap<LLVMBasicBlockRef, LLVMValueRef> {
-    let mut block_to_pad: FxHashMap<LLVMBasicBlockRef, LLVMValueRef> = FxHashMap::default();
-    if function.is_null() {
-        return block_to_pad;
-    }
-    unsafe {
-        let mut worklist: Vec<(LLVMBasicBlockRef, LLVMValueRef)> = Vec::new();
-        let mut bb = LLVMGetFirstBasicBlock(function);
-        while !bb.is_null() {
-            if let Some(pad_inst) = get_block_eh_pad(bb) {
-                block_to_pad.insert(bb, pad_inst);
-                worklist.push((bb, pad_inst));
-            }
-            bb = LLVMGetNextBasicBlock(bb);
-        }
-
-        if worklist.is_empty() {
-            return block_to_pad;
-        }
-
-        while let Some((current, pad_inst)) = worklist.pop() {
-            let terminator = LLVMGetBasicBlockTerminator(current);
-            if terminator.is_null() {
-                continue;
-            }
-            if matches!(
-                LLVMGetInstructionOpcode(terminator),
-                LLVMOpcode::LLVMCatchRet | LLVMOpcode::LLVMCleanupRet
-            ) {
-                continue;
-            }
-            for i in 0..LLVMGetNumSuccessors(terminator) {
-                let successor = LLVMGetSuccessor(terminator, i);
-                if successor.is_null()
-                    || block_to_pad.contains_key(&successor)
-                    || get_block_eh_pad(successor).is_some()
-                {
-                    continue;
-                }
-                block_to_pad.insert(successor, pad_inst);
-                worklist.push((successor, pad_inst));
-            }
-        }
-    }
-    block_to_pad
-}
-
-/// 获取函数的 WinEH funclet 映射（带按函数缓存）
-unsafe fn get_or_build_funclet_map(
-    cache: &mut FxHashMap<LLVMValueRef, FxHashMap<LLVMBasicBlockRef, LLVMValueRef>>,
-    function: LLVMValueRef,
-) -> &FxHashMap<LLVMBasicBlockRef, LLVMValueRef> {
-    cache
-        .entry(function)
-        .or_insert_with(|| unsafe { build_funclet_pad_map(function) })
-}
-
 /// 判断指令是否位于 MSVC WinEH funclet 内
 unsafe fn instruction_in_funclet_region(
     inst: LLVMValueRef,
-    funclet_cache: &mut FxHashMap<LLVMValueRef, FxHashMap<LLVMBasicBlockRef, LLVMValueRef>>,
+    funclet_cache: &mut FuncletCache,
 ) -> bool {
     unsafe {
         let block = LLVMGetInstructionParent(inst);
@@ -687,7 +333,7 @@ unsafe fn is_call_safe_for_stack_decryption(
 unsafe fn is_user_safe_for_stack_decryption(
     user: LLVMValueRef,
     ptr_val: LLVMValueRef,
-    funclet_cache: &mut FxHashMap<LLVMValueRef, FxHashMap<LLVMBasicBlockRef, LLVMValueRef>>,
+    funclet_cache: &mut FuncletCache,
     visited: &mut FxHashSet<usize>,
     depth: usize,
 ) -> bool {
@@ -743,7 +389,7 @@ fn is_eligible_for_stack_budget(
     all_direct_inst: bool,
     inst_users: &[LLVMValueRef],
     global_ref: LLVMValueRef,
-    funclet_cache: &mut FxHashMap<LLVMValueRef, FxHashMap<LLVMBasicBlockRef, LLVMValueRef>>,
+    funclet_cache: &mut FuncletCache,
 ) -> bool {
     if !all_direct_inst || bytes_len == 0 || bytes_len > stack_budget || inst_users.is_empty() {
         return false;
@@ -777,79 +423,6 @@ unsafe fn position_builder_at_entry_alloca(
         let target_inst = InstructionValue::new(inst);
         builder.position_before(&target_inst);
         true
-    }
-}
-
-/// 在指定指令前构建无参解密函数调用，若处于 MSVC WinEH funclet 内则自动附带 `"funclet"` operand bundle
-unsafe fn build_lazy_decrypt_call(
-    ctx_ref: LLVMContextRef,
-    decrypt_fn_ref: LLVMValueRef,
-    insert_before_inst: LLVMValueRef,
-    insert_bb: LLVMBasicBlockRef,
-    funclet_cache: &mut FxHashMap<LLVMValueRef, FxHashMap<LLVMBasicBlockRef, LLVMValueRef>>,
-) -> Option<LLVMValueRef> {
-    unsafe {
-        let parent_fn = LLVMGetBasicBlockParent(insert_bb);
-        let pad_opt = if !parent_fn.is_null() {
-            get_or_build_funclet_map(funclet_cache, parent_fn)
-                .get(&insert_bb)
-                .copied()
-        } else {
-            None
-        };
-
-        let raw_builder = LLVMCreateBuilderInContext(ctx_ref);
-        if raw_builder.is_null() {
-            return None;
-        }
-        LLVMPositionBuilderBefore(raw_builder, insert_before_inst);
-
-        let fn_ty = LLVMGlobalGetValueType(decrypt_fn_ref);
-        let call_name = b"obf_arr\0".as_ptr() as *const c_char;
-        let call_ref = if let Some(mut pad_inst) = pad_opt {
-            let tag = b"funclet";
-            let bundle = LLVMCreateOperandBundle(
-                tag.as_ptr() as *const c_char,
-                tag.len(),
-                &mut pad_inst as *mut LLVMValueRef,
-                1,
-            );
-            if bundle.is_null() {
-                LLVMDisposeBuilder(raw_builder);
-                return None;
-            }
-            let mut bundles: [LLVMOperandBundleRef; 1] = [bundle];
-            let res = LLVMBuildCallWithOperandBundles(
-                raw_builder,
-                fn_ty,
-                decrypt_fn_ref,
-                std::ptr::null_mut(),
-                0,
-                bundles.as_mut_ptr(),
-                1,
-                call_name,
-            );
-            LLVMDisposeOperandBundle(bundle);
-            res
-        } else {
-            LLVMBuildCallWithOperandBundles(
-                raw_builder,
-                fn_ty,
-                decrypt_fn_ref,
-                std::ptr::null_mut(),
-                0,
-                std::ptr::null_mut(),
-                0,
-                call_name,
-            )
-        };
-
-        LLVMDisposeBuilder(raw_builder);
-        if call_ref.is_null() {
-            None
-        } else {
-            Some(call_ref)
-        }
     }
 }
 
@@ -962,8 +535,7 @@ impl ModulePass for SliceObfuscationPass {
         }
 
         // ==================== 阶段 1：Def-Use 收集、对齐分析与栈安全初筛 ====================
-        let mut funclet_cache: FxHashMap<LLVMValueRef, FxHashMap<LLVMBasicBlockRef, LLVMValueRef>> =
-            FxHashMap::default();
+        let mut funclet_cache = FuncletCache::default();
         let mut candidates = Vec::with_capacity(raw_globals.len());
 
         for (global, name, bytes, bit_width, level) in raw_globals {
@@ -1220,12 +792,13 @@ impl ModulePass for SliceObfuscationPass {
                                     if let Some(&cached) = phi_bb_cache.get(&incoming_bb) {
                                         cached
                                     } else {
-                                        let Some(call_ref) = build_lazy_decrypt_call(
+                                        let Some(call_ref) = build_funclet_call(
                                             ctx_ref,
                                             decrypt_fn_ref,
                                             terminator,
                                             incoming_bb,
                                             &mut funclet_cache,
+                                            c"obf_arr",
                                         ) else {
                                             continue;
                                         };
@@ -1243,12 +816,13 @@ impl ModulePass for SliceObfuscationPass {
                             if parent_bb.is_null() {
                                 continue;
                             }
-                            let Some(call_val_ref) = build_lazy_decrypt_call(
+                            let Some(call_val_ref) = build_funclet_call(
                                 ctx_ref,
                                 decrypt_fn_ref,
                                 user,
                                 parent_bb,
                                 &mut funclet_cache,
+                                c"obf_arr",
                             ) else {
                                 continue;
                             };

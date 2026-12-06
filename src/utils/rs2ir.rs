@@ -27,7 +27,11 @@ static C: AtomicUsize = AtomicUsize::new(0);
 /// 保护共享 `target_cache` 目录，防止并发 `cargo` 扫描与清理线程发生文件系统竞态
 static TARGET_CACHE_LOCK: Mutex<()> = Mutex::new(());
 
-const DEFAULT_DEP: &str = r#"obfstr2 = { version = "0.6", features = ["force_heap"] }"#;
+const DEFAULT_DEP: &str = r#"
+obfstr2 = { version = "0.7", features = ["force_heap"] }
+obfstr = "0.4.6"
+lib-unknown = { version = "0.7", }
+"#;
 
 /// 根据工具链配置生成对应的 `Cargo.toml` 依赖项、`src/lib.rs` 头部代码及锁缓存标识
 fn build_allocator_parts(tc_cfg: &RustToolchainConfig) -> (String, String, &'static str) {
@@ -88,36 +92,68 @@ pub trait ObfElement: Copy + std::fmt::LowerHex {
     const TYPE_NAME: &'static str;
     const MACRO_PREFIX: &'static str;
     const SYMBOL_TAG: &'static str;
+
+    /// 将元素追加为 `obfstr::obfbytes!` 所需的小端字节
+    fn append_le_bytes(self, out: &mut Vec<u8>);
 }
 
 impl ObfElement for u8 {
     const TYPE_NAME: &'static str = "u8";
     const MACRO_PREFIX: &'static str = "b";
     const SYMBOL_TAG: &'static str = "bytes";
+
+    fn append_le_bytes(self, out: &mut Vec<u8>) {
+        out.push(self);
+    }
 }
 
 impl ObfElement for u16 {
     const TYPE_NAME: &'static str = "u16";
     const MACRO_PREFIX: &'static str = "w";
     const SYMBOL_TAG: &'static str = "words";
+
+    fn append_le_bytes(self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.to_le_bytes());
+    }
 }
 
 impl ObfElement for u32 {
     const TYPE_NAME: &'static str = "u32";
     const MACRO_PREFIX: &'static str = "d";
     const SYMBOL_TAG: &'static str = "dwords";
+
+    fn append_le_bytes(self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.to_le_bytes());
+    }
 }
 
 impl ObfElement for u64 {
     const TYPE_NAME: &'static str = "u64";
     const MACRO_PREFIX: &'static str = "q";
     const SYMBOL_TAG: &'static str = "qwords";
+
+    fn append_le_bytes(self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.to_le_bytes());
+    }
 }
 
 impl ObfElement for u128 {
     const TYPE_NAME: &'static str = "u128";
     const MACRO_PREFIX: &'static str = "dq";
     const SYMBOL_TAG: &'static str = "dqwords";
+
+    fn append_le_bytes(self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.to_le_bytes());
+    }
+}
+
+/// 将任意支持位宽的切片统一格式化为 `obfstr::obfbytes!` 所需的小端 `&[u8]` 字面量
+fn to_le_byte_literal<T: ObfElement>(items: &[T]) -> String {
+    let mut bytes = Vec::with_capacity(items.len() * 16);
+    for item in items {
+        item.append_le_bytes(&mut bytes);
+    }
+    to_array_literal(&bytes)
 }
 
 /// 将任意支持位宽的切片统一格式化为 `[0x..,0x..]` 数组字面量
@@ -136,22 +172,85 @@ pub fn to_array_literal<T: std::fmt::LowerHex>(items: &[T]) -> String {
 
 /// 通用多态数组混淆函数生成器
 ///
-/// - `lazy == true`: 生成 `extern "C" fn() -> *const T`，内部通过 `OnceLock` 缓存堆容器指针
-/// - `lazy == false`: 生成 `extern "C" fn(out_buf: *mut T, buf_len: usize) -> i32`，`buf_len` 为元素个数
+/// - `level == 0`: 使用传统 `obfstr::obfbytes!`；宽元素先转为小端字节，解密后再恢复为目标类型。
+/// - `level == 1..=3`: 使用对应档位的 `obfstr2` 宽元素宏。
+/// - `lazy == true`: 生成 `extern "C" fn() -> *const T`，内部通过 `OnceLock` 缓存堆容器指针。
+/// - `lazy == false`: 生成 `extern "C" fn(out_buf: *mut T, buf_len: usize) -> i32`，`buf_len` 为元素个数。
 pub fn slice2fn<T: ObfElement>(items: &[T], level: u8, lazy: bool) -> (String, String, bool) {
     let c = C.fetch_add(1, Ordering::Relaxed);
     let tag = T::SYMBOL_TAG;
     let ty = T::TYPE_NAME;
-    let macro_prefix = T::MACRO_PREFIX;
     let func = format!("_llvm_{tag}_{c}_{}", random::<usize>());
     let len = items.len();
-    let array_lit = to_array_literal(items);
-    let mut code = String::with_capacity(420 + array_lit.len());
+    let mut code = String::with_capacity(720 + items.len() * 8);
 
-    if lazy {
-        let _ = write!(
-            code,
-            r#"
+    if level == 0 {
+        let byte_lit = to_le_byte_literal(items);
+        if lazy {
+            let aligned = format!("__Obfstr0Aligned_{func}");
+            let _ = write!(
+                code,
+                r#"
+#[repr(C, align(16))]
+struct {aligned} {{
+    data: [{ty}; {len}],
+}}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn {func}() -> *const {ty} {{
+    static S: obfstr2::lazy::OnceLock<alloc::boxed::Box<{aligned}>> =
+        obfstr2::lazy::OnceLock::new();
+    S.call_once(|| {{
+        obfstr::obfbytes!(let raw = &{byte_lit};);
+        let mut data = [{ty}::default(); {len}];
+        let mut src = raw.chunks_exact(core::mem::size_of::<{ty}>());
+        for item in &mut data {{
+            let Some(chunk) = src.next() else {{
+                return alloc::boxed::Box::new({aligned} {{ data }});
+            }};
+            let Ok(bytes) = <[u8; core::mem::size_of::<{ty}>()]>::try_from(chunk) else {{
+                return alloc::boxed::Box::new({aligned} {{ data }});
+            }};
+            *item = {ty}::from_le_bytes(bytes);
+        }}
+        alloc::boxed::Box::new({aligned} {{ data }})
+    }}).data.as_ptr()
+}}
+"#
+            );
+        } else {
+            let _ = write!(
+                code,
+                r#"
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn {func}(out_buf: *mut {ty}, buf_len: usize) -> i32 {{
+    if out_buf.is_null() || buf_len < {len} {{
+        return -1;
+    }}
+    obfstr::obfbytes!(let raw = &{byte_lit};);
+    let mut src = raw.chunks_exact(core::mem::size_of::<{ty}>());
+    unsafe {{
+        for idx in 0..{len} {{
+            let Some(chunk) = src.next() else {{
+                return -1;
+            }};
+            let Ok(bytes) = <[u8; core::mem::size_of::<{ty}>()]>::try_from(chunk) else {{
+                return -1;
+            }};
+            out_buf.add(idx).write({ty}::from_le_bytes(bytes));
+        }}
+    }}
+    0
+}}
+"#
+            );
+        }
+    } else {
+        let macro_prefix = T::MACRO_PREFIX;
+        let array_lit = to_array_literal(items);
+        if lazy {
+            let _ = write!(
+                code,
+                r#"
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn {func}() -> *const {ty} {{
     static S: obfstr2::lazy::OnceLock<obfstr2::types::buffer::HeapBuffer<{ty}, {len}>> =
@@ -159,11 +258,11 @@ pub unsafe extern "C" fn {func}() -> *const {ty} {{
     S.call_once(|| obfstr2::{macro_prefix}{level}!({array_lit})).as_ptr()
 }}
 "#
-        );
-    } else {
-        let _ = write!(
-            code,
-            r#"
+            );
+        } else {
+            let _ = write!(
+                code,
+                r#"
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn {func}(out_buf: *mut {ty}, buf_len: usize) -> i32 {{
     if out_buf.is_null() || buf_len < {len} {{
@@ -180,9 +279,120 @@ pub unsafe extern "C" fn {func}(out_buf: *mut {ty}, buf_len: usize) -> i32 {{
     0
 }}
 "#
-        );
+            );
+        }
     }
     (code, func, lazy)
+}
+
+/// 生成带无锁原子缓存与字符串混淆的动态符号解析桩函数源码
+///
+/// - `sym`: 目标动态库导出符号名（自动去除 `\x01` 禁修饰前缀并保证唯一结尾 NUL）
+/// - `level`: 混淆等级（`0` 使用 `obfstr::obfbytes!`，`1..=3` 使用 `obfstr2::b{level}!`）
+pub fn resolve_sym<S: AsRef<str>>(sym: S, level: u8) -> (String, String) {
+    resolve_sym_multi(&[sym.as_ref()], level)
+}
+
+/// 生成支持多候选名回退的动态符号解析桩函数源码。
+///
+/// 同一个声明的动态查询名可能存在多种 ABI 拼写（如 `foo` / `_foo` / `_foo@12`），
+/// 解析桩会按顺序尝试全部候选名，直到某个名称被当前进程的已加载模块导出。
+pub fn resolve_sym_multi<S: AsRef<str>>(syms: &[S], level: u8) -> (String, String) {
+    let mut candidates: Vec<Vec<u8>> = Vec::with_capacity(syms.len());
+    for sym in syms {
+        let raw_sym = sym.as_ref();
+        let clean_sym = raw_sym
+            .strip_prefix('\x01')
+            .unwrap_or(raw_sym)
+            .split('\0')
+            .next()
+            .unwrap_or("");
+        if clean_sym.is_empty() {
+            continue;
+        }
+        let mut bytes = Vec::with_capacity(clean_sym.len() + 1);
+        bytes.extend_from_slice(clean_sym.as_bytes());
+        bytes.push(0);
+        if !candidates.iter().any(|existing| existing == &bytes) {
+            candidates.push(bytes);
+        }
+    }
+
+    if candidates.is_empty() {
+        return (String::new(), String::new());
+    }
+
+    let c = C.fetch_add(1, Ordering::Relaxed);
+    let resolver_fn = format!("_llvm_resolve_{c}_{}", random::<usize>());
+    let count = candidates.len();
+    let lits: Vec<String> = candidates.iter().map(|b| to_array_literal(b)).collect();
+    let lens: Vec<usize> = candidates.iter().map(Vec::len).collect();
+
+    let mut code = String::with_capacity(1024 + lits.iter().map(String::len).sum::<usize>());
+    let _ = writeln!(
+        code,
+        r#"
+#[inline(never)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn {resolver_fn}() -> *const () {{
+    static CACHE: core::sync::atomic::AtomicPtr<()> =
+        core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+    let cached = CACHE.load(core::sync::atomic::Ordering::Acquire);
+    if !cached.is_null() {{
+        return cached;
+    }}"#
+    );
+
+    if level == 0 {
+        for (idx, lit) in lits.iter().enumerate() {
+            let _ = writeln!(code, "    obfstr::obfbytes!(let raw_{idx} = &{lit};);");
+        }
+    } else {
+        let lv = level.clamp(1, 3);
+        for (idx, lit) in lits.iter().enumerate() {
+            let _ = writeln!(code, "    let tmp_{idx} = obfstr2::b{lv}!({lit});");
+        }
+    }
+
+    let _ = writeln!(code, "    let candidates: [&core::ffi::CStr; {count}] = [");
+    if level == 0 {
+        for idx in 0..count {
+            let _ = writeln!(
+                code,
+                "        unsafe {{ core::ffi::CStr::from_bytes_with_nul_unchecked(raw_{idx}) }},"
+            );
+        }
+    } else {
+        for (idx, len) in lens.iter().enumerate() {
+            let _ = writeln!(
+                code,
+                "        unsafe {{ core::ffi::CStr::from_bytes_with_nul_unchecked(\
+core::slice::from_raw_parts(tmp_{idx}.as_ptr(), {len})) }},"
+            );
+        }
+    }
+    let _ = write!(
+        code,
+        r#"    ];
+    let mut i = 0u8;
+    let addr = 'resolve: loop {{
+        for cstr in candidates {{
+            if let Some(addr) = (unsafe {{ lib_unknown::sys::resolve::<*const ()>(cstr) }}) {{
+                break 'resolve addr;
+            }}
+        }}
+        i += 1;
+        if i >= 8 {{
+            return core::ptr::null();
+        }}
+    }};
+    CACHE.store(addr as *mut (), core::sync::atomic::Ordering::Release);
+    addr
+}}
+"#
+    );
+
+    (code, resolver_fn)
 }
 
 /// 将传入的 Rust 函数源码数组组装为编译单元，并按配置的分配器策略编译为优化后的 LLVM IR
@@ -495,6 +705,41 @@ pub unsafe extern "C" fn straaa(out_buf: *mut u8, buf_len: usize) -> i32 {
     }
 
     #[test]
+    fn test_level_zero_uses_little_endian_obfbytes() {
+        let (_, _, lazy) = slice2fn(&[0x12u8, 0x34, 0xff], 0, false);
+        assert!(!lazy);
+        let (code, _, _) = slice2fn(&[0x1234u16, 0xabcd], 0, true);
+        assert!(code.contains("obfstr::obfbytes!(let raw = &[0x34,0x12,0xcd,0xab];);"));
+        assert!(code.contains("from_le_bytes"));
+        assert!(!code.contains("obfstr2::w0!"));
+
+        let (stack_code, _, _) = slice2fn(&[0x0123_4567_89AB_CDEFu64], 0, false);
+        assert!(
+            stack_code.contains(
+                "obfstr::obfbytes!(let raw = &[0xef,0xcd,0xab,0x89,0x67,0x45,0x23,0x1];);"
+            )
+        );
+        assert!(stack_code.contains("out_buf.add(idx).write(u64::from_le_bytes(bytes));"));
+    }
+
+    #[test]
+    fn test_level_zero_all_widths_to_ir() {
+        let units = [
+            slice2fn(&[0x00u8, 0x01, 0xff], 0, false),
+            slice2fn(&[0x1234u16, 0xabcd], 0, true),
+            slice2fn(&[0xDEAD_BEEFu32], 0, false),
+            slice2fn(&[0x0123_4567_89AB_CDEFu64], 0, true),
+            slice2fn(&[0x0123_4567_89AB_CDEF_FEDC_BA98_7654_3210u128], 0, false),
+            slice2fn(&[0x41u8, 0x42], 1, true),
+        ];
+        let fns: Vec<&str> = units.iter().map(|(code, _, _)| code.as_str()).collect();
+        let ir = to_ir(&fns).expect("0 档与 1 档混合的全位宽函数应当成功编译");
+        for (_, fn_name, _) in &units {
+            assert!(ir.contains(fn_name), "生成的 IR 缺少符号 {fn_name}");
+        }
+    }
+
+    #[test]
     fn test_to_array_literal() {
         assert_eq!(to_array_literal::<u8>(&[]), "[]");
         assert_eq!(to_array_literal(&[0x61u8, 0x62, 0xFF]), "[0x61,0x62,0xff]");
@@ -508,6 +753,17 @@ pub unsafe extern "C" fn straaa(out_buf: *mut u8, buf_len: usize) -> i32 {
             to_array_literal(&[0x0123_4567_89AB_CDEF_0123_4567_89AB_CDEFu128]),
             "[0x123456789abcdef0123456789abcdef]"
         );
+    }
+
+    #[test]
+    fn test_resolve_sym_multi_to_ir() {
+        let (code1, name1) = resolve_sym_multi(&["foo\0", "_foo@12"], 1);
+        let ir1 = to_ir(&[code1.as_str()]).expect("多候选解析桩应当成功编译");
+        assert!(ir1.contains(&name1), "生成的 IR 缺少解析桩 {name1}");
+
+        let (code0, name0) = resolve_sym_multi(&["\x01bar", "bar"], 0);
+        let ir0 = to_ir(&[code0.as_str()]).expect("0 档多候选解析桩应当成功编译");
+        assert!(ir0.contains(&name0), "生成的 IR 缺少解析桩 {name0}");
     }
 
     #[test]

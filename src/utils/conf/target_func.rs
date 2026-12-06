@@ -13,9 +13,8 @@ use std::cell::OnceCell;
 use std::sync::LazyLock;
 
 use dashmap::DashMap;
-use lib_unknown::rand::core::random_range;
 use memchr::{memchr, memchr2, memmem, memrchr};
-use rustc_hash::{FxBuildHasher, FxHashMap};
+use rustc_hash::FxBuildHasher;
 use serde::{Deserialize, Deserializer};
 use symbolic_demangle::Demangle;
 
@@ -76,34 +75,390 @@ impl SymAbi {
     }
 }
 
-/// `[target_func]` 顶层配置
-#[derive(Debug, Clone, Deserialize)]
-#[serde(default)]
-pub struct TargetFuncConfig {
-    /// 显式函数匹配规则列表：`[[target_func.rule]]`
-    #[serde(default)]
-    #[serde(alias = "rule")]
-    pub rules: Vec<TargetFuncRule>,
-    /// 各 Pass 的补充概率配置：`[target_func.<pass_name>]`
-    #[serde(flatten, default)]
-    pub passes: FxHashMap<String, PassTargetConfig>,
+/// 目标模块的符号编码 / 平台格式。
+///
+/// 同一逻辑符号在不同对象格式中的拼写不同，例如 Mach-O 的 `_malloc`、
+/// COFF x86 的 `_foo@12`、ELF 的 `foo@@GLIBC_2.2.5`。动态解析前必须按照
+/// 目标平台把声明名归一化成 `dlsym` / `GetProcAddress` 可查询的名称。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SymbolTarget {
+    /// 未知平台：仅做与平台无关的前后缀剥离
+    #[default]
+    Unknown,
+    /// ELF / ELF64（Linux、Android、*BSD 等）
+    Elf,
+    /// Mach-O（macOS、iOS、Darwin 等）
+    MachO,
+    /// 32 位 COFF（MSVC / MinGW 的 i386 目标，存在 `_foo` / `_foo@12` 修饰）
+    CoffX86,
+    /// 非 x86 COFF（MSVC / MinGW 的 x64、ARM64 等，C 符号通常无前导 `_`）
+    Coff,
+    /// WebAssembly
+    Wasm,
 }
 
-impl Default for TargetFuncConfig {
-    fn default() -> Self {
-        Self {
-            rules: Vec::new(),
-            passes: FxHashMap::default(),
+impl SymbolTarget {
+    /// 从 LLVM 模块三元组推断目标格式（大小写不敏感，容忍空三元组）
+    #[must_use]
+    pub fn from_triple(triple: &str) -> Self {
+        let lower = triple.to_ascii_lowercase();
+        if lower.contains("windows")
+            || lower.contains("msvc")
+            || lower.contains("mingw")
+            || lower.contains("cygnus")
+        {
+            if lower.starts_with("i686")
+                || lower.starts_with("i386")
+                || lower.starts_with("i586")
+                || lower.starts_with("i486")
+                || lower.starts_with("x86-")
+            {
+                Self::CoffX86
+            } else {
+                Self::Coff
+            }
+        } else if lower.contains("apple")
+            || lower.contains("darwin")
+            || lower.contains("macos")
+            || lower.contains("ios")
+            || lower.contains("macho")
+        {
+            Self::MachO
+        } else if lower.contains("wasm") {
+            Self::Wasm
+        } else if lower.is_empty() {
+            Self::Unknown
+        } else {
+            Self::Elf
         }
     }
 }
 
-/// `[target_func.<pass_name>]` 单 Pass 补充配置
-#[derive(Debug, Clone, Copy, Default, Deserialize)]
+/// 外部符号在对象文件中的表现形式
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ImportForm {
+    /// 普通外部函数 / 数据声明（IR 中直接出现真实符号名）
+    #[default]
+    Plain,
+    /// Windows DLL 导入指针槽：`__imp_foo` / `_imp_foo`
+    ImportPointer,
+    /// Windows 延迟加载导入槽：`__imp_load_foo` / `_imp_load_foo`
+    DelayLoad,
+}
+
+/// 外部声明的语义分类（供规则按“导入 / 定义”筛选）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DeclKind {
+    /// 未提供声明上下文（旧调用点默认值，规则按“定义/任意”处理）
+    #[default]
+    Unspecified,
+    /// 当前模块内已有定义的函数 / 全局变量
+    Definition,
+    /// 普通外部函数 / 全局变量声明
+    Import,
+    /// `__imp_*` 形式的 DLL 导入指针槽
+    ImportSlot,
+    /// `__imp_load_*` 形式的延迟加载指针槽
+    DelayImport,
+}
+
+impl DeclKind {
+    /// 是否为外部导入声明
+    #[inline]
+    #[must_use]
+    pub const fn is_import(self) -> bool {
+        matches!(self, Self::Import | Self::ImportSlot | Self::DelayImport)
+    }
+}
+
+/// 规则作用域：限定只匹配导入声明、只匹配定义，或两者都匹配
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DeclScope {
+    /// 不区分导入 / 定义
+    #[default]
+    Any,
+    /// 只匹配外部导入声明
+    #[serde(alias = "imports", alias = "external")]
+    Import,
+    /// 只匹配当前模块内的定义
+    #[serde(alias = "declaration", alias = "def", alias = "defined")]
+    Definition,
+}
+
+impl DeclScope {
+    #[inline]
+    #[must_use]
+    pub const fn accepts(self, kind: DeclKind) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Import => kind.is_import(),
+            // `Unspecified` 来自旧调用点，按定义侧处理以保持向后兼容
+            Self::Definition => !kind.is_import(),
+        }
+    }
+}
+
+/// 从 LLVM 原始符号名中剥离出的前后缀信息
+#[derive(Debug, Clone, Copy)]
+struct AffixInfo<'a> {
+    /// 完成 `@` 版本尾缀与 `.llvm.*` 等优化后缀剥离后的名称（用于 Demangle 与规则匹配）
+    base: &'a str,
+    /// 仅剥离 `\x01`、`__imp_*` 等导入前后缀，保留 ABI 修饰（用于多候选名回退）
+    imp_stripped: &'a str,
+    /// 导入槽形态
+    form: ImportForm,
+}
+
+/// 外部导入符号的平台归一化结果，可直接用于生成动态解析桩。
+#[derive(Debug, Clone, Copy)]
+pub struct ImportSymbol<'a> {
+    raw: &'a str,
+    base: &'a str,
+    lookup: &'a str,
+    alt: &'a str,
+    form: ImportForm,
+    target: SymbolTarget,
+}
+
+impl<'a> ImportSymbol<'a> {
+    /// 解析 LLVM 声明名并按照 `target` 生成动态查询名。
+    #[must_use]
+    pub fn new(raw_name: &'a str, target: SymbolTarget) -> Self {
+        let info = Self::parse_affixes(raw_name);
+        let lookup = Self::platform_lookup(info.base, target);
+        Self {
+            raw: raw_name,
+            base: info.base,
+            lookup,
+            alt: info.imp_stripped,
+            form: info.form,
+            target,
+        }
+    }
+
+    /// 原始 LLVM 声明名（含 `\x01` / `__imp_` 等）
+    #[inline]
+    #[must_use]
+    pub const fn raw_name(&self) -> &'a str {
+        self.raw
+    }
+
+    /// 剥离平台无关前后缀后的名称（仍保留 ABI 修饰）
+    #[inline]
+    #[must_use]
+    pub const fn base_name(&self) -> &'a str {
+        self.base
+    }
+
+    /// 目标平台动态查询名（`dlsym` / `GetProcAddress` 直接使用）
+    #[inline]
+    #[must_use]
+    pub const fn lookup_name(&self) -> &'a str {
+        self.lookup
+    }
+
+    /// 保留 ABI 修饰的备选查询名；与 `lookup_name` 相同时返回 `None`
+    #[inline]
+    #[must_use]
+    pub fn alt_name(&self) -> Option<&'a str> {
+        (!self.alt.is_empty() && self.alt != self.lookup).then_some(self.alt)
+    }
+
+    /// 导入槽形态
+    #[inline]
+    #[must_use]
+    pub const fn form(&self) -> ImportForm {
+        self.form
+    }
+
+    /// 目标平台
+    #[inline]
+    #[must_use]
+    pub const fn target(&self) -> SymbolTarget {
+        self.target
+    }
+
+    /// 是否为 DLL 导入指针槽（`__imp_*`）
+    #[inline]
+    #[must_use]
+    pub const fn is_import_slot(&self) -> bool {
+        matches!(self.form, ImportForm::ImportPointer)
+    }
+
+    /// 是否为延迟加载槽（`__imp_load_*`）
+    #[inline]
+    #[must_use]
+    pub const fn is_delay_load(&self) -> bool {
+        matches!(self.form, ImportForm::DelayLoad)
+    }
+
+    /// 是否为 Itanium / Rust / MSVC / Swift 等 Mangled 符号。
+    ///
+    /// `resolve_declare` 默认只解析 C ABI 符号，Mangled 符号通常来自同一链接单元内
+    /// 的其他 CGU / 静态库，直接动态解析会破坏静态链接语义；需要显式规则或
+    /// `resolve_mangled_imports = true` 才能纳入。
+    #[inline]
+    #[must_use]
+    pub fn is_mangled(&self) -> bool {
+        let name = self.lookup;
+        name.starts_with("_R")
+            || name.starts_with("__R")
+            || name.starts_with("_Z")
+            || name.starts_with("__Z")
+            || name.starts_with("_$s")
+            || name.starts_with("$s")
+            || name.starts_with('?')
+    }
+
+    /// 动态解析候选名：优先使用平台归一化名，失败后回退到保留 ABI 修饰的名称。
+    ///
+    /// `resolve_declare` 默认会把所有候选名都加密写入解析桩，从而覆盖
+    /// `foo` / `_foo` / `_foo@12` / `?foo@@...` 等导出拼写差异。
+    pub fn candidates(&self) -> impl Iterator<Item = &'a str> {
+        let alt = self.alt_name();
+        [Some(self.lookup).filter(|name| !name.is_empty()), alt]
+            .into_iter()
+            .flatten()
+    }
+
+    /// 目标平台名称归一化
+    fn platform_lookup(base: &'a str, target: SymbolTarget) -> &'a str {
+        if base.is_empty() {
+            return base;
+        }
+        match target {
+            // Mach-O 的对象文件符号通常带一个前导 `_`，dlsym 使用去掉该前缀的逻辑名。
+            // 例：`_malloc` -> `malloc`，`__Z3foov` -> `_Z3foov`（Itanium），`_$s...` -> `$s...`（Swift）。
+            SymbolTarget::MachO => base
+                .strip_prefix('_')
+                .filter(|rest| !rest.is_empty())
+                .unwrap_or(base),
+            // 32 位 COFF 的 cdecl / stdcall 会在对象符号前加 `_`；MSVC C++ `?` 修饰名保持原样。
+            SymbolTarget::CoffX86 if !base.as_bytes().starts_with(b"?") => base
+                .strip_prefix('_')
+                .filter(|rest| !rest.is_empty())
+                .unwrap_or(base),
+            _ => base,
+        }
+    }
+
+    /// 剥离 `\x01`、导入指针前缀、版本尾缀与 LLVM 优化后缀
+    fn parse_affixes(raw: &str) -> AffixInfo<'_> {
+        let mut s = raw.strip_prefix('\x01').unwrap_or(raw);
+        let mut form = ImportForm::Plain;
+
+        // 延迟加载槽必须先于普通 `__imp_` 判断，避免把 `__imp_load_foo` 误剥成 `load_foo`。
+        if let Some(rest) = s
+            .strip_prefix("__imp_load_")
+            .or_else(|| s.strip_prefix("_imp_load_"))
+        {
+            form = ImportForm::DelayLoad;
+            s = rest;
+        } else if let Some(rest) = s.strip_prefix("__imp_").or_else(|| s.strip_prefix("_imp_")) {
+            form = ImportForm::ImportPointer;
+            s = rest;
+        } else if let Some(rest) = s.strip_prefix("switch.table.") {
+            s = rest;
+        }
+
+        // 保留 ABI 修饰的中间态：用于生成 `_foo@12` 等回退候选名。
+        let imp_stripped = s;
+
+        if !s.as_bytes().starts_with(b"?") {
+            // Windows x86 fastcall 前导 `@`，以及 ELF `@GLIBC` / stdcall `@12` 尾缀。
+            s = s.strip_prefix('@').unwrap_or(s);
+            if let Some(at_idx) = memchr(b'@', s.as_bytes()) {
+                s = &s[..at_idx];
+            }
+        }
+
+        // 剥离 LLVM 优化器 / 链接器附加的 `.llvm.*` / `.cold` / `.part.*` 等后缀。
+        // 对 Mangled 体系需保留 `$` 之后最后一个 `.` 分隔的合法符号片段。
+        let bytes = s.as_bytes();
+        let Some(first_dot) = memchr(b'.', bytes) else {
+            return AffixInfo {
+                base: s,
+                imp_stripped,
+                form,
+            };
+        };
+
+        if bytes.starts_with(b"_Z")
+            || bytes.starts_with(b"__Z")
+            || bytes.starts_with(b"_R")
+            || bytes.starts_with(b"__R")
+            || bytes.starts_with(b"_$s")
+            || bytes.starts_with(b"$s")
+        {
+            let search_start = memrchr(b'$', &bytes[first_dot..])
+                .map_or(first_dot, |rel_dollar| first_dot + rel_dollar + 1);
+            let mut i = search_start;
+            while i < bytes.len() {
+                if let Some(rel) = memchr(b'.', &bytes[i..]) {
+                    let dot = i + rel;
+                    if (dot == 0 || bytes[dot - 1] != b'.')
+                        && (dot + 1 == bytes.len() || bytes[dot + 1] != b'.')
+                    {
+                        s = &s[..dot];
+                        break;
+                    }
+                    i = dot + 2;
+                } else {
+                    break;
+                }
+            }
+            return AffixInfo {
+                base: s,
+                imp_stripped,
+                form,
+            };
+        }
+
+        let tail = &bytes[first_dot..];
+        let mut cut = tail.len();
+        for suffix in [
+            b".llvm.".as_slice(),
+            b".cold".as_slice(),
+            b".part.".as_slice(),
+            b".constprop.".as_slice(),
+            b".isra.".as_slice(),
+            b".lto_priv.".as_slice(),
+            b".localalias".as_slice(),
+        ] {
+            if let Some(idx) = memmem::find(&tail[..cut], suffix) {
+                cut = idx;
+            }
+        }
+
+        AffixInfo {
+            base: &s[..first_dot + cut],
+            imp_stripped,
+            form,
+        }
+    }
+}
+
+/// `[target_func]` 顶层配置
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
-pub struct PassTargetConfig {
-    /// 对未明确选择的其他函数，按该百分比概率 (0..=100) 启用此 Pass
-    pub other_pct: u8,
+pub struct TargetFuncConfig {
+    /// 显式函数匹配规则列表：`[[target_func.rules]]` / `[[target_func.rule]]`
+    #[serde(default)]
+    #[serde(alias = "rule")]
+    pub rules: Vec<TargetFuncRule>,
+}
+
+/// 单个符号的规则决策结果
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetDecision {
+    /// 明确排除
+    Skip,
+    /// 未命中任何启用 / 排除规则，交由调用方使用自己的 Pass 专属配置
+    /// （例如 `resolve_declare.other_pct`）
+    Abstain,
+    /// 命中显式启用规则：调用方可以将其视为“用户已确认目标”
+    Explicit { level: Option<u8> },
 }
 
 impl TargetFuncConfig {
@@ -121,28 +476,18 @@ impl TargetFuncConfig {
                 );
                 return false;
             }
-            true
-        });
-
-        for (pass_name, pass_cfg) in &mut self.passes {
-            if pass_cfg.other_pct > 100 {
+            if let Some(level) = rule.level
+                && level > 3
+            {
                 pwarn!(
                     TAG,
-                    "[target_func.{}] other_pct = {} 超出 0..=100 范围，已截断为 100。",
-                    pass_name,
-                    pass_cfg.other_pct
+                    "[[target_func.rules]] 规则 level = {} 超出 0..=3 范围，已截断为 3。",
+                    level
                 );
-                pass_cfg.other_pct = 100;
+                rule.level = Some(3);
             }
-        }
-    }
-
-    /// 获取指定 Pass 配置的 `other_pct`
-    #[inline]
-    pub fn other_pct(&self, pass_name: &str) -> u8 {
-        self.passes
-            .get(pass_name)
-            .map_or(0, |cfg| cfg.other_pct.min(100))
+            true
+        });
     }
 
     /// 判断指定函数 `raw_name` 是否应当运行 `pass_name`
@@ -155,14 +500,78 @@ impl TargetFuncConfig {
         self.should_run_symbol(&sym, pass_name)
     }
 
+    /// 判断指定外部导入声明是否应当运行 `pass_name`
+    #[inline]
+    pub fn should_run_import(
+        &self,
+        raw_name: &str,
+        target: SymbolTarget,
+        decl: DeclKind,
+        pass_name: &str,
+    ) -> bool {
+        matches!(
+            self.decide_import(raw_name, target, decl, pass_name),
+            TargetDecision::Explicit { .. }
+        )
+    }
+
+    /// 针对普通符号（不区分导入 / 定义）的决策入口
+    #[inline]
+    pub fn decide(&self, raw_name: &str, pass_name: &str) -> TargetDecision {
+        if raw_name.is_empty() || pass_name.is_empty() {
+            return TargetDecision::Skip;
+        }
+        self.decide_symbol(&FuncSymbol::new(raw_name), pass_name)
+    }
+
+    /// 针对外部导入声明的决策入口
+    #[inline]
+    pub fn decide_import(
+        &self,
+        raw_name: &str,
+        target: SymbolTarget,
+        decl: DeclKind,
+        pass_name: &str,
+    ) -> TargetDecision {
+        if raw_name.is_empty() || pass_name.is_empty() {
+            return TargetDecision::Skip;
+        }
+        self.decide_symbol(&FuncSymbol::new_import(raw_name, target, decl), pass_name)
+    }
+
     /// 核心决策入口
+    #[inline]
     pub fn should_run_symbol(&self, sym: &FuncSymbol<'_>, pass_name: &str) -> bool {
+        matches!(
+            self.decide_symbol(sym, pass_name),
+            TargetDecision::Explicit { .. }
+        )
+    }
+
+    /// 判断是否存在“明确列出 `pass_name`”的启用规则命中。
+    ///
+    /// `passes` 为空的规则是跨 Pass 通配规则，不应被要求高置信度的 Pass
+    /// （如 `resolve_declare`）当作“用户已确认目标”来绕过 ABI 安全过滤。
+    pub fn has_dedicated_include(&self, sym: &FuncSymbol<'_>, pass_name: &str) -> bool {
+        self.rules.iter().any(|rule| {
+            !rule.exclude
+                && rule.passes.iter().any(|pass| pass == pass_name)
+                && rule.matches_symbol(sym)
+        })
+    }
+
+    /// 核心规则决策：排除规则优先；否则第一个命中的启用规则生效。
+    ///
+    /// 未命中任何规则时返回 [`TargetDecision::Abstain`]，由各 Pass 使用自己的
+    /// 专属配置（如 `resolve_declare.other_pct` / `slice_obfuscation.other_pct`）
+    /// 决定是否按概率启用；`target_func` 本层不再维护任何单 Pass 概率配置。
+    pub fn decide_symbol(&self, sym: &FuncSymbol<'_>, pass_name: &str) -> TargetDecision {
         let raw = sym.raw_name();
         if raw.is_empty() || pass_name.is_empty() {
-            return false;
+            return TargetDecision::Skip;
         }
 
-        let mut matched_include_idx: Option<usize> = None;
+        let mut matched_include: Option<(usize, &TargetFuncRule)> = None;
 
         for (idx, rule) in self.rules.iter().enumerate() {
             if !rule.applies_to_pass(pass_name) {
@@ -177,14 +586,14 @@ impl TargetFuncConfig {
                         raw,
                         idx
                     );
-                    return false;
+                    return TargetDecision::Skip;
                 }
-            } else if matched_include_idx.is_none() && rule.matches_symbol(sym) {
-                matched_include_idx = Some(idx);
+            } else if matched_include.is_none() && rule.matches_symbol(sym) {
+                matched_include = Some((idx, rule));
             }
         }
 
-        if let Some(idx) = matched_include_idx {
+        if let Some((idx, rule)) = matched_include {
             pdebug!(
                 TAG,
                 "[{}] 函数 {} 命中启用规则 #{}，执行。",
@@ -192,39 +601,24 @@ impl TargetFuncConfig {
                 raw,
                 idx
             );
-            return true;
+            return TargetDecision::Explicit { level: rule.level };
         }
 
-        let pct = self.other_pct(pass_name);
-        if pct == 0 {
-            return false;
-        }
-
+        // 显式指定给其他 Pass 的符号，交由对应 Pass 处理，本 Pass 不再抽样。
         for (idx, rule) in self.rules.iter().enumerate() {
             if !rule.exclude && !rule.applies_to_pass(pass_name) && rule.matches_symbol(sym) {
                 pdebug!(
                     TAG,
-                    "[{}] 函数 {} 已被规则 #{} 指定给其他 Pass，跳过概率抽样。",
+                    "[{}] 函数 {} 已被规则 #{} 指定给其他 Pass，跳过本 Pass。",
                     pass_name,
                     raw,
                     idx
                 );
-                return false;
+                return TargetDecision::Skip;
             }
         }
 
-        if random_range(1..=100u8) <= pct {
-            pdebug!(
-                TAG,
-                "[{}] 函数 {} 命中 other_pct ({}%) 概率抽样，执行。",
-                pass_name,
-                raw,
-                pct
-            );
-            true
-        } else {
-            false
-        }
+        TargetDecision::Abstain
     }
 }
 
@@ -248,6 +642,12 @@ pub struct TargetFuncRule {
     pub passes: Vec<String>,
     /// 控制是排除 (`true`) 还是启用 (`false`，默认)
     pub exclude: bool,
+    /// 限定声明作用域：`any`（默认）/ `import`（仅外部导入声明）/ `definition`（仅模块内定义）
+    #[serde(default)]
+    pub scope: DeclScope,
+    /// 可选：命中此规则时使用的混淆等级（由支持分级的 Pass 读取）
+    #[serde(default)]
+    pub level: Option<u8>,
 }
 
 impl TargetFuncRule {
@@ -285,7 +685,10 @@ impl TargetFuncRule {
     /// 多规则场景下的高效匹配入口
     #[inline]
     pub fn matches_symbol(&self, sym: &FuncSymbol<'_>) -> bool {
-        if self.is_empty() || !self.may_match_raw(sym.cleaned_raw(), sym.abi) {
+        if self.is_empty()
+            || !self.scope.accepts(sym.decl_kind())
+            || !self.may_match_raw(sym.cleaned_raw(), sym.abi)
+        {
             return false;
         }
         self.matches_parsed(sym.parsed())
@@ -522,25 +925,67 @@ impl TargetFuncRule {
 /// 函数的惰性解析上下文
 #[derive(Clone)]
 pub struct FuncSymbol<'a> {
+    original_raw: &'a str,
     cleaned_raw: &'a str,
     abi: SymAbi,
+    decl: DeclKind,
+    import: ImportSymbol<'a>,
     parsed: OnceCell<&'static ParsedSym>,
 }
 
 impl<'a> FuncSymbol<'a> {
+    /// 创建不区分声明来源的普通符号上下文（兼容旧的 Pass 调用点）
     #[inline]
     pub fn new(raw_name: &'a str) -> Self {
-        let cleaned_raw = ParsedSym::strip_compiler_affixes(raw_name);
+        let import = ImportSymbol::new(raw_name, SymbolTarget::Unknown);
+        let cleaned_raw = import.base_name();
         Self {
+            original_raw: raw_name,
             cleaned_raw,
             abi: SymAbi::detect(cleaned_raw),
+            decl: DeclKind::Unspecified,
+            import,
             parsed: OnceCell::new(),
         }
     }
 
+    /// 创建外部导入声明上下文：规则匹配与 Demangle 使用目标平台归一化后的逻辑符号名
+    #[inline]
+    pub fn new_import(raw_name: &'a str, target: SymbolTarget, decl: DeclKind) -> Self {
+        let import = ImportSymbol::new(raw_name, target);
+        let cleaned_raw = import.lookup_name();
+        Self {
+            original_raw: raw_name,
+            cleaned_raw,
+            abi: SymAbi::detect(cleaned_raw),
+            decl,
+            import,
+            parsed: OnceCell::new(),
+        }
+    }
+
+    /// 规则匹配与日志使用的逻辑符号名
     #[inline]
     pub const fn raw_name(&self) -> &'a str {
         self.cleaned_raw
+    }
+
+    /// 原始 LLVM 声明名
+    #[inline]
+    pub const fn original_raw_name(&self) -> &'a str {
+        self.original_raw
+    }
+
+    /// 声明分类
+    #[inline]
+    pub const fn decl_kind(&self) -> DeclKind {
+        self.decl
+    }
+
+    /// 平台归一化后的导入信息
+    #[inline]
+    pub const fn import_symbol(&self) -> ImportSymbol<'a> {
+        self.import
     }
 
     #[inline]
@@ -627,71 +1072,8 @@ impl ParsedSym {
     }
 
     /// 剥离 LLVM 优化器或链接器附加的前后缀
-    pub(crate) fn strip_compiler_affixes(mut s: &str) -> &str {
-        if let Some(rest) = s.strip_prefix('\x01') {
-            s = rest;
-        }
-        // 剥离可选的 Windows DLL 导入表前缀或 LLVM SimplifyCFG 跳转表前缀
-        if let Some(rest) = s
-            .strip_prefix("__imp_")
-            .or_else(|| s.strip_prefix("_imp_"))
-            .or_else(|| s.strip_prefix("switch.table."))
-        {
-            s = rest;
-        }
-        // 处理 Windows x86 fastcall 前导 `@` 及 ELF `@GLIBC` / stdcall `@12` 尾缀
-        if !s.as_bytes().starts_with(b"?") {
-            s = s.strip_prefix('@').unwrap_or(s);
-            if let Some(at_idx) = memchr(b'@', s.as_bytes()) {
-                s = &s[..at_idx];
-            }
-        }
-        let bytes = s.as_bytes();
-        // 快速短路：绝大多数正常符号不含 '.'，单次 SIMD memchr 扫描即可返回
-        let Some(first_dot) = memchr(b'.', bytes) else {
-            return s;
-        };
-        if bytes.starts_with(b"_Z")
-            || bytes.starts_with(b"__Z")
-            || bytes.starts_with(b"_R")
-            || bytes.starts_with(b"__R")
-            || bytes.starts_with(b"_$s")
-            || bytes.starts_with(b"$s")
-        {
-            let search_start = memrchr(b'$', &bytes[first_dot..])
-                .map_or(first_dot, |rel_dollar| first_dot + rel_dollar + 1);
-            let mut i = search_start;
-            while i < bytes.len() {
-                if let Some(rel) = memchr(b'.', &bytes[i..]) {
-                    let dot = i + rel;
-                    if (dot == 0 || bytes[dot - 1] != b'.')
-                        && (dot + 1 == bytes.len() || bytes[dot + 1] != b'.')
-                    {
-                        return &s[..dot];
-                    }
-                    i = dot + 2;
-                } else {
-                    break;
-                }
-            }
-            return s;
-        }
-        let tail = &bytes[first_dot..];
-        let mut cut = tail.len();
-        for suffix in [
-            b".llvm.".as_slice(),
-            b".cold".as_slice(),
-            b".part.".as_slice(),
-            b".constprop.".as_slice(),
-            b".isra.".as_slice(),
-            b".lto_priv.".as_slice(),
-            b".localalias".as_slice(),
-        ] {
-            if let Some(idx) = memmem::find(&tail[..cut], suffix) {
-                cut = idx;
-            }
-        }
-        &s[..first_dot + cut]
+    pub(crate) fn strip_compiler_affixes(s: &str) -> &str {
+        ImportSymbol::parse_affixes(s).base
     }
 
     fn tokenize(full: &str, segments: &mut [(u16, u16); MAX_PATH_SEGMENTS]) -> (u8, bool) {
@@ -867,6 +1249,8 @@ mod tests {
             path: path.iter().map(|&s| String::from(s)).collect(),
             passes: Vec::new(),
             exclude: false,
+            scope: DeclScope::Any,
+            level: None,
         }
     }
 
@@ -1042,5 +1426,172 @@ mod tests {
         assert!(rule(&["crypto", "AES"], Some("encrypt")).matches(msvc_sym));
         assert!(rule(&["crypto"], None).matches(msvc_sym));
         assert!(!rule(&["AES", "crypto"], Some("encrypt")).matches(msvc_sym));
+    }
+
+    #[test]
+    fn test_symbol_target_from_triple() {
+        assert_eq!(
+            SymbolTarget::from_triple("x86_64-pc-windows-msvc"),
+            SymbolTarget::Coff
+        );
+        assert_eq!(
+            SymbolTarget::from_triple("i686-pc-windows-gnu"),
+            SymbolTarget::CoffX86
+        );
+        assert_eq!(
+            SymbolTarget::from_triple("x86_64-apple-darwin"),
+            SymbolTarget::MachO
+        );
+        assert_eq!(
+            SymbolTarget::from_triple("aarch64-unknown-linux-gnu"),
+            SymbolTarget::Elf
+        );
+        assert_eq!(
+            SymbolTarget::from_triple("wasm32-unknown-unknown"),
+            SymbolTarget::Wasm
+        );
+        assert_eq!(SymbolTarget::from_triple(""), SymbolTarget::Unknown);
+    }
+
+    #[test]
+    fn test_import_symbol_normalization() {
+        let elf_versioned = ImportSymbol::new("foo@@GLIBC_2.2.5", SymbolTarget::Elf);
+        assert_eq!(elf_versioned.lookup_name(), "foo");
+        assert_eq!(elf_versioned.alt_name(), Some("foo@@GLIBC_2.2.5"));
+
+        let elf_cpp = ImportSymbol::new("_ZN3foo3barEv", SymbolTarget::Elf);
+        assert_eq!(elf_cpp.lookup_name(), "_ZN3foo3barEv");
+
+        let macho_c = ImportSymbol::new("_malloc", SymbolTarget::MachO);
+        assert_eq!(macho_c.lookup_name(), "malloc");
+        assert_eq!(macho_c.alt_name(), Some("_malloc"));
+
+        let macho_cpp = ImportSymbol::new("__ZN3foo3barEv", SymbolTarget::MachO);
+        assert_eq!(macho_cpp.lookup_name(), "_ZN3foo3barEv");
+
+        let coff_x64 = ImportSymbol::new("VirtualAlloc", SymbolTarget::Coff);
+        assert_eq!(coff_x64.lookup_name(), "VirtualAlloc");
+
+        let coff_x86 = ImportSymbol::new("__imp__foo@12", SymbolTarget::CoffX86);
+        assert_eq!(coff_x86.lookup_name(), "foo");
+        assert_eq!(coff_x86.alt_name(), Some("_foo@12"));
+        assert!(coff_x86.is_import_slot());
+
+        let delay = ImportSymbol::new("__imp_load_bar", SymbolTarget::Coff);
+        assert_eq!(delay.lookup_name(), "bar");
+        assert!(delay.is_delay_load());
+
+        let msvc_cpp = ImportSymbol::new(
+            "__imp_?encrypt@AES@crypto@@QEAAXPEAE_K@Z",
+            SymbolTarget::Coff,
+        );
+        assert_eq!(msvc_cpp.lookup_name(), "?encrypt@AES@crypto@@QEAAXPEAE_K@Z");
+
+        let no_mangle = ImportSymbol::new("\x01my_asm_label", SymbolTarget::Elf);
+        assert_eq!(no_mangle.lookup_name(), "my_asm_label");
+    }
+
+    #[test]
+    fn test_decide_import_scope_and_level() {
+        let cfg: TargetFuncConfig = toml::from_str(
+            r#"
+            [[rules]]
+            func = "VirtualAlloc"
+            pass = ["resolve_declare"]
+            scope = "import"
+            level = 3
+
+            [[rules]]
+            func = "malloc"
+            pass = ["resolve_declare"]
+            scope = "import"
+            exclude = true
+
+            [[rules]]
+            func = "free"
+            pass = ["resolve_declare"]
+            scope = "definition"
+            level = 0
+            "#,
+        )
+        .expect("target_func 配置应当成功解析");
+
+        let import_sym =
+            FuncSymbol::new_import("VirtualAlloc", SymbolTarget::Coff, DeclKind::Import);
+        assert_eq!(
+            cfg.decide_symbol(&import_sym, "resolve_declare"),
+            TargetDecision::Explicit { level: Some(3) }
+        );
+
+        let definition_sym =
+            FuncSymbol::new_import("VirtualAlloc", SymbolTarget::Coff, DeclKind::Definition);
+        // scope = import 的规则不会命中定义侧，未命中规则时交由 Pass 自身配置
+        assert_eq!(
+            cfg.decide_symbol(&definition_sym, "resolve_declare"),
+            TargetDecision::Abstain
+        );
+
+        let excluded_import =
+            FuncSymbol::new_import("malloc", SymbolTarget::Coff, DeclKind::Import);
+        assert_eq!(
+            cfg.decide_symbol(&excluded_import, "resolve_declare"),
+            TargetDecision::Skip
+        );
+
+        let definition_only =
+            FuncSymbol::new_import("free", SymbolTarget::Coff, DeclKind::Definition);
+        assert_eq!(
+            cfg.decide_symbol(&definition_only, "resolve_declare"),
+            TargetDecision::Explicit { level: Some(0) }
+        );
+
+        let import_of_definition_rule =
+            FuncSymbol::new_import("free", SymbolTarget::Coff, DeclKind::Import);
+        assert_eq!(
+            cfg.decide_symbol(&import_of_definition_rule, "resolve_declare"),
+            TargetDecision::Abstain
+        );
+
+        let no_pass_cfg: TargetFuncConfig = toml::from_str(
+            r#"
+            [[rules]]
+            func = "unknown_symbol"
+            pass = ["resolve_declare"]
+            level = 1
+            "#,
+        )
+        .expect("target_func 配置应当成功解析");
+        let other = FuncSymbol::new_import("other_symbol", SymbolTarget::Coff, DeclKind::Import);
+        assert_eq!(
+            no_pass_cfg.decide_symbol(&other, "resolve_declare"),
+            TargetDecision::Abstain
+        );
+    }
+
+    #[test]
+    fn test_dedicated_include_separates_wildcard_rules() {
+        let cfg: TargetFuncConfig = toml::from_str(
+            r#"
+            [[rules]]
+            func = "generic_symbol"
+
+            [[rules]]
+            func = "dedicated_symbol"
+            pass = ["resolve_declare"]
+            "#,
+        )
+        .expect("target_func 配置应当成功解析");
+
+        let generic =
+            FuncSymbol::new_import("generic_symbol", SymbolTarget::Coff, DeclKind::Import);
+        assert!(!cfg.has_dedicated_include(&generic, "resolve_declare"));
+        assert_eq!(
+            cfg.decide_symbol(&generic, "resolve_declare"),
+            TargetDecision::Explicit { level: None }
+        );
+
+        let dedicated =
+            FuncSymbol::new_import("dedicated_symbol", SymbolTarget::Coff, DeclKind::Import);
+        assert!(cfg.has_dedicated_include(&dedicated, "resolve_declare"));
     }
 }

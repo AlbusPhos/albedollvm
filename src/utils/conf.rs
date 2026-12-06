@@ -8,6 +8,7 @@
 
 // src/utils/conf.rs
 pub mod remove_leak;
+pub mod resolve_declare;
 pub mod rust_remove_panic;
 pub mod rust_toolchain;
 pub mod slice_obfuscation;
@@ -36,6 +37,7 @@ pub struct OllvmConfig {
     pub remove_leak: remove_leak::RemoveLeakConfig,
     pub target_func: target_func::TargetFuncConfig,
     pub slice_obfuscation: slice_obfuscation::SliceObfuscationConfig,
+    pub resolve_declare: resolve_declare::ResolveDeclareConfig,
 }
 
 impl OllvmConfig {
@@ -45,6 +47,7 @@ impl OllvmConfig {
         cfg.target_func.finalize();
         cfg.rust_toolchain.finalize();
         cfg.slice_obfuscation.finalize();
+        cfg.resolve_declare.finalize();
         cfg
     }
 
@@ -80,7 +83,7 @@ impl OllvmConfig {
 
         match toml::from_str::<Self>(&content) {
             Ok(cfg) => {
-                pinfo!(TAG, "已加载配置文件: {}", path.display());
+                pdebug!(TAG, "已加载配置文件: {}", path.display());
                 cfg
             }
             Err(err) => {

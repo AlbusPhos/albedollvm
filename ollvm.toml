@@ -1,7 +1,7 @@
 [rust_toolchain]
 toolchain = "1.98.0"                # 仅版本或通道：如 1.98.0 / nightly-2026-04-02 / stable
 target = "x86_64-unknown-linux-gnu" # 可选，目标三元组：如 x86_64-unknown-linux-gnu / aarch64-apple-darwin
-target_dir = "target"               # 可选，构建目录（亦支持别名 build_dir）：默认 "target"
+target_dir = "/var/cache/albedollvm" # 必须是 POSIX、Windows 盘符或 UNC 绝对路径（别名 build_dir）
 
 [rust_remove_panic]
 enabled = true
@@ -35,15 +35,7 @@ path = ["lib_unknown", "core"]
 pass = ["pass3"]
 exclude = true             # 在 core 中单独为 rpp64 排除 pass3
 
-[target_func.pass1]        # 对其他未明确选择的函数按概率启用该pass
-other_pct = 10             # 0..=100
-
-[target_func.pass2]
-other_pct = 0
-
-[target_func.pass4]
-other_pct = 100
-
+# target_func 只维护显式选择/排除规则；概率与等级请在对应 Pass 自己的配置段设置。
 [slice_obfuscation]
 enabled = true
 other_pct = 0
@@ -55,3 +47,8 @@ max_len = 256
 substr = ["sk-live-so-e2e-"]
 regex = 'sk-live-so-e2e-[0-9a-f]{16}'
 level = 2
+
+[resolve_declare]
+enabled = true
+level = 1
+other_pct = 100

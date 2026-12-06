@@ -18,7 +18,7 @@ use serde::de::{self, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use std::fmt;
 
-const MIN_OBF_LEVEL: u8 = 1;
+const MIN_OBF_LEVEL: u8 = 0;
 const MAX_OBF_LEVEL: u8 = 3;
 /// 默认元素位宽：8-bit
 pub const DEFAULT_BIT_WIDTH: u8 = 8;
@@ -84,7 +84,7 @@ pub struct SliceObfuscationConfig {
     pub stack_budget: usize,
     /// 对未命中任何规则的其他 8-bit 字节串，按该百分比概率 (0..=100) 启用混淆
     pub other_pct: u8,
-    /// `other_pct` 抽样命中时使用的 obfstr2 混淆等级 (1..=3)
+    /// `other_pct` 抽样命中时使用的混淆等级：`0` 为传统 `obfstr`，`1..=3` 为 `obfstr2`
     pub other_level: u8,
     /// 显式常量数组匹配规则列表：`[[slice_obfuscation.rules]]` / `[[slice_obfuscation.rule]]`
     #[serde(alias = "rule")]
@@ -142,7 +142,7 @@ pub struct SliceRuleConfig {
     /// 控制是排除 (`true`) 还是启用 (`false`，默认)
     #[serde(default)]
     pub exclude: bool,
-    /// 命中该规则时使用的 obfstr2 混淆等级 (1..=3，默认 1)
+    /// 命中该规则时使用的混淆等级：`0` 为传统 `obfstr`，`1..=3` 为 `obfstr2`（默认 1）
     #[serde(default = "default_level")]
     pub level: u8,
 
@@ -207,7 +207,7 @@ impl SliceObfuscationConfig {
     }
 
     /// 非泛型核心决策入口：给定机器端序原始字节 `raw_bytes`、元素位宽 `bit_width` 及模块名 `module`，
-    /// 返回 `Some(level)`（1..=3）表示应使用对应档位的 `obfstr2` 混淆，`None` 表示跳过。
+    /// 返回 `Some(level)` 表示应混淆：`0` 使用传统 `obfstr`，`1..=3` 使用 `obfstr2`；`None` 表示跳过。
     pub fn decide_raw(&self, raw_bytes: &[u8], bit_width: u8, module: Option<&str>) -> Option<u8> {
         if !self.enabled || raw_bytes.is_empty() || !is_valid_bit_width(bit_width) {
             return None;
@@ -323,7 +323,7 @@ impl SliceRuleConfig {
             self.effective_max_len = self.max_len;
         }
 
-        // 2. 校验混淆等级 (1..=3)
+        // 2. 校验混淆等级 (0..=3)
         self.level = clamp_level(&format!("规则 '{}' level", self.name), self.level);
 
         // 3. 归一化可选的 module 字段
@@ -724,11 +724,16 @@ mod tests {
             name = "ExcludeDummyKey"
             subarr = [0x73, 0x6b, 0x2d, 0x6c, 0x69, 0x76, 0x65, 0x2d, 0x30, 0x30] # "sk-live-00"
             exclude = true
+
+            [[rules]]
+            name = "LegacyObfstr"
+            substr = ["legacy-obfstr-"]
+            level = 0
         "#;
         let mut cfg: SliceObfuscationConfig = toml::from_str(toml_str).unwrap();
         cfg.finalize();
         assert_eq!(cfg.stack_budget, 8192);
-        assert_eq!(cfg.rules.len(), 3);
+        assert_eq!(cfg.rules.len(), 4);
         assert!(cfg.rules.iter().all(|r| r.width == 8));
 
         let valid_key = b"Bearer sk-live-1234567890abcdef12345678";
@@ -741,6 +746,9 @@ mod tests {
         assert_eq!(cfg.decide(short_key, None), Some(2));
 
         assert_eq!(cfg.decide(b"hello world", None), None);
+
+        let legacy = b"prefix legacy-obfstr-0123456789abcdef";
+        assert_eq!(cfg.decide(legacy, None), Some(0));
     }
 
     #[test]
@@ -776,10 +784,16 @@ mod tests {
             width = 128
             subarr = ["0x0123456789abcdef_fedcba9876543210"]
             level = 3
+
+            [[rules]]
+            name = "LegacyWide"
+            width = 16
+            substr = ["obf0"]
+            level = 0
         "#;
         let mut cfg: SliceObfuscationConfig = toml::from_str(toml_str).unwrap();
         cfg.finalize();
-        assert_eq!(cfg.rules.len(), 5);
+        assert_eq!(cfg.rules.len(), 6);
 
         // 1. width = 16 (UTF-16 + 0u16 NUL)
         let wide_dll: Vec<u16> = "kernel32.dll\0".encode_utf16().collect();
@@ -804,6 +818,10 @@ mod tests {
         // 5. width = 128
         let dqwords: [u128; 1] = [0x0123_4567_89ab_cdef_fedc_ba98_7654_3210];
         assert_eq!(cfg.decide(&dqwords, None), Some(3));
+
+        // 6. level = 0 不改变宽元素匹配，只改变后续生成后端
+        let legacy_wide: Vec<u16> = "prefix-obf0-value".encode_utf16().collect();
+        assert_eq!(cfg.decide(&legacy_wide, None), Some(0));
     }
 
     #[test]

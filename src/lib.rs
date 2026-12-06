@@ -12,7 +12,7 @@
 mod all_pass;
 mod utils;
 
-use crate::all_pass::{remove_leak, rust_remove_panic, slice_obfuscation};
+use crate::all_pass::{remove_leak, resolve_declare, rust_remove_panic, slice_obfuscation};
 use llvm_pass::*;
 
 export_llvm_plugin! {
@@ -32,6 +32,10 @@ export_llvm_plugin! {
             }
             "slice_obfuscation" | "so" => {
                 mpm.add_pass(slice_obfuscation::SliceObfuscationPass);
+                true
+            }
+            "resolve_declare" | "rd" => {
+                mpm.add_pass(resolve_declare::ResolveDeclarePass);
                 true
             }
             _ => false,

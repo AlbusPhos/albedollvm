@@ -7,5 +7,6 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 pub mod remove_leak;
+pub mod resolve_declare;
 pub mod rust_remove_panic;
 pub mod slice_obfuscation;

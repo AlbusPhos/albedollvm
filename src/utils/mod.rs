@@ -8,6 +8,7 @@
 
 pub mod conf;
 pub(crate) mod ir_link;
+pub(crate) mod ir_rewrite;
 pub mod logger;
 mod predicates;
 pub(crate) mod rs2ir;

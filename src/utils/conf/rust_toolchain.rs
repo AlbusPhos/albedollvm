@@ -10,7 +10,9 @@ use super::TAG;
 use crate::pwarn;
 use regex::Regex;
 use serde::Deserialize;
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// 严格匹配合法的 Rust 工具链版本/通道名称（不含 target 后缀）：
 /// - 通道：`stable`、`beta`、`nightly` 及日期版本 `nightly-2026-04-02`
@@ -26,9 +28,10 @@ static TARGET_REGEX: LazyLock<Regex> = LazyLock::new(|| {
         .expect("内置 TARGET_REGEX 正则编译失败")
 });
 
-/// 严格匹配合法的相对构建目录路径字符（禁止以 `-` 或 `/` 开头，如 `target`、`target/llvm-ir`、`.cache/target`）
-static TARGET_DIR_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^[a-zA-Z0-9_.][a-zA-Z0-9_.\-/]*$").expect("内置 TARGET_DIR_REGEX 正则编译失败")
+/// 匹配 POSIX 与 Windows 绝对路径中的单个路径段
+static TARGET_DIR_SEGMENT_REGEX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^[a-zA-Z0-9_.][a-zA-Z0-9_.\-]*$")
+        .expect("内置 TARGET_DIR_SEGMENT_REGEX 正则编译失败")
 });
 
 /// `[rust_toolchain]` 顶层配置
@@ -38,7 +41,7 @@ static TARGET_DIR_REGEX: LazyLock<Regex> = LazyLock::new(|| {
 /// [rust_toolchain]
 /// toolchain = "1.98.0"                # 仅版本或通道：如 1.98.0 / nightly-2026-04-02 / stable
 /// target = "x86_64-unknown-linux-gnu" # 可选，目标三元组：如 x86_64-unknown-linux-gnu / aarch64-apple-darwin
-/// target_dir = "target"               # 可选，构建目录（亦支持别名 build_dir）：默认 "target"
+/// target_dir = "/var/cache/albedollvm" # 必须是 POSIX、Windows 盘符或 UNC 绝对路径；默认是临时目录下按日期区分的目录
 /// allocator = "talc"                  # 可选，内存分配器（"talc" | "libc" | "std"）：默认 "talc"
 /// talc_heap_size = 4_194_304          # 可选，talc 静态堆大小（字节，亦支持别名 heap_size）：默认 4 MiB
 /// ```
@@ -49,7 +52,7 @@ pub struct RustToolchainConfig {
     pub toolchain: String,
     /// 可选：目标平台三元组（`--target`）
     pub target: Option<String>,
-    /// 可选：构建目录（`--target-dir`），默认 `"target"`
+    /// 必须是 POSIX、Windows 盘符或 UNC 绝对构建目录；默认是临时目录下的 `albedollvm/target_YYYY_MM_DD`
     #[serde(alias = "build_dir")]
     pub target_dir: String,
     /// 可选：内存分配器策略（`"talc"` | `"libc"` | `"std"`），默认 `"talc"`
@@ -124,22 +127,25 @@ impl RustToolchainConfig {
         }
 
         let trimmed_dir = self.target_dir.trim();
-        if trimmed_dir.is_empty() {
-            self.target_dir = default_target_dir();
-        } else {
-            let normalized_dir = trimmed_dir.trim_end_matches('/');
-            if !Self::is_valid_target_dir(normalized_dir) {
-                let fallback = default_target_dir();
+        let normalized_dir = normalize_absolute_target_dir(trimmed_dir);
+        if normalized_dir
+            .as_deref()
+            .is_none_or(|dir| !Self::is_valid_target_dir(dir))
+        {
+            let fallback = default_target_dir();
+            if !trimmed_dir.is_empty() {
                 pwarn!(
                     TAG,
-                    "[rust_toolchain] target_dir = '{}' 未通过构建目录安全校验（请使用安全的相对路径），已回退为 '{}'。",
+                    "[rust_toolchain] target_dir = '{}' 未通过构建目录安全校验（必须是不含 `.` / `..` 的 POSIX、Windows 盘符或 UNC 绝对路径），已回退为 '{}'。",
                     self.target_dir,
                     fallback
                 );
-                self.target_dir = fallback;
-            } else if normalized_dir.len() != self.target_dir.len() {
-                self.target_dir = normalized_dir.to_owned();
             }
+            self.target_dir = fallback;
+        } else if let Some(normalized_dir) = normalized_dir
+            && normalized_dir != self.target_dir
+        {
+            self.target_dir = normalized_dir;
         }
 
         if !Self::is_valid_talc_heap_size(self.talc_heap_size) {
@@ -168,7 +174,7 @@ impl RustToolchainConfig {
         self.target.as_deref()
     }
 
-    /// 获取已通过校验的构建目录（默认 `"target"`）
+    /// 获取已通过校验的绝对构建目录（默认是临时目录下按日期区分的 `albedollvm/target_YYYY_MM_DD`）
     #[inline]
     pub fn target_dir(&self) -> &str {
         &self.target_dir
@@ -213,13 +219,16 @@ impl RustToolchainConfig {
             && TARGET_REGEX.is_match(s)
     }
 
-    /// 校验是否为合法且安全的相对构建目录
+    /// 校验是否为不含 `.` / `..` 的 POSIX、Windows 盘符或 UNC 绝对路径
     #[inline]
     pub fn is_valid_target_dir(s: &str) -> bool {
-        TARGET_DIR_REGEX.is_match(s)
-            && !s
-                .split('/')
-                .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+        let Some(segments) = absolute_target_dir_segments(s) else {
+            return false;
+        };
+        !segments.is_empty()
+            && segments
+                .iter()
+                .all(|segment| TARGET_DIR_SEGMENT_REGEX.is_match(segment))
     }
 
     /// 校验是否为合法的分配器选项（`"talc"` | `"libc"` | `"std"`）
@@ -240,7 +249,107 @@ fn default_toolchain() -> String {
 }
 
 fn default_target_dir() -> String {
-    "target".to_owned()
+    let day = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs() / 86_400)
+        .unwrap_or(0);
+    let (year, month, day) = civil_date_from_unix_days(day);
+    std::env::temp_dir()
+        .join("albedollvm")
+        .join(format!("target_{year:04}_{month:02}_{day:02}"))
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// 将 Unix 天数转换为公历日期（Howard Hinnant 算法）
+fn civil_date_from_unix_days(days: u64) -> (i32, u32, u32) {
+    let z = i64::try_from(days).unwrap_or(i64::MAX) + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { y + 1 } else { y };
+    (year as i32, month as u32, day as u32)
+}
+
+/// 去除绝对路径末尾的一个平台分隔符；根路径本身保持不变
+fn normalize_absolute_target_dir(path: &str) -> Option<String> {
+    if !is_absolute_target_dir(path) {
+        return None;
+    }
+    let separator = if path.contains('\\') && !path.contains('/') {
+        '\\'
+    } else {
+        '/'
+    };
+    let root = if separator == '\\' {
+        if let Some(rest) = path.strip_prefix(r"\\") {
+            rest.find('\\').map(|share_end| &path[..=share_end + 2])
+        } else {
+            path.get(..3)
+        }
+    } else {
+        Some("/")
+    };
+    let normalized = path.strip_suffix(separator).unwrap_or(path);
+    if root.is_some_and(|root| normalized.len() < root.len()) {
+        Some(path.to_owned())
+    } else {
+        Some(normalized.to_owned())
+    }
+}
+
+fn is_absolute_target_dir(path: &str) -> bool {
+    absolute_target_dir_segments(path).is_some()
+}
+
+/// 返回绝对路径的普通路径段；无法识别为受支持的绝对路径时返回 `None`
+fn absolute_target_dir_segments(path: &str) -> Option<Vec<&str>> {
+    if path.starts_with('/') && !path.contains('\\') {
+        return Some(path.split('/').skip(1).collect());
+    }
+
+    let bytes = path.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+    {
+        let separator = bytes[2] as char;
+        if path
+            .chars()
+            .any(|ch| matches!(ch, '\\' | '/') && ch != separator)
+        {
+            return None;
+        }
+        return Some(path[3..].split(separator).collect());
+    }
+
+    let unc_prefix = if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
+        Some((rest, '\\'))
+    } else if let Some(rest) = path.strip_prefix(r"\\") {
+        Some((rest, '\\'))
+    } else {
+        None
+    }?;
+    let (rest, separator) = unc_prefix;
+    if rest
+        .chars()
+        .any(|ch| matches!(ch, '\\' | '/') && ch != separator)
+    {
+        return None;
+    }
+    let mut segments = rest.split(separator);
+    let server = segments.next()?;
+    let share = segments.next()?;
+    if server.is_empty() || share.is_empty() {
+        return None;
+    }
+    Some(segments.collect())
 }
 
 fn default_talc_heap_size() -> usize {
@@ -270,7 +379,7 @@ mod tests {
             };
             cfg.finalize();
             assert_eq!(cfg.toolchain(), case.trim_start_matches('+'));
-            assert_eq!(cfg.target_dir(), "target");
+            assert!(Path::new(cfg.target_dir()).is_absolute());
             assert_eq!(
                 cfg.talc_heap_size(),
                 RustToolchainConfig::DEFAULT_TALC_HEAP_SIZE
@@ -304,12 +413,13 @@ mod tests {
     #[test]
     fn test_valid_target_dirs() {
         let valid_dirs = [
-            ("target", "target"),
-            ("build", "build"),
-            ("target/llvm-ir", "target/llvm-ir"),
-            (".cache/rs2ir_target", ".cache/rs2ir_target"),
-            ("  target/custom/  ", "target/custom"),
-            ("", "target"), // 空串自动回退为默认 "target"
+            ("/var/cache/albedollvm", "/var/cache/albedollvm"),
+            ("/var/cache/albedollvm/", "/var/cache/albedollvm"),
+            (r"C:\cache\albedollvm", r"C:\cache\albedollvm"),
+            (r"C:\cache\albedollvm\", r"C:\cache\albedollvm"),
+            ("C:/cache/albedollvm/", "C:/cache/albedollvm"),
+            (r"\\server\share\albedollvm\", r"\\server\share\albedollvm"),
+            (r"\\?\UNC\server\share\cache", r"\\?\UNC\server\share\cache"),
         ];
         for (input, expected) in valid_dirs {
             let mut cfg = RustToolchainConfig {
@@ -317,8 +427,34 @@ mod tests {
                 ..Default::default()
             };
             cfg.finalize();
-            assert_eq!(cfg.target_dir(), expected);
+            assert_eq!(cfg.target_dir(), expected, "输入 {input:?} 校验失败");
         }
+
+        for relative in ["target", "build", "target/llvm-ir", ".cache/rs2ir_target"] {
+            let mut cfg = RustToolchainConfig {
+                target_dir: relative.to_owned(),
+                ..Default::default()
+            };
+            cfg.finalize();
+            assert_eq!(cfg.target_dir(), default_target_dir());
+        }
+
+        let fallback = PathBuf::from(default_target_dir());
+        assert!(fallback.is_absolute());
+        assert!(fallback.starts_with(std::env::temp_dir().join("albedollvm")));
+        assert!(
+            fallback
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| {
+                    let mut parts = name.split('_');
+                    parts.next() == Some("target")
+                        && parts.next().is_some_and(|year| year.len() == 4)
+                        && parts.next().is_some_and(|month| month.len() == 2)
+                        && parts.next().is_some_and(|day| day.len() == 2)
+                        && parts.next().is_none()
+                })
+        );
     }
 
     #[test]
@@ -441,18 +577,37 @@ mod tests {
             "--target-dir=/tmp",
             "-C",
             "/",
-            "/etc/passwd",
             ".",
             "..",
             "../outside",
             "target/../outside",
             "target/./sub",
             "target//sub",
+            "target",
+            "build",
+            "target/llvm-ir",
+            ".cache/rs2ir_target",
+            r"C:relative\cache",
+            r"\\server",
+            r"\\server\\cache",
+            "C:/cache\\mixed",
         ];
         for bad_dir in malicious_dirs {
             assert!(
                 !RustToolchainConfig::is_valid_target_dir(bad_dir),
                 "应当拦截非法 target_dir 输入: {bad_dir}"
+            );
+        }
+        for absolute in [
+            "/var/cache/albedollvm",
+            r"C:\cache\albedollvm",
+            "C:/cache/albedollvm",
+            r"\\server\share\albedollvm",
+            r"\\?\UNC\server\share\cache",
+        ] {
+            assert!(
+                RustToolchainConfig::is_valid_target_dir(absolute),
+                "应当接受绝对 target_dir: {absolute}"
             );
         }
     }

@@ -14,6 +14,55 @@
 
 ---
 
+## [0.1.1-rc2] - 2026-12-06
+
+### Added
+
+- 新增 `ResolveDeclare` Pass（配置名 `resolve_declare`，短名 `rd`）：扫描模块中的外部
+  函数 / 全局数据声明，批量编译零导入的 `lib-unknown` 动态解析桩，并改写为运行期解析。
+  - **原地跳板（主路径）**：非变参强符号外部函数声明原地改写为 `define internal @foo`，
+    内部调用解析桩并以 `tail call` 转发全部参数；调用点、`ConstantExpr`、PHI、
+    全局函数指针表与 MSVC WinEH funclet 均无需修改。转换时收敛链接属性
+    （`internal` / 默认可见性 / 清除 `dllimport` / 隐式 `dso_local`）、剥离
+    `nocallback` / `memory(...)` / `speculatable` / `willreturn` / `nosync` / `builtin`
+    等失效属性，并透传原调用约定与 Return / 参数 ABI 属性。
+  - **指令级替换（兜底）**：外部全局变量、变参函数、`extern_weak` 函数以及带 Comdat /
+    `preallocated` / `inalloca` / `immarg` 的声明仍走 `ConstantExpr` 展开 + 块顶解析
+    调用 + 操作数替换；无法安全替换的常量级引用会保留原声明。
+- `target_func` 新增外部导入声明分类：`SymbolTarget` 按目标三元组归一化 ELF / Mach-O /
+  COFF x86 / COFF / Wasm 符号名，`DeclKind` / `DeclScope` 支持在规则中区分
+  `import` 与 `definition`，并新增规则级 `level`。
+- **BREAKING**：移除 `[target_func.<pass_name>]` 单 Pass 补充配置（`PassTargetConfig`）。
+  `target_func` 现在只维护显式选择 / 排除规则；各 Pass 的 `other_pct` / 等级必须在
+  自己的配置段（如 `[resolve_declare]`、`[slice_obfuscation]`）中单独设置。
+- `ResolveDeclare` 移除 `keep` / `keep_prefixes` / `max_symbols` 配置项；内置运行时
+  保留表仍由 `enable_builtins` 控制。
+- `ResolveDeclare` 新增**解析桩自递归保护**：解析桩被链接进宿主模块后，其自身依赖的
+  外部符号（`open` / `read` 等）与宿主模块同名声明合并，必须整体排除在本轮改写之外，
+  否则会形成 `_llvm_resolve → lib_unknown::resolve → _llvm_resolve` 的无限递归。
+  该问题由新增的 Cargo 端到端测试（`cfg(unix)` / `cfg(windows)`）发现并覆盖。
+- `ResolveDeclare` 默认只解析 C ABI 外部声明并跳过 `dso_local` 声明，避免把同一链接
+  单元内其他 CGU / 静态库的 Mangled 符号误判为动态导入；可通过显式 `target_func`
+  规则、`resolve_mangled_imports` 与 `resolve_dso_local` 扩大覆盖范围。
+- `rs2ir` 新增 `resolve_sym_multi`，解析桩可对同一符号依次尝试平台归一化名与 ABI
+  修饰名（如 `foo` / `_foo@12`），并内置无锁 `AtomicPtr` 缓存与多档字符串混淆。
+- `SliceObfuscation` 新增 `level = 0`：使用传统 `CasualX/obfstr` 的 `obfbytes!`。
+  宽元素在生成边界按小端字节传入，解密后恢复为目标元素类型；`1..=3` 继续使用 `obfstr2`。
+- `[rust_toolchain] target_dir` 现在必须是绝对路径，支持 POSIX、Windows 盘符与 UNC；
+  相对路径会回退为临时目录下的 `albedollvm/target_YYYY_MM_DD`，避免 Cargo 在各依赖库目录展开缓存。
+
+### Changed
+
+- 抽出 `src/utils/ir_rewrite.rs` 共享 IR 改写工具集（Use 遍历、操作数替换、
+  `ConstantExpr` 展开、PHI 前驱可插桩点判定、WinEH funclet pad 映射与带
+  `"funclet"` operand bundle 的调用构建），`slice_obfuscation` 与 `resolve_declare`
+  复用同一实现，消除了两个 Pass 之间约 800 行重复代码。
+- `resolve_declare` 新增 Cargo 端到端测试（`cfg(unix)` / `cfg(windows)`）：差分对比
+  动态未定义符号表（自实现 ELF64 `.dynsym` 与 PE32/PE32+ 导入目录解析），
+  并校验解析桩 / 跳板 ABI 的运行期正确性。
+
+---
+
 ## [0.1.1-rc1] - 2026-11-29
 
 ### Added
@@ -99,6 +148,7 @@
 
 ---
 
-[Unreleased]: https://github.com/AlbusPhos/albedollvm/compare/v0.1.1-rc1...HEAD
+[Unreleased]: https://github.com/AlbusPhos/albedollvm/compare/v0.1.1-rc2...HEAD
+[0.1.1-rc2]: https://github.com/AlbusPhos/albedollvm/compare/v0.1.1-rc1...v0.1.1-rc2
 [0.1.1-rc1]: https://github.com/AlbusPhos/albedollvm/compare/b8f54ae0c3b4c7c13a7ca7f3472062d72522da0a...v0.1.1-rc1
 [0.1.0]: https://github.com/AlbusPhos/albedollvm/commit/b8f54ae0c3b4c7c13a7ca7f3472062d72522da0a
