@@ -144,7 +144,10 @@ jobs:
             llvm: "21"
             llvm_version: "21.1.8"
             llvm_env: "211"
-            test_toolchain: "1.92.0"
+            # macOS 插件以 -undefined dynamic_lookup 构建，符号须与宿主 rustc
+            # 内置 LLVM 一致；1.92.0 的 LLVM 缺少 Homebrew 21.1.8 的新符号，
+            # 故使用同为 LLVM 21.1.8 的 stable。
+            test_toolchain: "stable"
     steps:
       - uses: actions/checkout@v7
 

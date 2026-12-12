@@ -135,3 +135,12 @@ runs:
         "LLVM_SYS_${{ inputs.llvm_env }}_PREFIX=$root" | Out-File -FilePath $env:GITHUB_ENV -Append
         "$root\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
         Copy-Item $opt (Join-Path $root "bin\opt-${{ inputs.llvm }}.exe") -Force
+
+        # llvm-pass 的 build.rs 无条件传 -isystem，MSVC cl.exe 不识别
+        # （D9002 并把 include 目录当源文件），改用归档内的 clang-cl。
+        $clangCl = Join-Path $root "bin\clang-cl.exe"
+        if (!(Test-Path $clangCl)) {
+          throw "clang-cl.exe not found at $clangCl"
+        }
+        "CC=$clangCl" | Out-File -FilePath $env:GITHUB_ENV -Append
+        "CXX=$clangCl" | Out-File -FilePath $env:GITHUB_ENV -Append
