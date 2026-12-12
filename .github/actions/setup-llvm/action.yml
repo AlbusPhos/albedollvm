@@ -136,11 +136,12 @@ runs:
         "$root\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
         Copy-Item $opt (Join-Path $root "bin\opt-${{ inputs.llvm }}.exe") -Force
 
-        # llvm-pass 的 build.rs 无条件传 -isystem，MSVC cl.exe 不识别
-        # （D9002 并把 include 目录当源文件），改用归档内的 clang-cl。
-        $clangCl = Join-Path $root "bin\clang-cl.exe"
-        if (!(Test-Path $clangCl)) {
-          throw "clang-cl.exe not found at $clangCl"
+        # llvm-pass 的 build.rs 无条件传 -isystem：cl.exe 会忽略该参数并把
+        # 其后的目录当作源文件忽略（D9002/D9027），clang-cl 则直接报错。
+        # 让默认 cl.exe 通过 INCLUDE 环境变量找到 LLVM 头文件即可绕开该问题。
+        $includeDir = Join-Path $root "include"
+        if (!(Test-Path $includeDir)) {
+          throw "LLVM include directory not found at $includeDir"
         }
-        "CC=$clangCl" | Out-File -FilePath $env:GITHUB_ENV -Append
-        "CXX=$clangCl" | Out-File -FilePath $env:GITHUB_ENV -Append
+        $includePath = if ($env:INCLUDE) { "$includeDir;$env:INCLUDE" } else { $includeDir }
+        "INCLUDE=$includePath" | Out-File -FilePath $env:GITHUB_ENV -Append
