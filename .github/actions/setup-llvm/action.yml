@@ -51,31 +51,58 @@ runs:
       uses: actions/cache@v4
       with:
         path: ${{ runner.temp }}/llvm-${{ inputs.llvm_version }}
-        key: llvm-${{ inputs.llvm_version }}-windows-x64
+        # v2: avoid reusing a cache written by the old tar-based extraction.
+        key: llvm-${{ inputs.llvm_version }}-windows-x64-v2
 
     - name: Install LLVM (Windows)
       if: runner.os == 'Windows' && steps.cache.outputs.cache-hit != 'true'
       shell: pwsh
       run: |
         $ErrorActionPreference = "Stop"
+        $ProgressPreference = "SilentlyContinue"
         $version = "${{ inputs.llvm_version }}"
         $root = Join-Path $env:RUNNER_TEMP "llvm-$version"
         $archive = Join-Path $env:RUNNER_TEMP "llvm-$version.tar.xz"
+        $tarFile = Join-Path $env:RUNNER_TEMP "clang+llvm-$version-x86_64-pc-windows-msvc.tar"
         $url = "https://github.com/llvm/llvm-project/releases/download/llvmorg-$version/clang+llvm-$version-x86_64-pc-windows-msvc.tar.xz"
+
+        # Defender 实时扫描会把 4~5 GB 的小文件解压拖到几十分钟；仅排除临时目录。
+        try {
+          Add-MpPreference -ExclusionPath $env:RUNNER_TEMP, $root -ErrorAction Stop
+        } catch {
+          Write-Warning "无法添加 Defender 排除路径（继续执行）: $_"
+        }
+
+        $sevenZip = Join-Path $env:ProgramFiles "7-Zip\7z.exe"
+        if (!(Test-Path $sevenZip)) {
+          $sevenZip = "7z"
+        }
 
         New-Item -ItemType Directory -Force -Path $root | Out-Null
         curl.exe -L --fail --retry 3 -o $archive $url
 
-        # 使用 Windows 自带 bsdtar（支持 xz）；Git Bash 的 GNU tar 可能缺少 xz 支持。
-        $tar = Join-Path $env:SystemRoot "System32\tar.exe"
-        if (!(Test-Path $tar)) {
-          throw "Windows tar.exe not found at $tar"
-        }
-        & $tar -xf $archive -C $root --strip-components=1
+        # 分两步解压，-aoa 强制覆盖，-bd 关闭进度输出，避免任何交互提示。
+        & $sevenZip x $archive "-o$env:RUNNER_TEMP" -aoa -bd -y
         if ($LASTEXITCODE -ne 0) {
-          throw "LLVM archive extraction failed with exit code $LASTEXITCODE"
+          throw "7z x $archive failed with exit code $LASTEXITCODE"
         }
-        Remove-Item $archive
+        if (!(Test-Path $tarFile)) {
+          throw "expected tar file not found: $tarFile"
+        }
+
+        & $sevenZip x $tarFile "-o$root" -aoa -bd -y
+        if ($LASTEXITCODE -ne 0) {
+          throw "7z x $tarFile failed with exit code $LASTEXITCODE"
+        }
+
+        # clang+llvm-<version>-... 顶层目录拉平到 $root。
+        $inner = Get-ChildItem $root -Directory -Filter "clang+llvm-*" | Select-Object -First 1
+        if ($null -ne $inner) {
+          Get-ChildItem $inner.FullName -Force | Move-Item -Destination $root -Force
+          Remove-Item $inner.FullName -Recurse -Force
+        }
+
+        Remove-Item $archive, $tarFile -Force -ErrorAction SilentlyContinue
 
     - name: Configure LLVM (Windows)
       if: runner.os == 'Windows'
@@ -87,8 +114,18 @@ runs:
         if (!(Test-Path $config)) {
           throw "llvm-config.exe not found at $config"
         }
+        $versionOutput = & $config --version
+        if ($LASTEXITCODE -ne 0) {
+          throw "llvm-config --version failed with exit code $LASTEXITCODE"
+        }
+        Write-Host "LLVM version: $versionOutput"
+
+        $opt = Join-Path $root "bin\opt.exe"
+        if (!(Test-Path $opt)) {
+          throw "opt.exe not found at $opt"
+        }
 
         "LLVM_CONFIG_PATH=$config" | Out-File -FilePath $env:GITHUB_ENV -Append
         "LLVM_SYS_${{ inputs.llvm_env }}_PREFIX=$root" | Out-File -FilePath $env:GITHUB_ENV -Append
         "$root\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
-        Copy-Item (Join-Path $root "bin\opt.exe") (Join-Path $root "bin\opt-${{ inputs.llvm }}.exe") -Force
+        Copy-Item $opt (Join-Path $root "bin\opt-${{ inputs.llvm }}.exe") -Force
