@@ -45,8 +45,11 @@ fn main() {
         println!("cargo:rerun-if-changed=assets/symbols/{}", asset.file);
 
         let path = PathBuf::from("assets/symbols").join(asset.file);
-        let bytes =
+        let raw =
             fs::read(&path).unwrap_or_else(|err| panic!("读取 {} 失败: {err}", path.display()));
+        // Windows 上 Git 可能把文本转为 CRLF（.gitattributes 已锁定 LF，
+        // 这里再做一次归一化兜底）；符号本身是 ASCII 标识符，不含 CR。
+        let bytes: Vec<u8> = raw.into_iter().filter(|&byte| byte != b'\r').collect();
         validate(&bytes, asset.file, asset.allow_empty);
 
         let compressed = lz4_flex::compress_prepend_size(&bytes);
