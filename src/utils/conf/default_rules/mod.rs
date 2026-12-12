@@ -10,12 +10,14 @@
 
 //! 内置默认规则表。
 //!
-//! [`resolve_declare_whitelist`] 的数据从 `assets/symbols/*.symbols` 编译期嵌入，
-//! 由 `cargo xtask symbols fetch` 从 `lib-unknown-sys` 的 `SYSTEM_DIRS`、musl、
-//! Android NDK、Windows System32 / SysWOW64 与 macOS SDK 生成，并在 CI 中定期更新。生成时会剔除
-//! `deny-exact.txt` / `deny-prefixes.txt` 中由链接单元、CRT 或加载器提供的符号。
+//! [`resolve_declare_whitelist`] 的数据从 `assets/symbols/*.symbols` 编译期嵌入：
+//! `build.rs` 先将其 LZ4 压缩到 `OUT_DIR`，运行时在首次查询时用 `LazyLock`
+//! 懒解压。源资产由 `cargo xtask symbols fetch` 从 `lib-unknown-sys` 的
+//! `SYSTEM_DIRS`、musl、Android NDK、Windows System32 / SysWOW64 与 macOS SDK
+//! 生成，并在 CI 中定期更新。生成时会剔除 `deny-exact.txt` / `deny-prefixes.txt`
+//! 中由链接单元、CRT 或加载器提供的符号。
 //!
-//! 运行时不做任何解析或分配：资产每行一个符号、严格递增，查找使用行内二分。
+//! 首次查询后不再分配：资产每行一个符号、严格递增，查找使用字节行二分。
 
 pub mod resolve_declare_whitelist;
 
@@ -26,45 +28,27 @@ use resolve_declare_whitelist::{COFF_SYMBOLS, ELF_SYMBOLS, MACHO_SYMBOLS};
 
 use super::target_func::SymbolTarget;
 
-static ELF_BLOBS: &[&str] = &[ELF_SYMBOLS];
-static MACHO_BLOBS: &[&str] = &[MACHO_SYMBOLS];
-static COFF_BLOBS: &[&str] = &[COFF_SYMBOLS];
-static ALL_BLOBS: &[&str] = &[ELF_SYMBOLS, MACHO_SYMBOLS, COFF_SYMBOLS];
-
-/// 返回给定目标平台需要查询的白名单分区。
-#[inline]
-fn sets_for(target: SymbolTarget) -> &'static [&'static str] {
-    match target {
-        SymbolTarget::Elf => ELF_BLOBS,
-        SymbolTarget::MachO => MACHO_BLOBS,
-        SymbolTarget::Coff | SymbolTarget::CoffX86 => COFF_BLOBS,
-        // 未知 / WebAssembly 目标保守地查询全部分区。
-        SymbolTarget::Unknown | SymbolTarget::Wasm => ALL_BLOBS,
-    }
-}
-
-/// 在按字节序排列、以 `\n` 分隔的静态字符串中二分查找一行。
+/// 在按字节序排列、以 `\n` 分隔的静态字节串中二分查找一行。
 ///
-/// 资产格式由 `cargo xtask symbols check` 保证：严格递增、无空行、末尾换行。
-/// 该实现不分配堆内存，也不在启动时构建索引。
+/// 资产格式由 `build.rs` 和 `cargo xtask symbols check` 共同保证：
+/// 纯 ASCII、严格递增、无空行、末尾换行。首次调用会触发 LZ4 懒解压，
+/// 之后的查找不分配堆内存，也不构建索引。
 #[inline]
-fn contains_sorted_line(blob: &str, needle: &str) -> bool {
-    let bytes = blob.as_bytes();
-    let needle = needle.as_bytes();
-    if bytes.is_empty() || needle.is_empty() {
+fn contains_sorted_line(blob: &[u8], needle: &[u8]) -> bool {
+    if blob.is_empty() || needle.is_empty() {
         return false;
     }
 
-    let (mut lo, mut hi) = (0usize, bytes.len());
+    let (mut lo, mut hi) = (0usize, blob.len());
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
-        let start = memrchr(b'\n', &bytes[..mid]).map_or(0, |index| index + 1);
-        let end = memchr(b'\n', &bytes[mid..]).map_or(bytes.len(), |index| mid + index);
-        let line = &bytes[start..end];
+        let start = memrchr(b'\n', &blob[..mid]).map_or(0, |index| index + 1);
+        let end = memchr(b'\n', &blob[mid..]).map_or(blob.len(), |index| mid + index);
+        let line = &blob[start..end];
 
         match line.cmp(needle) {
             Ordering::Equal => return true,
-            Ordering::Less => lo = (end + 1).min(bytes.len()),
+            Ordering::Less => lo = (end + 1).min(blob.len()),
             Ordering::Greater => {
                 if start == 0 {
                     return false;
@@ -79,10 +63,22 @@ fn contains_sorted_line(blob: &str, needle: &str) -> bool {
 /// 判断单个符号名是否位于目标平台的系统库白名单中。
 #[inline]
 pub fn is_whitelisted(name: &str, target: SymbolTarget) -> bool {
-    !name.is_empty()
-        && sets_for(target)
-            .iter()
-            .any(|blob| contains_sorted_line(blob, name))
+    let needle = name.as_bytes();
+    if needle.is_empty() {
+        return false;
+    }
+
+    match target {
+        SymbolTarget::Elf => contains_sorted_line(&ELF_SYMBOLS, needle),
+        SymbolTarget::MachO => contains_sorted_line(&MACHO_SYMBOLS, needle),
+        SymbolTarget::Coff | SymbolTarget::CoffX86 => contains_sorted_line(&COFF_SYMBOLS, needle),
+        // 未知 / WebAssembly 目标保守地查询全部分区。
+        SymbolTarget::Unknown | SymbolTarget::Wasm => {
+            contains_sorted_line(&ELF_SYMBOLS, needle)
+                || contains_sorted_line(&MACHO_SYMBOLS, needle)
+                || contains_sorted_line(&COFF_SYMBOLS, needle)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -104,25 +100,27 @@ mod tests {
 
     #[test]
     fn contains_sorted_line_handles_edges() {
-        let blob = "alpha\nbeta\ndelta\n";
-        assert!(contains_sorted_line(blob, "alpha"));
-        assert!(contains_sorted_line(blob, "beta"));
-        assert!(contains_sorted_line(blob, "delta"));
-        assert!(!contains_sorted_line(blob, "gamma"));
-        assert!(!contains_sorted_line(blob, "zeta"));
-        assert!(!contains_sorted_line(blob, ""));
-        assert!(!contains_sorted_line("", "alpha"));
-        assert!(!contains_sorted_line("alpha\nbeta", "bet"));
+        let blob = b"alpha\nbeta\ndelta\n";
+        assert!(contains_sorted_line(blob, b"alpha"));
+        assert!(contains_sorted_line(blob, b"beta"));
+        assert!(contains_sorted_line(blob, b"delta"));
+        assert!(!contains_sorted_line(blob, b"gamma"));
+        assert!(!contains_sorted_line(blob, b"zeta"));
+        assert!(!contains_sorted_line(blob, b""));
+        assert!(!contains_sorted_line(b"", b"alpha"));
+        assert!(!contains_sorted_line(b"alpha\nbeta", b"bet"));
     }
 
     #[test]
-    fn whitelists_are_sorted_deduped_and_non_empty() {
+    fn decompressed_whitelists_are_sorted_deduped_and_non_empty() {
         for (label, blob, allow_empty) in [
-            ("ELF", ELF_SYMBOLS, false),
-            ("Mach-O", MACHO_SYMBOLS, true),
-            ("COFF", COFF_SYMBOLS, false),
+            ("ELF", &**ELF_SYMBOLS, false),
+            ("Mach-O", &**MACHO_SYMBOLS, true),
+            ("COFF", &**COFF_SYMBOLS, false),
         ] {
-            let lines: Vec<&str> = blob.lines().collect();
+            let text = std::str::from_utf8(blob)
+                .unwrap_or_else(|err| panic!("{label} 白名单必须是 ASCII: {err}"));
+            let lines: Vec<&str> = text.lines().collect();
             if lines.is_empty() {
                 assert!(
                     allow_empty,
@@ -154,11 +152,13 @@ mod tests {
         let exact = deny_lines(DENY_EXACT);
         let prefixes = deny_lines(DENY_PREFIXES);
         for (label, blob) in [
-            ("ELF", ELF_SYMBOLS),
-            ("Mach-O", MACHO_SYMBOLS),
-            ("COFF", COFF_SYMBOLS),
+            ("ELF", &**ELF_SYMBOLS),
+            ("Mach-O", &**MACHO_SYMBOLS),
+            ("COFF", &**COFF_SYMBOLS),
         ] {
-            for line in blob.lines() {
+            let text = std::str::from_utf8(blob)
+                .unwrap_or_else(|err| panic!("{label} 白名单必须是 ASCII: {err}"));
+            for line in text.lines() {
                 assert!(
                     !exact.contains(&line),
                     "{label} 资产不应包含永久保留符号 {line:?}"

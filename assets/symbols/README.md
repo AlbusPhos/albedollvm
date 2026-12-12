@@ -1,7 +1,8 @@
 # resolve_declare 系统库白名单资产
 
-这三个文件是 `resolve_declare` 白名单的**唯一事实源**，编译期由
-`src/utils/conf/default_rules/resolve_declare_whitelist.rs` 通过 `include_str!` 嵌入。
+这三个文件是 `resolve_declare` 白名单的**唯一事实源**。`build.rs` 在构建期
+用 LZ4 压缩到 `OUT_DIR`，`src/utils/conf/default_rules/resolve_declare_whitelist.rs`
+通过 `include_bytes!` 嵌入压缩数据，首次查询时用 `LazyLock` 懒解压。
 
 ## 文件
 

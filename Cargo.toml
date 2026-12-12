@@ -147,6 +147,11 @@ dashmap = "6"
 rustc-hash = "2"
 base64 = "0.23"
 memchr = "2"
+lz4_flex = { version = "0.13", default-features = false, features = ["std", "safe-decode"] }
+
+
+[build-dependencies]
+lz4_flex = { version = "0.13", default-features = false, features = ["std", "safe-encode"] }
 
 
 [profile.release]

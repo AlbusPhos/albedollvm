@@ -14,10 +14,15 @@
 
 ### Changed
 
+- `resolve_declare` 白名单增加构建期 LZ4 压缩：`build.rs` 将
+  `assets/symbols/*.symbols` 压缩到 `OUT_DIR`，运行时通过 `include_bytes!`
+  嵌入并在首次查询时用 `LazyLock<Box<[u8]>>` 懒解压；查找改为解压字节上的
+  零分配行二分。当前资产约 2.75 MB，LZ4 后约 1.10 MB（2.49x），减少约
+  1.65 MB 只读数据。
 - `resolve_declare` 的系统库白名单改为资产化维护：删除
   `tools/gen_resolve_whitelist.py` 与 70k 行生成源，数据迁移到
   `assets/symbols/{elf,macho,coff}.symbols`，由新的 Rust `xtask` 抓取、剔除、
-  排序和校验；编译期通过 `include_str!` 嵌入，运行时使用零分配的行内二分查找。
+  排序和校验；数据由 `build.rs` 压缩后嵌入，运行时使用字节行内二分查找。
   `cargo xtask symbols check` 纳入 CI，`.github/workflows/symbols.yml` 定时从
   `lib-unknown-sys` 的 `SYSTEM_DIRS`、musl、Android NDK、Windows
   System32/SysWOW64 与 macOS SDK `.tbd` 更新白名单并开 PR。生成器按 resolver

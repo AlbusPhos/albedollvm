@@ -94,11 +94,12 @@ LLVM_SYS_221_PREFIX=/opt/llvm-22 \
 `ZSTD_*`、`BZ2_*`、`sqlite3_*` 等库已作为系统共享库安装，resolver 能解析它们，
 白名单也会放行。
 
-白名单按目标平台分区，数据保存在
+白名单按目标平台分区，源数据保存在
 `assets/symbols/elf.symbols` / `macho.symbols` / `coff.symbols`，由
-`cargo xtask symbols` 抓取、剔除、排序和校验；编译期通过 `include_str!`
-嵌入 `src/utils/conf/default_rules/resolve_declare_whitelist.rs`，运行时使用
-**零分配的行内二分查找**，不做任何解析或索引构建。
+`cargo xtask symbols` 抓取、剔除、排序和校验。`build.rs` 在构建期用 LZ4
+压缩到 `OUT_DIR`，编译期通过 `include_bytes!` 嵌入
+`src/utils/conf/default_rules/resolve_declare_whitelist.rs`；首次查询时用
+`LazyLock` 懒解压，之后使用**零分配的字节行内二分查找**，不做额外解析或索引构建。
 
 常规开发只需校验已提交资产（不联网）：
 
