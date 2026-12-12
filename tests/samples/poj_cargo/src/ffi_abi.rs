@@ -74,13 +74,27 @@ unsafe extern "C" {
 
 #[cfg(unix)]
 pub async fn test_unix_posix_abi() -> Result<()> {
-    let a = [0x11_u8, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
-    let mut b = a;
-    let eq = unsafe { memcmp(a.as_ptr().cast(), b.as_ptr().cast(), a.len()) };
+    // black_box 阻止 LLVM 在常量数组上把 memcmp 折叠成 `a != b`（丢失符号位）；
+    // LLVM 22 的 stub_mem_builtins 构建曾因此把 `memcmp < 0` 误优化为 `setne`。
+    let a = std::hint::black_box([0x11_u8, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88]);
+    let mut b = std::hint::black_box(a);
+    let eq = unsafe {
+        memcmp(
+            std::hint::black_box(a.as_ptr().cast()),
+            std::hint::black_box(b.as_ptr().cast()),
+            std::hint::black_box(a.len()),
+        )
+    };
     ensure!(eq == 0, "Unix memcmp expected 0, got {eq}");
 
     b[7] = 0x99;
-    let neq = unsafe { memcmp(a.as_ptr().cast(), b.as_ptr().cast(), a.len()) };
+    let neq = std::hint::black_box(unsafe {
+        memcmp(
+            std::hint::black_box(a.as_ptr().cast()),
+            std::hint::black_box(b.as_ptr().cast()),
+            std::hint::black_box(a.len()),
+        )
+    });
     ensure!(neq < 0, "Unix memcmp expected < 0, got {neq}");
     Ok(())
 }
