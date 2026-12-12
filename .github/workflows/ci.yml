@@ -180,6 +180,11 @@ jobs:
         shell: bash
         run: echo "OLLVM_TEST_TARGET=x86_64-pc-windows-msvc" >> "$GITHUB_ENV"
 
+      - name: Configure test target (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: echo "OLLVM_TEST_TARGET=aarch64-apple-darwin" >> "$GITHUB_ENV"
+
       - name: Verify test toolchain LLVM major
         shell: bash
         run: |

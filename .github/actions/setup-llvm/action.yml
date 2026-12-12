@@ -51,8 +51,8 @@ runs:
       uses: actions/cache@v4
       with:
         path: ${{ runner.temp }}/llvm-${{ inputs.llvm_version }}
-        # v2: avoid reusing a cache written by the old tar-based extraction.
-        key: llvm-${{ inputs.llvm_version }}-windows-x64-v2
+        # v3: avoid reusing a cache written by the old tar-based extraction.
+        key: llvm-${{ inputs.llvm_version }}-windows-x64-v3
 
     - name: Install LLVM (Windows)
       if: runner.os == 'Windows' && steps.cache.outputs.cache-hit != 'true'
@@ -63,7 +63,6 @@ runs:
         $version = "${{ inputs.llvm_version }}"
         $root = Join-Path $env:RUNNER_TEMP "llvm-$version"
         $archive = Join-Path $env:RUNNER_TEMP "llvm-$version.tar.xz"
-        $tarFile = Join-Path $env:RUNNER_TEMP "clang+llvm-$version-x86_64-pc-windows-msvc.tar"
         $url = "https://github.com/llvm/llvm-project/releases/download/llvmorg-$version/clang+llvm-$version-x86_64-pc-windows-msvc.tar.xz"
 
         # Defender 实时扫描会把 4~5 GB 的小文件解压拖到几十分钟；仅排除临时目录。
@@ -86,9 +85,16 @@ runs:
         if ($LASTEXITCODE -ne 0) {
           throw "7z x $archive failed with exit code $LASTEXITCODE"
         }
-        if (!(Test-Path $tarFile)) {
-          throw "expected tar file not found: $tarFile"
+        # 7z 把 llvm-<version>.tar.xz 解成同目录下的 llvm-<version>.tar
+        # （不是上游 archive 名 clang+llvm-...tar），按实际产物发现。
+        $tarFileItem = Get-ChildItem $env:RUNNER_TEMP -Filter "*.tar" -File |
+          Sort-Object Length -Descending | Select-Object -First 1
+        if ($null -eq $tarFileItem) {
+          $found = (Get-ChildItem $env:RUNNER_TEMP -File | Select-Object -ExpandProperty Name) -join ", "
+          throw "expected extracted .tar file not found in $env:RUNNER_TEMP (found: $found)"
         }
+        $tarFile = $tarFileItem.FullName
+        Write-Host "Extracted intermediate tar: $tarFile ($($tarFileItem.Length) bytes)"
 
         & $sevenZip x $tarFile "-o$root" -aoa -bd -y
         if ($LASTEXITCODE -ne 0) {

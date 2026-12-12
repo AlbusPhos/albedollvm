@@ -38,6 +38,22 @@ obfstr = "0.4.6"
 lib-unknown-sys = { version = "0.7.2", default-features = false, features = ["sys-unix", "sys-win", "sys-auto-open", "sys-cache-64"] }
 "#;
 
+/// 临时 IR 工程的实际编译 target。
+///
+/// `OLLVM_TEST_TARGET` 优先于配置中的 `target`：CI 在非 Linux 主机上
+/// 跑同一套单测时，仓库根 `ollvm.toml` 固定的
+/// `x86_64-unknown-linux-gnu` 在 Windows/macOS 上没有对应 std，
+/// 会让全部 rs2ir 单测因 `can't find crate for core` 失败。
+fn effective_target(tc_cfg: &RustToolchainConfig) -> Option<String> {
+    if let Ok(value) = std::env::var("OLLVM_TEST_TARGET") {
+        let trimmed = value.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_owned());
+        }
+    }
+    tc_cfg.target().map(ToOwned::to_owned)
+}
+
 /// 根据工具链配置生成对应的 `Cargo.toml` 依赖项、`src/lib.rs` 头部代码及锁缓存标识
 fn build_allocator_parts(tc_cfg: &RustToolchainConfig) -> (String, String, &'static str) {
     match tc_cfg.allocator() {
@@ -456,8 +472,8 @@ fn compile_mem_builtins_ir() -> Result<String, String> {
             .chars()
             .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
             .collect::<String>(),
-        tc_cfg
-            .target()
+        effective_target(tc_cfg)
+            .as_deref()
             .unwrap_or("host")
             .chars()
             .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
@@ -554,7 +570,8 @@ fn panic(_: &PanicInfo) -> ! {
     fs::write(src_dir.join("lib.rs"), lib_rs)
         .map_err(|err| format!("写入 mem-builtins lib.rs 失败: {err}"))?;
 
-    let release_dir = match tc_cfg.target() {
+    let effective_target = effective_target(tc_cfg);
+    let release_dir = match effective_target.as_deref() {
         Some(triple) => shared_target_dir.join(triple).join("release"),
         None => shared_target_dir.join("release"),
     };
@@ -565,7 +582,7 @@ fn panic(_: &PanicInfo) -> ! {
         .arg("--release")
         .arg("--manifest-path")
         .arg(&manifest_path);
-    if let Some(triple) = tc_cfg.target() {
+    if let Some(triple) = effective_target.as_deref() {
         cmd.arg("--target").arg(triple);
     }
     cmd.arg("--")
@@ -719,7 +736,8 @@ incremental = false
     }
 
     // 确定本次编译产物所在的 release 目录
-    let release_dir = match tc_cfg.target() {
+    let effective_target = effective_target(tc_cfg);
+    let release_dir = match effective_target.as_deref() {
         Some(triple) => shared_target_dir.join(triple).join("release"),
         None => shared_target_dir.join("release"),
     };
@@ -731,7 +749,7 @@ incremental = false
         .arg("--release")
         .arg("--manifest-path")
         .arg(&manifest_path);
-    if let Some(triple) = tc_cfg.target() {
+    if let Some(triple) = effective_target.as_deref() {
         cmd.arg("--target").arg(triple);
     }
     // 显式指定 .ll 输出路径（输出在私有的 poj 目录下），不受不同版本 Cargo 的布局影响
