@@ -146,10 +146,10 @@ runs:
         $includePath = if ($env:INCLUDE) { "$includeDir;$env:INCLUDE" } else { $includeDir }
         "INCLUDE=$includePath" | Out-File -FilePath $env:GITHUB_ENV -Append
 
-        # 生成 cl.bat 包装器：把 llvm-pass 传来的 -isystem <dir> 改写为 /I<dir>，
-        # 把 --cxxflags 里的 -MD 改写为 /MT（与官方归档静态库的 /MT 对齐）。
-        # 命名为 cl.bat 让 cc 识别为 MSVC 编译器；保留 CFLAGS/CXXFLAGS=/MT
-        # 作为兜底。
+        # 编译一个原生 cl.exe 包装器（批处理的参数重组在括号块内展开不可靠）：
+        # 把 llvm-pass 传来的 -isystem <dir> 改写为 /I<dir>，把 --cxxflags
+        # 里的 -MD 改写为 /MT（与官方归档静态库对齐）。命名为 cl.exe 让 cc
+        # 识别为 MSVC 编译器；CFLAGS/CXXFLAGS=/MT 保留作为兜底。
         $clExe = Get-ChildItem "$env:ProgramFiles\Microsoft Visual Studio\2022\*\VC\Tools\MSVC\*\bin\Hostx64\x64\cl.exe" |
           Sort-Object FullName -Descending | Select-Object -First 1
         if ($null -eq $clExe) {
@@ -157,37 +157,45 @@ runs:
         }
         $wrapperDir = Join-Path $env:RUNNER_TEMP "compiler-wrapper"
         New-Item -ItemType Directory -Force -Path $wrapperDir | Out-Null
-        $wrapper = Join-Path $wrapperDir "cl.bat"
+        $wrapper = Join-Path $wrapperDir "cl.exe"
+        $realClEscaped = $clExe.FullName -replace '\\', '\\'
+        $wrapperSrc = Join-Path $wrapperDir "clwrap.c"
         $wrapperBody = @"
-        @echo off
-        setlocal EnableDelayedExpansion
-        set "ARGS="
-        :loop
-        if "%~1"=="" goto run
-        if "%~1"=="-isystem" (
-          shift
-          set "ARGS=!ARGS! /I%~1"
-          shift
-          goto loop
-        )
-        if "%~1"=="-MD" (
-          set "ARGS=!ARGS! /MT"
-          shift
-          goto loop
-        )
-        if "%~1"=="-MDd" (
-          set "ARGS=!ARGS! /MTd"
-          shift
-          goto loop
-        )
-        set "ARGS=!ARGS! %~1"
-        shift
-        goto loop
-        :run
-        "$($clExe.FullName)" %ARGS%
-        exit /b %ERRORLEVEL%
+        #include <process.h>
+        #include <stdio.h>
+        #include <stdlib.h>
+        #include <string.h>
+        static const char *const REAL_CL = "$realClEscaped";
+        int main(int argc, char **argv) {
+          const char **nargv = malloc(sizeof(char *) * (size_t)(argc + 2));
+          char buf[1024];
+          int n = 0;
+          if (!nargv) return 2;
+          nargv[n++] = REAL_CL;
+          for (int i = 1; i < argc; i++) {
+            if (strcmp(argv[i], "-isystem") == 0 && i + 1 < argc) {
+              i++;
+              snprintf(buf, sizeof(buf), "/I%s", argv[i]);
+              nargv[n++] = _strdup(buf);
+            } else if (strcmp(argv[i], "-MD") == 0) {
+              nargv[n++] = "/MT";
+            } else if (strcmp(argv[i], "-MDd") == 0) {
+              nargv[n++] = "/MTd";
+            } else {
+              nargv[n++] = argv[i];
+            }
+          }
+          nargv[n] = NULL;
+          int rc = _spawnv(_P_WAIT, REAL_CL, nargv);
+          return rc < 0 ? 1 : rc;
+        }
         "@
-        $wrapperBody | Set-Content $wrapper
+        $wrapperBody | Set-Content $wrapperSrc
+        $clangCl = Join-Path $root "bin\clang-cl.exe"
+        & $clangCl /MT /nologo $wrapperSrc "/Fe$wrapper"
+        if ($LASTEXITCODE -ne 0) {
+          throw "clang-cl wrapper compile failed with exit code $LASTEXITCODE"
+        }
         "CC=$wrapper" | Out-File -FilePath $env:GITHUB_ENV -Append
         "CXX=$wrapper" | Out-File -FilePath $env:GITHUB_ENV -Append
         Write-Host "Compiler wrapper: $wrapper -> $($clExe.FullName)"
