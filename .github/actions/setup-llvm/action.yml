@@ -174,3 +174,9 @@ runs:
         $rustflags = $linkFlags -join " "
         Write-Host "Windows plugin RUSTFLAGS: $rustflags"
         "RUSTFLAGS=$rustflags" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+        # 官方归档的静态库是 /MT 构建的，而 llvm-config --cxxflags 带 -MD；
+        # 用 target 专属的 CXXFLAGS/CFLAGS 在最后追加 /MT 对齐三方 CRT。
+        # （llvm-sys 会覆盖通用 CFLAGS，target 专属变量优先级更高。）
+        "CFLAGS_x86_64_pc_windows_msvc=/MT" | Out-File -FilePath $env:GITHUB_ENV -Append
+        "CXXFLAGS_x86_64_pc_windows_msvc=/MT" | Out-File -FilePath $env:GITHUB_ENV -Append
