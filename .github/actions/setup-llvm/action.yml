@@ -39,7 +39,8 @@ runs:
         echo "LLVM_CONFIG_PATH=$prefix/bin/llvm-config" >> "$GITHUB_ENV"
         echo "LLVM_SYS_${{ inputs.llvm_env }}_PREFIX=$prefix" >> "$GITHUB_ENV"
         echo "$prefix/bin" >> "$GITHUB_PATH"
-        echo "DYLD_LIBRARY_PATH=$prefix/lib${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}" >> "$GITHUB_ENV"
+        # 不要把 LLVM 21 塞进 DYLD_LIBRARY_PATH：stable rustc 自带 LLVM 23，
+        # 会被 21 的 libLLVM.dylib 覆盖。插件通过 build.rs 写入 rpath。
         mkdir -p "$RUNNER_TEMP/llvm-bin"
         ln -sf "$prefix/bin/opt" "$RUNNER_TEMP/llvm-bin/opt-${{ inputs.llvm }}"
         echo "$RUNNER_TEMP/llvm-bin" >> "$GITHUB_PATH"
@@ -64,12 +65,15 @@ runs:
 
         New-Item -ItemType Directory -Force -Path $root | Out-Null
         curl.exe -L --fail --retry 3 -o $archive $url
-        tar -xf $archive -C $root
 
-        $inner = Get-ChildItem $root -Directory -Filter "clang+llvm-*" | Select-Object -First 1
-        if ($null -ne $inner) {
-          Get-ChildItem $inner.FullName -Force | Move-Item -Destination $root
-          Remove-Item $inner.FullName -Recurse -Force
+        # 使用 Windows 自带 bsdtar（支持 xz）；Git Bash 的 GNU tar 可能缺少 xz 支持。
+        $tar = Join-Path $env:SystemRoot "System32\tar.exe"
+        if (!(Test-Path $tar)) {
+          throw "Windows tar.exe not found at $tar"
+        }
+        & $tar -xf $archive -C $root --strip-components=1
+        if ($LASTEXITCODE -ne 0) {
+          throw "LLVM archive extraction failed with exit code $LASTEXITCODE"
         }
         Remove-Item $archive
 

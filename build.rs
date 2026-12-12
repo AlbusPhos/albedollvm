@@ -38,6 +38,7 @@ const ASSETS: &[Asset] = &[
 ];
 
 fn main() {
+    add_llvm_rpath();
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR 未设置"));
 
     for asset in ASSETS {
@@ -53,6 +54,23 @@ fn main() {
         fs::write(&out, compressed)
             .unwrap_or_else(|err| panic!("写入 {} 失败: {err}", out.display()));
     }
+}
+
+/// 在 macOS 上给插件写入 LLVM 的 rpath，避免依赖全局 DYLD_LIBRARY_PATH。
+///
+/// 全局 DYLD_LIBRARY_PATH 会让 stable rustc 错误加载 LLVM 21 的 libLLVM.dylib，
+/// 而 rustc 自身可能是用 LLVM 22/23 构建的。只把 rpath 写进本插件更安全。
+fn add_llvm_rpath() {
+    if !cfg!(target_os = "macos") {
+        return;
+    }
+    let Some(prefix) = env::vars().find_map(|(key, value)| {
+        (key.starts_with("LLVM_SYS_") && key.ends_with("_PREFIX")).then_some(value)
+    }) else {
+        return;
+    };
+    let lib = PathBuf::from(prefix).join("lib");
+    println!("cargo:rustc-link-arg=-Wl,-rpath,{}", lib.display());
 }
 
 fn validate(bytes: &[u8], file: &str, allow_empty: bool) {
