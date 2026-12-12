@@ -149,7 +149,8 @@ runs:
         # llvm-pass 通过 inkwell 的 no-llvm-linking 特性不链接 LLVM，本应由
         # 宿主进程在加载时提供符号（Linux/macOS 有对应处理，Windows 没有）。
         # 因此在 Windows 上显式静态链接 LLVM 组件库到插件 cdylib。
-        $staticLibs = & $config --libnames --link-static --libs core
+        # 不加 --libs core：该过滤只给出 7 个组件，覆盖不了 C API 的全部符号。
+        $staticLibs = & $config --libnames --link-static
         if ($LASTEXITCODE -ne 0) {
           throw "llvm-config --libnames failed with exit code $LASTEXITCODE"
         }
@@ -166,7 +167,9 @@ runs:
         foreach ($raw in ($systemLibs -split "\s+")) {
           $name = $raw.Trim().Trim('"')
           if ($name.EndsWith(".lib")) { $name = $name.Substring(0, $name.Length - 4) }
-          if ($name) { $linkFlags += "-l"; $linkFlags += "dylib=$name" }
+          # libxml2s 是 LLVM 构建用的第三方库，runner 上不在默认库路径中；
+          # LLVMSupport 的 XMLPrinter 组件本次不会被拉入，跳过以免找不到库。
+          if ($name -and $name -ne "libxml2s") { $linkFlags += "-l"; $linkFlags += "dylib=$name" }
         }
         $rustflags = $linkFlags -join " "
         Write-Host "Windows plugin RUSTFLAGS: $rustflags"
