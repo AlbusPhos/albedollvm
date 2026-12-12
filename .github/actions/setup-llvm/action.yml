@@ -171,6 +171,55 @@ runs:
           # LLVMSupport 的 XMLPrinter 组件本次不会被拉入，跳过以免找不到库。
           if ($name -and $name -ne "libxml2s") { $linkFlags += "-l"; $linkFlags += "dylib=$name" }
         }
+        # 官方 Windows 归档未构建 Mips/Lanai/Sparc/MSP430/XCore/AMDGPU/
+        # Hexagon/PowerPC/SystemZ/LoongArch 等 target，而 inkwell 的
+        # target-all 无条件引用这些 LLVMInitialize* 符号。用空桩补齐。
+        $stubNames = @(
+          "LLVMInitializeAMDGPUAsmParser", "LLVMInitializeAMDGPUAsmPrinter",
+          "LLVMInitializeAMDGPUTarget", "LLVMInitializeAMDGPUTargetInfo",
+          "LLVMInitializeAMDGPUTargetMC",
+          "LLVMInitializeHexagonAsmPrinter", "LLVMInitializeHexagonDisassembler",
+          "LLVMInitializeHexagonTarget", "LLVMInitializeHexagonTargetInfo",
+          "LLVMInitializeHexagonTargetMC",
+          "LLVMInitializeLanaiAsmParser", "LLVMInitializeLanaiAsmPrinter",
+          "LLVMInitializeLanaiDisassembler", "LLVMInitializeLanaiTarget",
+          "LLVMInitializeLanaiTargetInfo", "LLVMInitializeLanaiTargetMC",
+          "LLVMInitializeLoongArchAsmParser", "LLVMInitializeLoongArchAsmPrinter",
+          "LLVMInitializeLoongArchDisassembler", "LLVMInitializeLoongArchTarget",
+          "LLVMInitializeLoongArchTargetInfo", "LLVMInitializeLoongArchTargetMC",
+          "LLVMInitializeMipsAsmParser", "LLVMInitializeMipsAsmPrinter",
+          "LLVMInitializeMipsDisassembler", "LLVMInitializeMipsTarget",
+          "LLVMInitializeMipsTargetInfo", "LLVMInitializeMipsTargetMC",
+          "LLVMInitializeMSP430AsmPrinter", "LLVMInitializeMSP430Target",
+          "LLVMInitializeMSP430TargetInfo", "LLVMInitializeMSP430TargetMC",
+          "LLVMInitializePowerPCAsmParser", "LLVMInitializePowerPCAsmPrinter",
+          "LLVMInitializePowerPCDisassembler", "LLVMInitializePowerPCTarget",
+          "LLVMInitializePowerPCTargetInfo", "LLVMInitializePowerPCTargetMC",
+          "LLVMInitializeSparcAsmParser", "LLVMInitializeSparcAsmPrinter",
+          "LLVMInitializeSparcDisassembler", "LLVMInitializeSparcTarget",
+          "LLVMInitializeSparcTargetInfo", "LLVMInitializeSparcTargetMC",
+          "LLVMInitializeSystemZAsmParser", "LLVMInitializeSystemZAsmPrinter",
+          "LLVMInitializeSystemZDisassembler", "LLVMInitializeSystemZTarget",
+          "LLVMInitializeSystemZTargetInfo", "LLVMInitializeSystemZTargetMC",
+          "LLVMInitializeXCoreAsmPrinter", "LLVMInitializeXCoreDisassembler",
+          "LLVMInitializeXCoreTarget", "LLVMInitializeXCoreTargetInfo",
+          "LLVMInitializeXCoreTargetMC"
+        )
+        $stubSrc = Join-Path $env:RUNNER_TEMP "llvm_stub_inits.c"
+        $stubObj = Join-Path $env:RUNNER_TEMP "llvm_stub_inits.obj"
+        $stubLines = $stubNames | ForEach-Object { "void $_(void *registry) { (void)registry; }" }
+        $stubLines | Set-Content $stubSrc
+        & (Join-Path $root "bin\clang-cl.exe") /MT /nologo /c $stubSrc "/Fo$stubObj"
+        if ($LASTEXITCODE -ne 0) {
+          throw "clang-cl stub compile failed with exit code $LASTEXITCODE"
+        }
+        & (Join-Path $root "bin\llvm-lib.exe") "/OUT:$root\lib\albedollvm_stub_inits.lib" $stubObj
+        if ($LASTEXITCODE -ne 0) {
+          throw "llvm-lib stub archive failed with exit code $LASTEXITCODE"
+        }
+        $linkFlags += "-l"
+        $linkFlags += "static=albedollvm_stub_inits"
+
         $rustflags = $linkFlags -join " "
         Write-Host "Windows plugin RUSTFLAGS: $rustflags"
         "RUSTFLAGS=$rustflags" | Out-File -FilePath $env:GITHUB_ENV -Append
