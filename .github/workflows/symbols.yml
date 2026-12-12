@@ -1,10 +1,17 @@
 name: symbols
 
 on:
+  push:
+    branches: [main]
   schedule:
     # 每月 1 日 03:17 UTC；runner 镜像会持续更新，月度 PR 足够。
     - cron: "17 3 1 * *"
   workflow_dispatch:
+
+# push 触发时只有 commit message 含 [update-symbols] 才真正执行；
+# 手动立即更新示例：
+#   git commit --allow-empty -m "chore: refresh symbols [update-symbols]"
+#   git push origin main
 
 permissions:
   contents: read
@@ -16,6 +23,7 @@ concurrency:
 jobs:
   fetch-elf:
     name: fetch ELF symbols
+    if: github.event_name != 'push' || contains(github.event.head_commit.message, '[update-symbols]')
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -59,6 +67,7 @@ jobs:
 
   fetch-coff:
     name: fetch COFF symbols
+    if: github.event_name != 'push' || contains(github.event.head_commit.message, '[update-symbols]')
     runs-on: windows-2022
     timeout-minutes: 60
     steps:
@@ -78,6 +87,7 @@ jobs:
 
   fetch-macho:
     name: fetch Mach-O symbols
+    if: github.event_name != 'push' || contains(github.event.head_commit.message, '[update-symbols]')
     runs-on: macos-15
     timeout-minutes: 60
     steps:
@@ -101,6 +111,7 @@ jobs:
   update-pr:
     name: validate and open PR
     needs: [fetch-elf, fetch-coff, fetch-macho]
+    if: github.event_name != 'push' || contains(github.event.head_commit.message, '[update-symbols]')
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
