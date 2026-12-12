@@ -143,8 +143,21 @@ runs:
         if (!(Test-Path $includeDir)) {
           throw "LLVM include directory not found at $includeDir"
         }
-        $includePath = if ($env:INCLUDE) { "$includeDir;$env:INCLUDE" } else { $includeDir }
+        # 自定义 CC 后 cc 不再自动设置 VS 的 INCLUDE/LIB 环境，cl.exe 会找不到
+        # CRT 头文件（如 inttypes.h）；运行 vcvars64 捕获其 INCLUDE 后补上。
+        $vcInclude = $env:INCLUDE
+        $vcvars = Get-ChildItem "$env:ProgramFiles\Microsoft Visual Studio\2022\*\VC\Auxiliary\Build\vcvars64.bat" |
+          Select-Object -First 1
+        if ($null -ne $vcvars) {
+          $envLines = & $env:SystemRoot\System32\cmd.exe /c "`"$($vcvars.FullName)`" >nul 2>&1 && set"
+          $vcIncludeLine = $envLines | Where-Object { $_ -like "INCLUDE=*" } | Select-Object -First 1
+          if ($vcIncludeLine) {
+            $vcInclude = $vcIncludeLine.Substring("INCLUDE=".Length)
+          }
+        }
+        $includePath = if ($vcInclude) { "$includeDir;$vcInclude" } else { $includeDir }
         "INCLUDE=$includePath" | Out-File -FilePath $env:GITHUB_ENV -Append
+        Write-Host "INCLUDE=$includePath"
 
         # 编译一个原生 cl.exe 包装器（批处理的参数重组在括号块内展开不可靠）：
         # 把 llvm-pass 传来的 -isystem <dir> 改写为 /I<dir>，把 --cxxflags
@@ -158,7 +171,8 @@ runs:
         $wrapperDir = Join-Path $env:RUNNER_TEMP "compiler-wrapper"
         New-Item -ItemType Directory -Force -Path $wrapperDir | Out-Null
         $wrapper = Join-Path $wrapperDir "cl.exe"
-        $realClEscaped = $clExe.FullName -replace '\\', '\\'
+        # 用正斜杠写进 C 字符串，避免反斜杠转义问题（Windows API 可接受）。
+        $realClEscaped = $clExe.FullName.Replace('\', '/')
         $wrapperSrc = Join-Path $wrapperDir "clwrap.c"
         $wrapperBody = @"
         #include <process.h>
