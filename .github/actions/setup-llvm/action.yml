@@ -145,3 +145,29 @@ runs:
         }
         $includePath = if ($env:INCLUDE) { "$includeDir;$env:INCLUDE" } else { $includeDir }
         "INCLUDE=$includePath" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+        # llvm-pass 通过 inkwell 的 no-llvm-linking 特性不链接 LLVM，本应由
+        # 宿主进程在加载时提供符号（Linux/macOS 有对应处理，Windows 没有）。
+        # 因此在 Windows 上显式静态链接 LLVM 组件库到插件 cdylib。
+        $staticLibs = & $config --libnames --link-static --libs core
+        if ($LASTEXITCODE -ne 0) {
+          throw "llvm-config --libnames failed with exit code $LASTEXITCODE"
+        }
+        $linkFlags = @("-L", "native=$root\lib")
+        foreach ($raw in ($staticLibs -split "\s+")) {
+          $name = $raw.Trim().Trim('"')
+          if ($name.EndsWith(".lib")) { $name = $name.Substring(0, $name.Length - 4) }
+          if ($name) { $linkFlags += "-l"; $linkFlags += "static=$name" }
+        }
+        $systemLibs = & $config --system-libs
+        if ($LASTEXITCODE -ne 0) {
+          throw "llvm-config --system-libs failed with exit code $LASTEXITCODE"
+        }
+        foreach ($raw in ($systemLibs -split "\s+")) {
+          $name = $raw.Trim().Trim('"')
+          if ($name.EndsWith(".lib")) { $name = $name.Substring(0, $name.Length - 4) }
+          if ($name) { $linkFlags += "-l"; $linkFlags += "dylib=$name" }
+        }
+        $rustflags = $linkFlags -join " "
+        Write-Host "Windows plugin RUSTFLAGS: $rustflags"
+        "RUSTFLAGS=$rustflags" | Out-File -FilePath $env:GITHUB_ENV -Append
