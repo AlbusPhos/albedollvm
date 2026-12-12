@@ -37,6 +37,7 @@ AAudioStreamBuilder_setPartialDataCallback
 AAudioStreamBuilder_setPerformanceMode
 AAudioStreamBuilder_setPresentationEndCallback
 AAudioStreamBuilder_setPrivacySensitive
+AAudioStreamBuilder_setRoutingChangedCallback
 AAudioStreamBuilder_setSampleRate
 AAudioStreamBuilder_setSamplesPerFrame
 AAudioStreamBuilder_setSessionId
@@ -94,6 +95,7 @@ AAudioStream_write
 AAudio_convertResultToText
 AAudio_convertStreamStateToText
 AAudio_createStreamBuilder
+AAudio_getFlushFromFrameSupport
 AAudio_getMMapPolicy
 AAudio_getPlatformMMapExclusivePolicy
 AAudio_getPlatformMMapPolicy
@@ -196,6 +198,7 @@ ACodecAudioCapabilities_getSupportedSampleRates
 ACodecAudioCapabilities_isSampleRateSupported
 ACodecEncoderCapabilities_getComplexityRange
 ACodecEncoderCapabilities_getQualityRange
+ACodecEncoderCapabilities_getSupportedLayeringSchemas
 ACodecEncoderCapabilities_isBitrateModeSupported
 ACodecPerformancePoint_covers
 ACodecPerformancePoint_coversFormat
@@ -362,11 +365,14 @@ AIBinder_Class_setTransactionCodeToFunctionNameMap
 AIBinder_DeathRecipient_delete
 AIBinder_DeathRecipient_new
 AIBinder_DeathRecipient_setOnUnlinked
+AIBinder_FrozenStateChangeCallback_delete
+AIBinder_FrozenStateChangeCallback_new
 AIBinder_Weak_clone
 AIBinder_Weak_delete
 AIBinder_Weak_lt
 AIBinder_Weak_new
 AIBinder_Weak_promote
+AIBinder_addFrozenStateChangeCallback
 AIBinder_associateClass
 AIBinder_debugGetRefCount
 AIBinder_decStrong
@@ -386,6 +392,7 @@ AIBinder_lt
 AIBinder_new
 AIBinder_ping
 AIBinder_prepareTransaction
+AIBinder_removeFrozenStateChangeCallback
 AIBinder_setExtension
 AIBinder_toJavaBinder
 AIBinder_transact
@@ -548,6 +555,7 @@ AMEDIAFORMAT_KEY_CSD_1
 AMEDIAFORMAT_KEY_CSD_2
 AMEDIAFORMAT_KEY_CSD_AVC
 AMEDIAFORMAT_KEY_CSD_HEVC
+AMEDIAFORMAT_KEY_CSD_VVC
 AMEDIAFORMAT_KEY_D263
 AMEDIAFORMAT_KEY_DATE
 AMEDIAFORMAT_KEY_DISCNUMBER
@@ -568,8 +576,10 @@ AMEDIAFORMAT_KEY_GRID_COLUMNS
 AMEDIAFORMAT_KEY_GRID_ROWS
 AMEDIAFORMAT_KEY_HAPTIC_CHANNEL_COUNT
 AMEDIAFORMAT_KEY_HDR10_PLUS_INFO
+AMEDIAFORMAT_KEY_HDR_ST2094_50_INFO
 AMEDIAFORMAT_KEY_HDR_STATIC_INFO
 AMEDIAFORMAT_KEY_HEIGHT
+AMEDIAFORMAT_KEY_HORIZONTAL_FLIP
 AMEDIAFORMAT_KEY_ICC_PROFILE
 AMEDIAFORMAT_KEY_INTRA_REFRESH_PERIOD
 AMEDIAFORMAT_KEY_IS_ADTS
@@ -866,6 +876,11 @@ ANativeActivity_hideSoftInput
 ANativeActivity_setWindowFlags
 ANativeActivity_setWindowFormat
 ANativeActivity_showSoftInput
+ANativeService_setOnBindCallback
+ANativeService_setOnDestroyCallback
+ANativeService_setOnRebindCallback
+ANativeService_setOnTrimMemoryCallback
+ANativeService_setOnUnbindCallback
 ANativeWindow_acquire
 ANativeWindow_fromSurface
 ANativeWindow_getBuffersDataSpace
@@ -873,6 +888,7 @@ ANativeWindow_getBuffersDefaultDataSpace
 ANativeWindow_getFormat
 ANativeWindow_getHeight
 ANativeWindow_getWidth
+ANativeWindow_isProducerThrottlingEnabled
 ANativeWindow_lock
 ANativeWindow_readFromParcel
 ANativeWindow_release
@@ -881,6 +897,7 @@ ANativeWindow_setBuffersGeometry
 ANativeWindow_setBuffersTransform
 ANativeWindow_setFrameRate
 ANativeWindow_setFrameRateWithChangeStrategy
+ANativeWindow_setProducerThrottlingEnabled
 ANativeWindow_toSurface
 ANativeWindow_tryAllocateBuffers
 ANativeWindow_unlockAndPost
@@ -954,6 +971,24 @@ ANeuralNetworks_getDevice
 ANeuralNetworks_getDeviceCount
 ANeuralNetworks_getMaximumLoopTimeout
 ANeuralNetworks_getRuntimeFeatureLevel
+ANpuBuffer_free
+ANpuBuffer_loadAsync
+ANpuBuffer_map
+ANpuBuffer_setPriority
+ANpuBuffer_unmap
+ANpuManager_AllocRequest_create
+ANpuManager_AllocRequest_free
+ANpuManager_AllocRequest_setBufferPriority
+ANpuManager_AllocRequest_setBufferType
+ANpuManager_AllocRequest_setCookie
+ANpuManager_AllocRequest_setDeviceNumber
+ANpuManager_AllocRequest_setFileSegmentToLoad
+ANpuManager_AllocRequest_setOnAlloc
+ANpuManager_AllocRequest_setOnPreempt
+ANpuManager_AllocRequest_setProtectionFlags
+ANpuManager_AllocRequest_setSize
+ANpuManager_allocAsync
+ANpuManager_isSupported
 AObbInfo_delete
 AObbInfo_getFlags
 AObbInfo_getPackageName
@@ -963,6 +998,7 @@ AParcel_appendFrom
 AParcel_create
 AParcel_delete
 AParcel_fromJavaParcel
+AParcel_getDataCapacity
 AParcel_getDataPosition
 AParcel_getDataSize
 AParcel_marshal
@@ -991,6 +1027,7 @@ AParcel_readUint32Array
 AParcel_readUint64
 AParcel_readUint64Array
 AParcel_reset
+AParcel_setDataCapacity
 AParcel_setDataPosition
 AParcel_unmarshal
 AParcel_writeBool
@@ -1042,6 +1079,8 @@ APersistableBundle_getBoolean
 APersistableBundle_getBooleanKeys
 APersistableBundle_getBooleanVector
 APersistableBundle_getBooleanVectorKeys
+APersistableBundle_getByteVector
+APersistableBundle_getByteVectorKeys
 APersistableBundle_getDouble
 APersistableBundle_getDoubleKeys
 APersistableBundle_getDoubleVector
@@ -1064,6 +1103,7 @@ APersistableBundle_isEqual
 APersistableBundle_new
 APersistableBundle_putBoolean
 APersistableBundle_putBooleanVector
+APersistableBundle_putByteVector
 APersistableBundle_putDouble
 APersistableBundle_putDoubleVector
 APersistableBundle_putInt
@@ -12345,6 +12385,7 @@ android_fdsan_set_error_level
 android_get_application_target_sdk_version
 android_get_device_api_level
 android_getaddrinfofornetwork
+android_getnetworkblockedreason
 android_getprocdns
 android_getprocnetwork
 android_res_cancel
@@ -13343,6 +13384,7 @@ clogf64
 clogf64x
 clogl
 clone
+clone3
 close
 close_range
 closedir
@@ -15222,6 +15264,7 @@ fputws_unlocked
 fread
 fread_unlocked
 free
+free_aligned_sized
 free_error_table
 free_field
 free_fieldtype
@@ -15231,6 +15274,7 @@ free_malloc_leak_info
 free_menu
 free_pair
 free_pair_sp
+free_sized
 freeaddrinfo
 freecon
 freeconary
