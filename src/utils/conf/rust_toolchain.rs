@@ -39,7 +39,8 @@ static TARGET_DIR_SEGMENT_REGEX: LazyLock<Regex> = LazyLock::new(|| {
 /// 示例：
 /// ```toml
 /// [rust_toolchain]
-/// toolchain = "1.98.0"                # 仅版本或通道：如 1.98.0 / nightly-2026-04-02 / stable
+/// toolchain = "stable"                # 必须与所启用的 llvm* 特性主版本一致
+///                                     # 需要 stub_mem_builtins 时使用含 rust-src 的 nightly
 /// target = "x86_64-unknown-linux-gnu" # 可选，目标三元组：如 x86_64-unknown-linux-gnu / aarch64-apple-darwin
 /// target_dir = "/var/cache/albedollvm" # 必须是 POSIX、Windows 盘符或 UNC 绝对路径；默认是临时目录下按日期区分的目录
 /// allocator = "talc"                  # 可选，内存分配器（"talc" | "libc" | "std"）：默认 "talc"
@@ -48,7 +49,8 @@ static TARGET_DIR_SEGMENT_REGEX: LazyLock<Regex> = LazyLock::new(|| {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct RustToolchainConfig {
-    /// 用于 `rs2ir` 动态生成 LLVM IR 的 Rust 工具链版本（需要与当前 llvm-pass 版本匹配）
+    /// 用于 `rs2ir` 动态生成 LLVM IR 的 Rust 工具链版本（LLVM 主版本必须与
+    /// 当前启用的 `llvm*` 特性 / `llvm-pass::LLVM_VERSION_MAJOR` 一致）
     pub toolchain: String,
     /// 可选：目标平台三元组（`--target`）
     pub target: Option<String>,
@@ -329,13 +331,10 @@ fn absolute_target_dir_segments(path: &str) -> Option<Vec<&str>> {
         return Some(path[3..].split(separator).collect());
     }
 
-    let unc_prefix = if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
-        Some((rest, '\\'))
-    } else if let Some(rest) = path.strip_prefix(r"\\") {
-        Some((rest, '\\'))
-    } else {
-        None
-    }?;
+    let unc_prefix = path
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| path.strip_prefix(r"\\"))
+        .map(|rest| (rest, '\\'))?;
     let (rest, separator) = unc_prefix;
     if rest
         .chars()

@@ -1,2 +1,4 @@
 target/
 .idea/
+.cache/
+assets/symbols/*.tmp

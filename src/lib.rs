@@ -9,10 +9,10 @@
 // src/lib.rs
 #![allow(unused)]
 
-mod all_pass;
+mod passes;
 mod utils;
 
-use crate::all_pass::{remove_leak, resolve_declare, rust_remove_panic, slice_obfuscation};
+use crate::passes::{remove_leak, resolve_declare, rust_remove_panic, slice_obfuscation};
 use llvm_pass::*;
 
 export_llvm_plugin! {

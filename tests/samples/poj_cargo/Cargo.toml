@@ -1,0 +1,39 @@
+[workspace]
+
+[package]
+name = "poj_cargo"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+zstd = "0.14"
+obfstr = "0.4"
+reqwest = { version = "0.13", default-features = false, features = ["json", "query", "zstd"] }
+tokio = { version = "1.36", features = ["full"] }
+regex = "1.10"
+anyhow = "1"
+axum = "0.8.9"
+tower-http = { version = "0.7", features = ["compression-zstd"] }
+rand = "0.10"
+base64 = "0.23"
+inventory = "0.3"
+cxx = "1.0"
+pulp = { version = "0.22.3", features = ["macro"] }
+futures-util = "0.3.34"
+
+[build-dependencies]
+cxx-build = "1.0"
+
+[features]
+default = ["panic-probes"]
+# 依赖 `catch_unwind` 的探测项（故意 panic 后验证 RAII / 任务隔离）。
+# 会剥离 panic 的 Pass（如 rust_remove_panic）下需用 `--no-default-features` 关闭。
+panic-probes = []
+
+
+[profile.gate]
+inherits = "release"
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "unwind"

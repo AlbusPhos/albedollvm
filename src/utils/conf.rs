@@ -7,6 +7,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 // src/utils/conf.rs
+pub mod default_rules;
 pub mod remove_leak;
 pub mod resolve_declare;
 pub mod rust_remove_panic;

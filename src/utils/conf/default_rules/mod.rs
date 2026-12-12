@@ -1,0 +1,278 @@
+// SPDX-License-Identifier: MPL-2.0
+//
+// Copyright (c) 2026 AlbusPhos <owo.zzz@proton.me>
+//
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+// src/utils/conf/default_rules/mod.rs
+
+//! 内置默认规则表。
+//!
+//! [`resolve_declare_whitelist`] 的数据从 `assets/symbols/*.symbols` 编译期嵌入，
+//! 由 `cargo xtask symbols fetch` 从 `lib-unknown-sys` 的 `SYSTEM_DIRS`、musl、
+//! Android NDK、Windows System32 / SysWOW64 与 macOS SDK 生成，并在 CI 中定期更新。生成时会剔除
+//! `deny-exact.txt` / `deny-prefixes.txt` 中由链接单元、CRT 或加载器提供的符号。
+//!
+//! 运行时不做任何解析或分配：资产每行一个符号、严格递增，查找使用行内二分。
+
+pub mod resolve_declare_whitelist;
+
+use std::cmp::Ordering;
+
+use memchr::{memchr, memrchr};
+use resolve_declare_whitelist::{COFF_SYMBOLS, ELF_SYMBOLS, MACHO_SYMBOLS};
+
+use super::target_func::SymbolTarget;
+
+static ELF_BLOBS: &[&str] = &[ELF_SYMBOLS];
+static MACHO_BLOBS: &[&str] = &[MACHO_SYMBOLS];
+static COFF_BLOBS: &[&str] = &[COFF_SYMBOLS];
+static ALL_BLOBS: &[&str] = &[ELF_SYMBOLS, MACHO_SYMBOLS, COFF_SYMBOLS];
+
+/// 返回给定目标平台需要查询的白名单分区。
+#[inline]
+fn sets_for(target: SymbolTarget) -> &'static [&'static str] {
+    match target {
+        SymbolTarget::Elf => ELF_BLOBS,
+        SymbolTarget::MachO => MACHO_BLOBS,
+        SymbolTarget::Coff | SymbolTarget::CoffX86 => COFF_BLOBS,
+        // 未知 / WebAssembly 目标保守地查询全部分区。
+        SymbolTarget::Unknown | SymbolTarget::Wasm => ALL_BLOBS,
+    }
+}
+
+/// 在按字节序排列、以 `\n` 分隔的静态字符串中二分查找一行。
+///
+/// 资产格式由 `cargo xtask symbols check` 保证：严格递增、无空行、末尾换行。
+/// 该实现不分配堆内存，也不在启动时构建索引。
+#[inline]
+fn contains_sorted_line(blob: &str, needle: &str) -> bool {
+    let bytes = blob.as_bytes();
+    let needle = needle.as_bytes();
+    if bytes.is_empty() || needle.is_empty() {
+        return false;
+    }
+
+    let (mut lo, mut hi) = (0usize, bytes.len());
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let start = memrchr(b'\n', &bytes[..mid]).map_or(0, |index| index + 1);
+        let end = memchr(b'\n', &bytes[mid..]).map_or(bytes.len(), |index| mid + index);
+        let line = &bytes[start..end];
+
+        match line.cmp(needle) {
+            Ordering::Equal => return true,
+            Ordering::Less => lo = (end + 1).min(bytes.len()),
+            Ordering::Greater => {
+                if start == 0 {
+                    return false;
+                }
+                hi = start - 1;
+            }
+        }
+    }
+    false
+}
+
+/// 判断单个符号名是否位于目标平台的系统库白名单中。
+#[inline]
+pub fn is_whitelisted(name: &str, target: SymbolTarget) -> bool {
+    !name.is_empty()
+        && sets_for(target)
+            .iter()
+            .any(|blob| contains_sorted_line(blob, name))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ELF: SymbolTarget = SymbolTarget::Elf;
+    const COFF: SymbolTarget = SymbolTarget::Coff;
+
+    const DENY_EXACT: &str = include_str!("../../../../assets/symbols/deny-exact.txt");
+    const DENY_PREFIXES: &str = include_str!("../../../../assets/symbols/deny-prefixes.txt");
+
+    fn deny_lines(text: &str) -> Vec<&str> {
+        text.lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+            .collect()
+    }
+
+    #[test]
+    fn contains_sorted_line_handles_edges() {
+        let blob = "alpha\nbeta\ndelta\n";
+        assert!(contains_sorted_line(blob, "alpha"));
+        assert!(contains_sorted_line(blob, "beta"));
+        assert!(contains_sorted_line(blob, "delta"));
+        assert!(!contains_sorted_line(blob, "gamma"));
+        assert!(!contains_sorted_line(blob, "zeta"));
+        assert!(!contains_sorted_line(blob, ""));
+        assert!(!contains_sorted_line("", "alpha"));
+        assert!(!contains_sorted_line("alpha\nbeta", "bet"));
+    }
+
+    #[test]
+    fn whitelists_are_sorted_deduped_and_non_empty() {
+        for (label, blob, allow_empty) in [
+            ("ELF", ELF_SYMBOLS, false),
+            ("Mach-O", MACHO_SYMBOLS, true),
+            ("COFF", COFF_SYMBOLS, false),
+        ] {
+            let lines: Vec<&str> = blob.lines().collect();
+            if lines.is_empty() {
+                assert!(
+                    allow_empty,
+                    "{label} 白名单规模异常，请重新运行 cargo xtask symbols fetch"
+                );
+                continue;
+            }
+            assert!(
+                lines.len() >= 1_000 || allow_empty,
+                "{label} 白名单规模异常（{} 条），请重新运行 cargo xtask symbols fetch",
+                lines.len()
+            );
+            for line in &lines {
+                assert!(!line.is_empty(), "{label} 白名单不应包含空行");
+            }
+            for pair in lines.windows(2) {
+                assert!(
+                    pair[0] < pair[1],
+                    "{label} 白名单必须严格递增（排序且无重复）: {:?} vs {:?}",
+                    pair[0],
+                    pair[1]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn committed_assets_respect_deny_lists() {
+        let exact = deny_lines(DENY_EXACT);
+        let prefixes = deny_lines(DENY_PREFIXES);
+        for (label, blob) in [
+            ("ELF", ELF_SYMBOLS),
+            ("Mach-O", MACHO_SYMBOLS),
+            ("COFF", COFF_SYMBOLS),
+        ] {
+            for line in blob.lines() {
+                assert!(
+                    !exact.contains(&line),
+                    "{label} 资产不应包含永久保留符号 {line:?}"
+                );
+                for prefix in &prefixes {
+                    assert!(
+                        !line.starts_with(prefix),
+                        "{label} 资产不应包含永久保留前缀 {prefix:?}: {line:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn elf_whitelist_hits_system_c_abi_symbols() {
+        for name in [
+            "exit",
+            "malloc",
+            "free",
+            "getenv",
+            "printf",
+            "setjmp",
+            "strdup",
+            "atoi",
+            "calloc",
+            "realloc",
+            "environ",
+            "stdout",
+            "pthread_atfork",
+            "pow",
+        ] {
+            assert!(
+                is_whitelisted(name, ELF),
+                "ELF 系统库符号 {name} 应命中白名单"
+            );
+        }
+    }
+
+    #[test]
+    fn coff_whitelist_hits_win32_symbols() {
+        for name in [
+            "VirtualAlloc",
+            "HeapAlloc",
+            "CreateFileW",
+            "NtAllocateVirtualMemory",
+        ] {
+            assert!(
+                is_whitelisted(name, COFF),
+                "Win32 符号 {name} 应命中 COFF 白名单"
+            );
+        }
+        // Windows 名字与不存在的符号不应出现在 ELF 白名单里
+        assert!(!is_whitelisted("VirtualAlloc", ELF));
+        assert!(!is_whitelisted(
+            "lib_unknown_definitely_missing_symbol_xyz",
+            ELF
+        ));
+    }
+
+    #[test]
+    fn whitelist_rejects_missing_mangled_and_never_resolvable_symbols() {
+        for name in [
+            // 名字并非任何 resolver 作用域内的系统导出
+            "lib_unknown_definitely_missing_symbol_xyz",
+            "pure_lookup",
+            "my_dso_local_fn",
+            "sectioned_import",
+            "maybe_missing",
+            // Mangled / 非 C 标识符
+            "_RNvNtCs1234_4core3ptr13drop_in_place",
+            "_ZN9dso_local3fooEv",
+            "?foo@@YAXH@Z",
+            // 链接单元 / CRT 提供，运行期永不解析（生成时已剔除）
+            "__dso_handle",
+            "_start",
+            "__libc_start_main",
+            "_GLOBAL_OFFSET_TABLE_",
+            "",
+        ] {
+            assert!(
+                !is_whitelisted(name, ELF),
+                "符号 {name} 不应命中 ELF 白名单"
+            );
+        }
+    }
+
+    #[test]
+    fn whitelist_keeps_resolvable_runtime_symbols() {
+        // 这些符号在内置保留表中（enable_builtins = true 时保留），
+        // 但运行期确实可以动态解析，因此必须留在白名单里。
+        for name in [
+            "memcpy",
+            "memset",
+            "bcmp",
+            "strlen",
+            "dlsym",
+            "dlopen",
+            "__cxa_thread_atexit_impl",
+        ] {
+            assert!(
+                is_whitelisted(name, ELF),
+                "运行期可解析符号 {name} 应留在白名单中"
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_target_falls_back_to_all_partitions() {
+        assert!(is_whitelisted("malloc", SymbolTarget::Unknown));
+        assert!(is_whitelisted("VirtualAlloc", SymbolTarget::Unknown));
+        assert!(!is_whitelisted(
+            "lib_unknown_definitely_missing_symbol_xyz",
+            SymbolTarget::Unknown
+        ));
+    }
+}

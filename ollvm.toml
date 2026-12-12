@@ -1,5 +1,5 @@
 [rust_toolchain]
-toolchain = "1.98.0"                # 仅版本或通道：如 1.98.0 / nightly-2026-04-02 / stable
+toolchain = "stable"                # 必须与所启用的 llvm* 特性匹配；stub_mem_builtins 需含 rust-src 的 nightly
 target = "x86_64-unknown-linux-gnu" # 可选，目标三元组：如 x86_64-unknown-linux-gnu / aarch64-apple-darwin
 target_dir = "/tmp/albedollvm" # 必须是 POSIX、Windows 盘符或 UNC 绝对路径（别名 build_dir）
 
@@ -52,3 +52,7 @@ level = 2
 enabled = true
 level = 1
 other_pct = 100
+# enable_builtins = true           # 内置运行时符号保留表
+# stub_mem_builtins = false        # 转发 rust-src 的 compiler_builtins::mem 实现
+# resolve_math_intrinsics = false  # 启用时需用 --no-as-needed 保留 libm 依赖
+# 注意：符号最终还需通过「系统 C ABI 白名单」闸门（见 assets/symbols/ 与 cargo xtask symbols）

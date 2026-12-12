@@ -1,0 +1,38 @@
+# 由链接单元 / CRT / 动态加载器自身提供，运行期任何已加载模块都不会导出。
+# 生成白名单时按精确名剔除。
+__dso_handle
+__TMC_END__
+_GLOBAL_OFFSET_TABLE_
+__data_start
+__bss_start
+_edata
+_end
+_init
+_fini
+_start
+__libc_start_main
+__libc_csu_init
+__libc_csu_fini
+__mh_execute_header
+_mh_execute_header
+__image_base__
+__ImageBase
+$a
+$t
+$d
+$x
+$c
+__stack_chk_guard
+__security_cookie
+__security_check_cookie
+_tls_index
+_tls_array
+__gmon_start__
+# 历史 offset dump 伪符号（不是真实导出）
+str_bin_sh
+__libc_start_main_ret
+# TLS 符号：lib-unknown 的 finalize 会拒绝
+errno
+__h_errno
+__resp
+__libc_dlerror_result

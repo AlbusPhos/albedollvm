@@ -1,0 +1,16 @@
+# 同 deny-exact.txt，但按前缀剔除。
+_ITM_
+__start_
+__stop_
+__init_array
+__fini_array
+__preinit_array
+__image_base
+__ImageBase
+__mh_
+_mh_
+# ELF 版本节点（地址 0，不是可解析导出）
+GLIBC_
+GCC_
+LIBNSL_
+NSSMDNS_

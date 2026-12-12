@@ -12,6 +12,144 @@
 
 ## [Unreleased]
 
+### Changed
+
+- `resolve_declare` 的系统库白名单改为资产化维护：删除
+  `tools/gen_resolve_whitelist.py` 与 70k 行生成源，数据迁移到
+  `assets/symbols/{elf,macho,coff}.symbols`，由新的 Rust `xtask` 抓取、剔除、
+  排序和校验；编译期通过 `include_str!` 嵌入，运行时使用零分配的行内二分查找。
+  `cargo xtask symbols check` 纳入 CI，`.github/workflows/symbols.yml` 定时从
+  `lib-unknown-sys` 的 `SYSTEM_DIRS`、musl、Android NDK、Windows
+  System32/SysWOW64 与 macOS SDK `.tbd` 更新白名单并开 PR。生成器按 resolver
+  的 `finalize` 条件过滤 TLS、地址 0、hidden 可见性与非法 binding，Mach-O 跳过
+  `thread-local-symbols`；不再依赖 libc-database。生成时恢复
+  `deny-exact.txt` / `deny-prefixes.txt` 剔除规则，并修正 Mach-O 前导 `_` 与
+  COFF 32 位修饰名的匹配问题。
+- 将 IR 链接、IR 改写与 Rust→IR 编译工具收敛到 `utils::ir_utils`：`link`、
+  `rewrite`、`rs2ir` 子模块保持私有，跨 Pass API 从模块根统一导出；同时删除
+  未使用的 `utils/predicates.rs`。
+- `resolve_declare` 解析桩统一采用 `lib-unknown-sys` 的 auto-open 语义：未命中已加载
+  模块时仅扫描系统库目录并按需加载，移除 8 次忙重试、ELF/Mach-O 的冗余 ABI 候选
+  （COFF x86 仍保留修饰名回退），普通构建不再需要仅为 `pow` 保留 `-lm`；`resolve`
+  的内部缓存、ELF 版本回退与系统库优先级直接复用。`-nostartfiles` 极限用例仍需
+  通过 `-lm` 建立 `libm → libc` 依赖链（auto-open 不会加载 libc/ld）。测试与配置
+  文档同步更新。
+- 测试工具链探测改为「规则表 + 运行时实测」：通过 `rustup toolchain list` 枚举本机
+  工具链，按 LLVM 21 ~ 23 的 Nightly 日期 / Rust 版本区间、CI 固定版本与 `rust-src`
+  状态排序，并用 `rustc -vV` 最终校验；`OLLVM_TEST_TOOLCHAIN` 仍是最高优先级，
+  但会校验 LLVM 主版本，未安装与版本不匹配分别给出明确错误。新增
+  `tests/toolchain_rules.rs` 覆盖解析与排序逻辑。
+- **BREAKING**：`resolve_declare` 移除 8 个配置字段且不做兼容处理：
+  `resolve_functions` / `resolve_data` / `resolve_delay_load` / `try_abi_candidates` /
+  `resolve_plain_c` / `resolve_mangled_imports` / `resolve_dso_local` /
+  `resolve_hidden_visibility`。函数与全局数据声明一律处理；`dso_local`、`hidden`/`protected`
+  与延迟加载槽固定跳过；ABI 回退仅保留 32 位 COFF 修饰名。抽样（`other_pct`）、`target_func`
+  规则、`enable_builtins`、`stub_mem_builtins` 与 `resolve_math_intrinsics` 保持不变。
+- **BREAKING**：`resolve_declare` 新增「系统库白名单」作为符号选择的**最后一道闸门**
+  （在内置保留表、`target_func` 规则、`other_pct` 抽样与形态过滤之后）。只有
+  resolver 系统目录中可解析的导出会被改写为
+  动态解析；仅存在于静态归档、自定义库、TLS 或 Mangled 声明中的符号保持原导入
+  （若 `ZSTD_*` / `BZ2_*` / `sqlite3_*` 等已作为系统共享库安装，则可被解析）。
+  白名单按目标平台分区（ELF / Mach-O / COFF），数据位于
+  `assets/symbols/*.symbols`，由 `cargo xtask symbols fetch` 生成，生成时按
+  `deny-exact.txt` / `deny-prefixes.txt` 剔除链接单元 / CRT 提供的符号。
+- **BREAKING**：LLVM 支持范围调整为 21 ~ 23，移除 `llvm18` / `llvm19` / `llvm20`
+  Cargo 特性；默认特性仍为 `llvm23`。这与项目 MSRV Rust 1.92 对齐：LLVM 21 对应的
+  Rust 1.92 工具链满足 `rs2ir` 依赖要求，LLVM 18 ~ 20 对应工具链低于 1.92。
+- 测试目录按 Pass 重组为 `tests/passes/<pass>/`：每个 Pass 独立维护
+  `demo_llvm_ir/`（IR 样本）与 `demo_cargo/`（仅保留该 Pass 效果验证所需的
+  最小工程）；`resolve_declare` 额外提供 `demo_cargo_nostartfiles/` 与零导入测试。
+  程序语义正确性改由独立于所有 Pass 的公共压测
+  样例 `tests/samples/poj_cargo` 验证：每个 Pass 的 Cargo 测试都会用自己的配置
+  编译并以 `gate` profile（fat LTO / 单 CGU / unwind）运行该样例的全部检查项。
+  原先共用控制流自检 `tests/common/demo/flow.rs` 已删除。
+- 测试目标按「一文件一用例」拆分：`tests/passes/<pass>/test_<layer>_<scenario>.rs`
+  每个文件只包含一个 `#[test] fn run()`，Cargo 目标名统一为
+  `<pass>_<layer>_<scenario>`；`resolve_declare` 零导入用例共享的构建配置抽取到
+  `tests/passes/resolve_declare/support.rs`。
+- `resolve_declare` 的压测改为在公共样例上做导入表差分：基线（关闭 Pass）128 个
+  未定义动态符号，启用后降至 32 个；打开 `stub_mem_builtins` /
+  `resolve_math_intrinsics` 后进一步消除 `mem*` / `strlen` / `pow`，剩余
+  `malloc` / `free` / `__assert_fail` 等来自 `zstd-sys` 的 C 目标文件，不经 rustc，
+  属于 Pass 触及不到的部分。
+
+### Fixed
+
+- 修正测试 harness 的符号解析与构建并发边界：
+  - `nm` 兜底在调用成功但输出为空时不再误判为解析失败（Mach-O 零未定义符号不再
+    panic），并归一化 Mach-O 符号的前导下划线；移除会把已定义符号当成未定义符号的
+    `-gU` 兜底。
+  - PE 导入表解析只在节原始数据范围内做 RVA → 文件偏移映射，避免
+    `virtual_size > raw_size` 时读到下一节的字节；非序号导入按规范取低 31 位 RVA。
+  - 同一 `target_dir` 的清理与构建增加进程内串行锁，避免 `remove_dir_all` 与并发
+    构建互相破坏；测试进程轮询改为 1ms → 50ms 指数退避。
+- 修复 `resolve_declare` 在 ThinLTO（`-C linker-plugin-lto`，例如 `-Z build-std`）下导致
+  `rustc` 崩溃 / `LLVM ERROR` 的问题：
+  - 不再对 `GlobalValue`（Constant）调用 `LLVMReplaceAllUsesWith`。当声明只剩
+    LLVMContext 中的「死 ConstantExpr」引用时保留原声明（它已无活引用，不会产生动态导入），
+    避免就地改写 uniqued ConstantExpr 破坏 LLVM 常量池，导致 `ModuleSummaryIndex`
+    读到损坏指针而 SIGSEGV。
+  - 为链接进宿主模块、却缺少 `!guid` 元数据的定义补齐稳定 GUID（同名符号在各 CGU 中
+    一致）。LLVM 的 `GlobalValue::getGUID()` 对非声明值要求已分配 GUID，否则为未定义
+    行为，会报 `expected function definition memcmp/memcpy ... associated value info`。
+  - 修正此前「剥离外部 IR `!guid`」的错误做法：ThinLTO 模块依赖该元数据。
+- `stub_mem_builtins` 在模块已定义 `mem*`/`str*` 符号时跳过注入，避免重复定义干扰
+  LTO 摘要索引。
+- 解析桩解析失败不再返回 null / 栈残留值：桩内改为发出真实 trap 指令（inline asm，
+  `sideeffect` 不会被宿主优化器折叠），跳板在转发前判空并调用 `llvm.trap`。
+  此前 `panic!` + `#[panic_handler] { loop {} }` 会被优化器折叠成「失败分支并入成功
+  分支」，导致桩缓存并返回栈残留地址，跳板 `jmp *%rax` 直接 SIGSEGV。
+- 修复 `clippy -D warnings` 报告的 `as_chunks`、`Option::map`、自动解引用和可折叠 `if` 问题，
+  并将 `rust-version` 明确为 `1.92`（与 `lib-unknown 0.7` 等依赖的 MSRV 一致）。
+- `stub_mem_builtins` 生成的临时 crate 启用 `cold_path` 特性门并允许已稳定的特性门，
+  修复 Rust < 1.95（如 LLVM 21 对应的 Rust 1.92）下 `resolve_declare` 端到端测试
+  因 `core::hint::cold_path` 不稳定而失败的问题。
+- `stub_mem_builtins` 临时 crate 启用 `unmangled-names` 并使用 v2 缓存键，避免新版
+  `compiler-builtins` 的 C 符号导出模式与旧缓存不兼容；同时移除 `rs2ir` 生成
+  依赖表内联表的尾逗号，兼容严格 TOML 解析。
+- 测试 harness 为每个 e2e `target_dir` 写入 `CACHEDIR.TAG`，并用插件 mtime 戳记
+  判断复用，避免 Cargo 在依赖目录中展开缓存或在插件更新后复用陈旧构建。
+- `ResolveDeclare` 的 `ConstantExpr` 兜底路径改为以运行期解析调用作为叶子重建表达式。
+  旧实现用目标声明物化 `ptrtoint` / `getelementptr` / `bitcast`，会被 `ConstantFolder`
+  重新折叠成常量表达式，导致 `ptrtoint (ptr @weak_sym to i64)` 之类的检查永远无法替换；
+  LLVMContext 中残留的死 `ConstantExpr` 还会让声明无法删除。std 的
+  `__cxa_thread_atexit_impl` 正是该路径，修复后可从 `.dynsym` 中移除。
+- 删除声明前会递归忽略没有实际 User 的死 `ConstantExpr`，避免 `LLVMGetFirstUse`
+  把常量唯一化表中的孤儿表达式误判为活引用。
+
+### Added
+
+- 新增 GitHub Actions 验证 CI（`.github/workflows/ci.yml`）：rustfmt、LLVM 21 ~ 23
+  的 `cargo check --all-targets` / `clippy -D warnings` 与完整测试矩阵（匹配 Rust
+  工具链 + `rust-src`）、MSRV 1.92 + LLVM 23 检查以及 rustdoc 构建；不含发布流程。
+- 支持 LLVM 21 ~ 23：新增 `llvm21` / `llvm22` / `llvm23` Cargo 特性（默认
+  `llvm23`），分别转发到 `llvm-pass` 的对应版本特性；`inkwell` 与匹配的
+  `llvm-sys` 互操作层始终启用。构建时必须且只能启用一个 `llvm*` 特性，
+  非标准安装路径可通过 `LLVM_CONFIG_PATH` 与 `LLVM_SYS_<ver>_PREFIX` 指定。
+- 测试 harness 根据 `LLVM_VERSION_MAJOR` 自动构建匹配版本的插件、选择
+  `opt-<major>`、匹配的 Rust 工具链（可用 `OLLVM_TEST_TOOLCHAIN` 覆盖）与独立
+  `target` 目录；测试 TOML 使用 `__TEST_TOOLCHAIN__` 占位符自动替换，确保
+  `rs2ir` 生成的 IR 与插件 LLVM 主版本一致。
+- `[resolve_declare] stub_mem_builtins`（默认 `false`）：直接转发工具链
+  `rust-src` 中的原生 `compiler_builtins::mem` 实现，编译为 IR 后以 hidden weak
+  定义注入每个 CGU，使解析桩自身依赖的 `bcmp` / `strlen` / `memcpy` / `memmove` /
+  `memset` 全部本地化。实测在不启用 `-Z build-std-features` 时，解析桩自身依赖的
+  这些符号也会从导入表消失（压测样例上的 `stub_mem_builtins` 用例断言
+  `bcmp` / `strlen` / `memcpy` / `memmove` / `memset` 不再作为未定义动态符号
+  出现）。要求 nightly + `rust-src`；
+  mem IR 在 `target_cache` 下按工具链/目标做磁盘缓存，跨 rustc 进程复用。
+- `[resolve_declare] resolve_math_intrinsics`（默认 `false`）：把 `llvm.pow.*` /
+  `llvm.exp.*` / `llvm.log.*` / `llvm.sin.*` / `llvm.cos.*` / `llvm.tan.*` 提升为
+  普通 libm 声明并生成动态解析跳板，消除后端合法化阶段产生的 `pow` 等未定义符号。
+  启用时需用 `-Wl,--no-as-needed -lm` 保留已载入的 libm。
+- 零导入 Linux PoC 文档：`compiler-builtins-mem` + `resolve_math_intrinsics` +
+  `-nostartfiles` + 自定义 `_start` 可让 std/Tokio 二进制达到 `nm -D` 空输出。
+- 新增 `tests/passes/resolve_declare/test_cargo_no_import.rs`：
+  - `allow_crt`：允许 Pass 触及不到的 CRT 符号，验证其余导入全部消除；
+  - `strict_zero`：`-nostartfiles` + 自定义 naked `_start`，验证 `nm -D`
+    未定义动态符号严格为空。两个用例均校验 demo 的运行期自检，
+    用于评估 Pass 是否支撑 shellcode 等极限受限环境。
+
 ---
 
 ## [0.1.1-rc2] - 2026-12-06

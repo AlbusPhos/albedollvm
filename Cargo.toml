@@ -1,8 +1,15 @@
 
+[workspace]
+members = [".", "xtask"]
+default-members = ["."]
+resolver = "3"
+
+
 [package]
 name = "albedollvm"
 version = "0.1.1-rc2"
 edition = "2024"
+rust-version = "1.92"
 authors = ["AlbusPhos <owo.zzz@proton.me>"]
 license = "MPL-2.0"
 readme = "README.md"
@@ -13,9 +20,122 @@ keywords = ["llvm", "hardening", "obfuscation", "rust"]
 crate-type = ["cdylib"]
 
 
+# 测试按 Pass 分组维护：tests/passes/<pass>/test_<layer>_<scenario>.rs
+# 约定：一个测试文件只包含一个 `#[test] fn run()`，目标名 = <pass>_<layer>_<scenario>。
+
+# ---- remove_leak ----
+
+[[test]]
+name = "remove_leak_ir_scrub"
+path = "tests/passes/remove_leak/test_ir_scrub.rs"
+
+[[test]]
+name = "remove_leak_ir_disabled"
+path = "tests/passes/remove_leak/test_ir_disabled.rs"
+
+[[test]]
+name = "remove_leak_cargo_e2e"
+path = "tests/passes/remove_leak/test_cargo_e2e.rs"
+
+[[test]]
+name = "remove_leak_cargo_stress"
+path = "tests/passes/remove_leak/test_cargo_stress.rs"
+
+# ---- resolve_declare ----
+
+[[test]]
+name = "resolve_declare_ir_thunk_fallback"
+path = "tests/passes/resolve_declare/test_ir_thunk_fallback.rs"
+
+[[test]]
+name = "resolve_declare_ir_weak_constexpr"
+path = "tests/passes/resolve_declare/test_ir_weak_constexpr.rs"
+
+[[test]]
+name = "resolve_declare_ir_math_intrinsic"
+path = "tests/passes/resolve_declare/test_ir_math_intrinsic.rs"
+
+[[test]]
+name = "resolve_declare_ir_disabled"
+path = "tests/passes/resolve_declare/test_ir_disabled.rs"
+
+[[test]]
+name = "resolve_declare_cargo_stub_mem_builtins"
+path = "tests/passes/resolve_declare/test_cargo_stub_mem_builtins.rs"
+
+[[test]]
+name = "resolve_declare_cargo_e2e"
+path = "tests/passes/resolve_declare/test_cargo_e2e.rs"
+
+[[test]]
+name = "resolve_declare_cargo_stress"
+path = "tests/passes/resolve_declare/test_cargo_stress.rs"
+
+[[test]]
+name = "resolve_declare_no_import_allow_crt"
+path = "tests/passes/resolve_declare/test_no_import_allow_crt.rs"
+
+[[test]]
+name = "resolve_declare_no_import_strict_zero"
+path = "tests/passes/resolve_declare/test_no_import_strict_zero.rs"
+
+# ---- rust_remove_panic ----
+
+[[test]]
+name = "rust_remove_panic_ir_trap"
+path = "tests/passes/rust_remove_panic/test_ir_trap.rs"
+
+[[test]]
+name = "rust_remove_panic_ir_exit"
+path = "tests/passes/rust_remove_panic/test_ir_exit.rs"
+
+[[test]]
+name = "rust_remove_panic_cargo_e2e"
+path = "tests/passes/rust_remove_panic/test_cargo_e2e.rs"
+
+[[test]]
+name = "rust_remove_panic_cargo_stress"
+path = "tests/passes/rust_remove_panic/test_cargo_stress.rs"
+
+# ---- slice_obfuscation ----
+
+[[test]]
+name = "slice_obfuscation_ir_rules_phi"
+path = "tests/passes/slice_obfuscation/test_ir_rules_phi.rs"
+
+[[test]]
+name = "slice_obfuscation_ir_full_sampling"
+path = "tests/passes/slice_obfuscation/test_ir_full_sampling.rs"
+
+[[test]]
+name = "slice_obfuscation_ir_disabled"
+path = "tests/passes/slice_obfuscation/test_ir_disabled.rs"
+
+[[test]]
+name = "slice_obfuscation_cargo_e2e"
+path = "tests/passes/slice_obfuscation/test_cargo_e2e.rs"
+
+[[test]]
+name = "slice_obfuscation_cargo_stress"
+path = "tests/passes/slice_obfuscation/test_cargo_stress.rs"
+
+# ---- test harness ----
+
+[[test]]
+name = "toolchain_rules"
+path = "tests/toolchain_rules.rs"
+
+
+[features]
+default = ["llvm23"]
+llvm21 = ["llvm-pass/llvm21"]
+llvm22 = ["llvm-pass/llvm22"]
+llvm23 = ["llvm-pass/llvm23"]
+
+
 [dependencies]
-llvm-pass = { version = "0.3.1", features = ["inkwell"]}
-lib-unknown = { version = "0.5.0", features = ["default"]}
+llvm-pass = { version = "0.3.2", default-features = false, features = ["inkwell"] }
+lib-unknown = { version = "0.7.0", features = ["default"]}
 rustc-demangle = "0.1"
 regex = "1"
 log = "0.4"

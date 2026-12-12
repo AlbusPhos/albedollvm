@@ -1,0 +1,214 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fmt:
+    name: rustfmt
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - name: rustfmt
+        run: cargo fmt --all -- --check
+
+  symbols:
+    name: symbols check
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: symbols
+
+      - name: Validate symbol assets
+        run: cargo xtask symbols check
+
+      - name: Test xtask
+        run: cargo test -p xtask --locked
+
+      - name: Clippy xtask
+        run: cargo clippy -p xtask --all-targets --locked -- -D warnings
+
+  check:
+    name: check/clippy LLVM ${{ matrix.llvm }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        llvm: ["21", "22", "23"]
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install LLVM ${{ matrix.llvm }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y wget lsb-release software-properties-common gnupg
+          wget -qO- https://apt.llvm.org/llvm.sh | sudo bash -s -- ${{ matrix.llvm }}
+          sudo apt-get install -y llvm-${{ matrix.llvm }}-dev clang-${{ matrix.llvm }}
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: check-llvm-${{ matrix.llvm }}
+
+      - name: Configure LLVM environment
+        run: |
+          set -euo pipefail
+          echo "LLVM_CONFIG_PATH=/usr/bin/llvm-config-${{ matrix.llvm }}" >> "$GITHUB_ENV"
+          echo "LLVM_SYS_$(( ${{ matrix.llvm }} * 10 + 1 ))_PREFIX=/usr/lib/llvm-${{ matrix.llvm }}" >> "$GITHUB_ENV"
+          echo "FEATURES=llvm${{ matrix.llvm }}" >> "$GITHUB_ENV"
+
+      - name: cargo check
+        run: cargo check --all-targets --no-default-features --features "$FEATURES" --locked
+
+      - name: clippy
+        run: cargo clippy --all-targets --no-default-features --features "$FEATURES" -- -D warnings
+
+  test:
+    name: Full test LLVM ${{ matrix.llvm }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # 1.92.0 is the MSRV and ships LLVM 21.
+          - llvm: "21"
+            test_toolchain: "1.92.0"
+          - llvm: "22"
+            test_toolchain: "nightly-2026-04-02"
+          - llvm: "23"
+            test_toolchain: "nightly-2026-12-05"
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install LLVM ${{ matrix.llvm }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y wget lsb-release software-properties-common gnupg
+          wget -qO- https://apt.llvm.org/llvm.sh | sudo bash -s -- ${{ matrix.llvm }}
+          sudo apt-get install -y llvm-${{ matrix.llvm }}-dev clang-${{ matrix.llvm }}
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install test toolchain ${{ matrix.test_toolchain }}
+        run: |
+          set -euo pipefail
+          rustup toolchain install "${{ matrix.test_toolchain }}" \
+            --profile minimal --component rust-src
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          # e2e target dirs are invalidated when the plugin is rebuilt; only cache the registry.
+          cache-targets: false
+          key: test-llvm-${{ matrix.llvm }}-${{ matrix.test_toolchain }}
+
+      - name: Configure LLVM and test toolchain environment
+        run: |
+          set -euo pipefail
+          echo "LLVM_CONFIG_PATH=/usr/bin/llvm-config-${{ matrix.llvm }}" >> "$GITHUB_ENV"
+          echo "LLVM_SYS_$(( ${{ matrix.llvm }} * 10 + 1 ))_PREFIX=/usr/lib/llvm-${{ matrix.llvm }}" >> "$GITHUB_ENV"
+          echo "FEATURES=llvm${{ matrix.llvm }}" >> "$GITHUB_ENV"
+          echo "OLLVM_TEST_TOOLCHAIN=${{ matrix.test_toolchain }}" >> "$GITHUB_ENV"
+
+      - name: Verify test toolchain LLVM major
+        run: |
+          set -euo pipefail
+          rustc +"$OLLVM_TEST_TOOLCHAIN" -vV | tee /tmp/rustc-vv
+          grep -F "LLVM version: ${{ matrix.llvm }}." /tmp/rustc-vv
+
+      - name: cargo test
+        run: cargo test --no-default-features --features "$FEATURES" --locked
+
+  msrv:
+    name: MSRV 1.92 + LLVM 23
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install LLVM 23
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y wget lsb-release software-properties-common gnupg
+          wget -qO- https://apt.llvm.org/llvm.sh | sudo bash -s -- 23
+          sudo apt-get install -y llvm-23-dev clang-23
+
+      - name: Install Rust 1.92
+        uses: dtolnay/rust-toolchain@1.92.0
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: msrv-1.92-llvm23
+
+      - name: Configure LLVM environment
+        run: |
+          set -euo pipefail
+          echo "LLVM_CONFIG_PATH=/usr/bin/llvm-config-23" >> "$GITHUB_ENV"
+          echo "LLVM_SYS_231_PREFIX=/usr/lib/llvm-23" >> "$GITHUB_ENV"
+
+      - name: cargo check (MSRV)
+        run: cargo check --all-targets --no-default-features --features llvm23 --locked
+
+  docs:
+    name: docs (LLVM 23)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install LLVM 23
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y wget lsb-release software-properties-common gnupg
+          wget -qO- https://apt.llvm.org/llvm.sh | sudo bash -s -- 23
+          sudo apt-get install -y llvm-23-dev clang-23
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: docs-llvm23
+
+      - name: Configure LLVM environment
+        run: |
+          set -euo pipefail
+          echo "LLVM_CONFIG_PATH=/usr/bin/llvm-config-23" >> "$GITHUB_ENV"
+          echo "LLVM_SYS_231_PREFIX=/usr/lib/llvm-23" >> "$GITHUB_ENV"
+
+      - name: doc build (deny warnings)
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --no-deps --no-default-features --features llvm23 --locked

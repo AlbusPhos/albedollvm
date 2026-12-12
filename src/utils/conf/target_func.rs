@@ -295,9 +295,9 @@ impl<'a> ImportSymbol<'a> {
 
     /// 是否为 Itanium / Rust / MSVC / Swift 等 Mangled 符号。
     ///
-    /// `resolve_declare` 默认只解析 C ABI 符号，Mangled 符号通常来自同一链接单元内
-    /// 的其他 CGU / 静态库，直接动态解析会破坏静态链接语义；需要显式规则或
-    /// `resolve_mangled_imports = true` 才能纳入。
+    /// `resolve_declare` 只解析系统库导出，Mangled 符号通常来自同一链接单元内
+    /// 的其他 CGU / 静态库，直接动态解析会破坏静态链接语义；它们不会命中
+    /// 「系统库白名单」，因此最终一定被白名单闸门拦截。
     #[inline]
     #[must_use]
     pub fn is_mangled(&self) -> bool {
@@ -311,12 +311,17 @@ impl<'a> ImportSymbol<'a> {
             || name.starts_with('?')
     }
 
-    /// 动态解析候选名：优先使用平台归一化名，失败后回退到保留 ABI 修饰的名称。
+    /// 动态解析候选名。
     ///
-    /// `resolve_declare` 默认会把所有候选名都加密写入解析桩，从而覆盖
-    /// `foo` / `_foo` / `_foo@12` / `?foo@@...` 等导出拼写差异。
+    /// ELF 符号版本回退和 Mach-O 隐式前导 `_` 由 `lib-unknown-sys 0.7.2` 的
+    /// `resolve` 内部处理，因此这里只在 32 位 COFF 上保留 ABI 修饰回退名，
+    /// 其余目标使用单一平台归一化名，减少解析桩体积与无效查询。
     pub fn candidates(&self) -> impl Iterator<Item = &'a str> {
-        let alt = self.alt_name();
+        let alt = if self.target == SymbolTarget::CoffX86 {
+            self.alt_name()
+        } else {
+            None
+        };
         [Some(self.lookup).filter(|name| !name.is_empty()), alt]
             .into_iter()
             .flatten()
@@ -995,8 +1000,7 @@ impl<'a> FuncSymbol<'a> {
 
     #[inline]
     fn parsed(&self) -> &'static ParsedSym {
-        *self
-            .parsed
+        self.parsed
             .get_or_init(|| ParsedSym::get_or_parse(self.cleaned_raw))
     }
 }
@@ -1458,6 +1462,7 @@ mod tests {
         let elf_versioned = ImportSymbol::new("foo@@GLIBC_2.2.5", SymbolTarget::Elf);
         assert_eq!(elf_versioned.lookup_name(), "foo");
         assert_eq!(elf_versioned.alt_name(), Some("foo@@GLIBC_2.2.5"));
+        assert_eq!(elf_versioned.candidates().count(), 1);
 
         let elf_cpp = ImportSymbol::new("_ZN3foo3barEv", SymbolTarget::Elf);
         assert_eq!(elf_cpp.lookup_name(), "_ZN3foo3barEv");
@@ -1465,16 +1470,19 @@ mod tests {
         let macho_c = ImportSymbol::new("_malloc", SymbolTarget::MachO);
         assert_eq!(macho_c.lookup_name(), "malloc");
         assert_eq!(macho_c.alt_name(), Some("_malloc"));
+        assert_eq!(macho_c.candidates().count(), 1);
 
         let macho_cpp = ImportSymbol::new("__ZN3foo3barEv", SymbolTarget::MachO);
         assert_eq!(macho_cpp.lookup_name(), "_ZN3foo3barEv");
 
         let coff_x64 = ImportSymbol::new("VirtualAlloc", SymbolTarget::Coff);
         assert_eq!(coff_x64.lookup_name(), "VirtualAlloc");
+        assert_eq!(coff_x64.candidates().count(), 1);
 
         let coff_x86 = ImportSymbol::new("__imp__foo@12", SymbolTarget::CoffX86);
         assert_eq!(coff_x86.lookup_name(), "foo");
         assert_eq!(coff_x86.alt_name(), Some("_foo@12"));
+        assert_eq!(coff_x86.candidates().count(), 2);
         assert!(coff_x86.is_import_slot());
 
         let delay = ImportSymbol::new("__imp_load_bar", SymbolTarget::Coff);

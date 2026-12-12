@@ -124,8 +124,15 @@ pub struct Bracket<'a>(pub &'a str);
 impl fmt::Display for Bracket<'_> {
     #[inline]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        const WIDTH: usize = 16;
+
         let clean = self.0.trim_start_matches('[').trim_end_matches(']');
-        write!(f, "[{}]", clean)
+        let display = match clean.char_indices().nth(WIDTH) {
+            Some((idx, _)) => &clean[..idx],
+            None => clean,
+        };
+
+        write!(f, "[{:<WIDTH$}]", display)
     }
 }
 
@@ -133,31 +140,29 @@ pub struct Short<'a>(pub &'a str);
 
 impl fmt::Display for Short<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        const MAX_LEN: usize = 20;
+        const MAX_LEN: usize = 40;
+        const HEAD_LEN: usize = 24;
+        const TAIL_LEN: usize = MAX_LEN - HEAD_LEN - 2; // 14
 
         let clean = self.0.trim_start_matches('[').trim_end_matches(']');
         let base = clean.rsplit(['/', '\\']).next().unwrap_or(clean);
 
-        if base.len() <= MAX_LEN || MAX_LEN < 5 {
-            return write!(f, "[{}]", base);
+        if base.chars().count() <= MAX_LEN {
+            return write!(f, "[{:<MAX_LEN$}]", base);
         }
 
-        let avail = MAX_LEN - 2;
-        let head_target = avail / 2;
-        let tail_target = avail - head_target;
-
-        let mut head_end = head_target;
-        while !base.is_char_boundary(head_end) {
-            head_end -= 1;
-        }
-
-        let mut tail_start = base.len() - tail_target;
-        while !base.is_char_boundary(tail_start) {
-            tail_start += 1;
-        }
+        let head_end = base
+            .char_indices()
+            .nth(HEAD_LEN)
+            .map_or(base.len(), |(idx, _)| idx);
+        let tail_start = base
+            .char_indices()
+            .rev()
+            .nth(TAIL_LEN - 1)
+            .map_or(0, |(idx, _)| idx);
 
         if head_end >= tail_start {
-            write!(f, "[{}]", base)
+            write!(f, "[{:<MAX_LEN$}]", base)
         } else {
             write!(f, "[{}..{}]", &base[..head_end], &base[tail_start..])
         }
@@ -173,7 +178,7 @@ macro_rules! log {
         }
     }};
 
-    // 形式 2：带 TAG -> `[*] [TAG] msg`
+    // 形式 2：带 TAG -> `[*] [TAG             ] msg`
     ($level:expr, $tag:expr, $fmt:literal $(, $($arg:tt)+)?) => {{
         let lvl: ::log::Level = $level;
         if $crate::utils::logger::is_log_enabled(lvl) {
@@ -186,7 +191,7 @@ macro_rules! log {
         }
     }};
 
-    // 形式 3：带 TAG 与 单个上下文(module 或 func) -> `[*] [TAG] [mod..le] msg`
+    // 形式 3：带 TAG 与 单个上下文(module 或 func) -> `[*] [TAG             ] [mod..le                                 ] msg`
     ($level:expr, $tag:expr, $ctx:expr, $fmt:literal $(, $($arg:tt)+)?) => {{
         let lvl: ::log::Level = $level;
         if $crate::utils::logger::is_log_enabled(lvl) {
