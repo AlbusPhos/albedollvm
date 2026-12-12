@@ -10,6 +10,10 @@
 //
 // 场景：`ptrtoint (ptr @sym to i64)` 常量表达式必须重建为运行期 ptrtoint，
 // 且死 ConstantExpr 引用对应的声明保留、不触发 RAFW。
+//
+// IR 样本与 rs2ir 目标固定为 x86_64-unknown-linux-gnu，仅在 Linux 上运行。
+
+#![cfg(target_os = "linux")]
 
 #[path = "../../common/mod.rs"]
 mod common;

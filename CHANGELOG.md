@@ -124,6 +124,10 @@
 
 ### Added
 
+- CI 检查/测试矩阵扩展到 Linux、Windows 与 macOS：Linux 覆盖 LLVM 21 ~ 23；
+  Windows/macOS 使用 LLVM 21（官方 `clang+llvm` MSVC 归档 / Homebrew
+  `llvm@21`），并通过 `.github/actions/setup-llvm` 统一安装与配置
+  `llvm-config`、`LLVM_SYS_*_PREFIX` 与 `opt-<major>`。
 - 新增 GitHub Actions 验证 CI（`.github/workflows/ci.yml`）：rustfmt、LLVM 21 ~ 23
   的 `cargo check --all-targets` / `clippy -D warnings` 与完整测试矩阵（匹配 Rust
   工具链 + `rust-src`）、MSRV 1.92 + LLVM 23 检查以及 rustdoc 构建；不含发布流程。

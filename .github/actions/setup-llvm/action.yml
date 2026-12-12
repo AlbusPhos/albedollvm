@@ -1,0 +1,90 @@
+name: Setup LLVM
+description: Install LLVM for Linux, macOS and Windows CI jobs.
+
+inputs:
+  llvm:
+    description: LLVM major version
+    required: true
+  llvm_version:
+    description: Full LLVM version (used by the Windows archive)
+    required: true
+  llvm_env:
+    description: llvm-sys environment suffix, e.g. 211 for LLVM 21
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Install LLVM (Linux)
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        set -euo pipefail
+        sudo apt-get update
+        sudo apt-get install -y wget lsb-release software-properties-common gnupg
+        wget -qO- https://apt.llvm.org/llvm.sh | sudo bash -s -- ${{ inputs.llvm }}
+        sudo apt-get install -y llvm-${{ inputs.llvm }}-dev clang-${{ inputs.llvm }}
+        echo "LLVM_CONFIG_PATH=/usr/bin/llvm-config-${{ inputs.llvm }}" >> "$GITHUB_ENV"
+        echo "LLVM_SYS_${{ inputs.llvm_env }}_PREFIX=/usr/lib/llvm-${{ inputs.llvm }}" >> "$GITHUB_ENV"
+        echo "/usr/lib/llvm-${{ inputs.llvm }}/bin" >> "$GITHUB_PATH"
+
+    - name: Install LLVM (macOS)
+      if: runner.os == 'macOS'
+      shell: bash
+      run: |
+        set -euo pipefail
+        export HOMEBREW_NO_AUTO_UPDATE=1
+        brew install llvm@${{ inputs.llvm }}
+        prefix="$(brew --prefix llvm@${{ inputs.llvm }})"
+        echo "LLVM_CONFIG_PATH=$prefix/bin/llvm-config" >> "$GITHUB_ENV"
+        echo "LLVM_SYS_${{ inputs.llvm_env }}_PREFIX=$prefix" >> "$GITHUB_ENV"
+        echo "$prefix/bin" >> "$GITHUB_PATH"
+        echo "DYLD_LIBRARY_PATH=$prefix/lib${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}" >> "$GITHUB_ENV"
+        mkdir -p "$RUNNER_TEMP/llvm-bin"
+        ln -sf "$prefix/bin/opt" "$RUNNER_TEMP/llvm-bin/opt-${{ inputs.llvm }}"
+        echo "$RUNNER_TEMP/llvm-bin" >> "$GITHUB_PATH"
+
+    - name: Cache LLVM (Windows)
+      if: runner.os == 'Windows'
+      id: cache
+      uses: actions/cache@v4
+      with:
+        path: ${{ runner.temp }}/llvm-${{ inputs.llvm_version }}
+        key: llvm-${{ inputs.llvm_version }}-windows-x64
+
+    - name: Install LLVM (Windows)
+      if: runner.os == 'Windows' && steps.cache.outputs.cache-hit != 'true'
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = "Stop"
+        $version = "${{ inputs.llvm_version }}"
+        $root = Join-Path $env:RUNNER_TEMP "llvm-$version"
+        $archive = Join-Path $env:RUNNER_TEMP "llvm-$version.tar.xz"
+        $url = "https://github.com/llvm/llvm-project/releases/download/llvmorg-$version/clang+llvm-$version-x86_64-pc-windows-msvc.tar.xz"
+
+        New-Item -ItemType Directory -Force -Path $root | Out-Null
+        curl.exe -L --fail --retry 3 -o $archive $url
+        tar -xf $archive -C $root
+
+        $inner = Get-ChildItem $root -Directory -Filter "clang+llvm-*" | Select-Object -First 1
+        if ($null -ne $inner) {
+          Get-ChildItem $inner.FullName -Force | Move-Item -Destination $root
+          Remove-Item $inner.FullName -Recurse -Force
+        }
+        Remove-Item $archive
+
+    - name: Configure LLVM (Windows)
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = "Stop"
+        $root = Join-Path $env:RUNNER_TEMP "llvm-${{ inputs.llvm_version }}"
+        $config = Join-Path $root "bin\llvm-config.exe"
+        if (!(Test-Path $config)) {
+          throw "llvm-config.exe not found at $config"
+        }
+
+        "LLVM_CONFIG_PATH=$config" | Out-File -FilePath $env:GITHUB_ENV -Append
+        "LLVM_SYS_${{ inputs.llvm_env }}_PREFIX=$root" | Out-File -FilePath $env:GITHUB_ENV -Append
+        "$root\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
+        Copy-Item (Join-Path $root "bin\opt.exe") (Join-Path $root "bin\opt-${{ inputs.llvm }}.exe") -Force

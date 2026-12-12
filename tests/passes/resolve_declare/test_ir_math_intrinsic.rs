@@ -9,6 +9,10 @@
 // tests/passes/resolve_declare/test_ir_math_intrinsic.rs
 //
 // 场景：`llvm.*` 数学内建调用提升为普通 libm 声明后，必须走跳板路径。
+//
+// IR 样本与 rs2ir 目标固定为 x86_64-unknown-linux-gnu，仅在 Linux 上运行。
+
+#![cfg(target_os = "linux")]
 
 #[path = "../../common/mod.rs"]
 mod common;

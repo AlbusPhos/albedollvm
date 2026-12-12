@@ -54,23 +54,47 @@ jobs:
       - name: Clippy xtask
         run: cargo clippy -p xtask --all-targets --locked -- -D warnings
 
+  # Windows / macOS 目前固定使用 LLVM 21：
+  # - Windows 使用官方 clang+llvm 21.1.8 MSVC 归档（带 llvm-config.exe）；
+  # - macOS 使用 Homebrew llvm@21 bottle；
+  # Linux 继续覆盖 LLVM 21 / 22 / 23。
   check:
-    name: check/clippy LLVM ${{ matrix.llvm }}
-    runs-on: ubuntu-24.04
+    name: check/clippy ${{ matrix.os }} LLVM ${{ matrix.llvm }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        llvm: ["21", "22", "23"]
+        include:
+          - os: ubuntu-24.04
+            llvm: "21"
+            llvm_version: "21.1.8"
+            llvm_env: "211"
+          - os: ubuntu-24.04
+            llvm: "22"
+            llvm_version: "22.1.8"
+            llvm_env: "221"
+          - os: ubuntu-24.04
+            llvm: "23"
+            llvm_version: "23.1.8"
+            llvm_env: "231"
+          - os: windows-2022
+            llvm: "21"
+            llvm_version: "21.1.8"
+            llvm_env: "211"
+          - os: macos-15
+            llvm: "21"
+            llvm_version: "21.1.8"
+            llvm_env: "211"
     steps:
       - uses: actions/checkout@v7
 
       - name: Install LLVM ${{ matrix.llvm }}
-        run: |
-          set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y wget lsb-release software-properties-common gnupg
-          wget -qO- https://apt.llvm.org/llvm.sh | sudo bash -s -- ${{ matrix.llvm }}
-          sudo apt-get install -y llvm-${{ matrix.llvm }}-dev clang-${{ matrix.llvm }}
+        uses: ./.github/actions/setup-llvm
+        with:
+          llvm: ${{ matrix.llvm }}
+          llvm_version: ${{ matrix.llvm_version }}
+          llvm_env: ${{ matrix.llvm_env }}
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
@@ -79,50 +103,63 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: check-llvm-${{ matrix.llvm }}
-
-      - name: Configure LLVM environment
-        run: |
-          set -euo pipefail
-          echo "LLVM_CONFIG_PATH=/usr/bin/llvm-config-${{ matrix.llvm }}" >> "$GITHUB_ENV"
-          echo "LLVM_SYS_$(( ${{ matrix.llvm }} * 10 + 1 ))_PREFIX=/usr/lib/llvm-${{ matrix.llvm }}" >> "$GITHUB_ENV"
-          echo "FEATURES=llvm${{ matrix.llvm }}" >> "$GITHUB_ENV"
+          key: check-${{ runner.os }}-llvm-${{ matrix.llvm }}
 
       - name: cargo check
-        run: cargo check --all-targets --no-default-features --features "$FEATURES" --locked
+        run: cargo check --all-targets --no-default-features --features "llvm${{ matrix.llvm }}" --locked
 
       - name: clippy
-        run: cargo clippy --all-targets --no-default-features --features "$FEATURES" -- -D warnings
+        run: cargo clippy --all-targets --no-default-features --features "llvm${{ matrix.llvm }}" -- -D warnings
 
   test:
-    name: Full test LLVM ${{ matrix.llvm }}
-    runs-on: ubuntu-24.04
+    name: Full test ${{ matrix.os }} LLVM ${{ matrix.llvm }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix:
         include:
           # 1.92.0 is the MSRV and ships LLVM 21.
-          - llvm: "21"
+          - os: ubuntu-24.04
+            llvm: "21"
+            llvm_version: "21.1.8"
+            llvm_env: "211"
             test_toolchain: "1.92.0"
-          - llvm: "22"
+          - os: ubuntu-24.04
+            llvm: "22"
+            llvm_version: "22.1.8"
+            llvm_env: "221"
             test_toolchain: "nightly-2026-04-02"
-          - llvm: "23"
+          - os: ubuntu-24.04
+            llvm: "23"
+            llvm_version: "23.1.8"
+            llvm_env: "231"
             test_toolchain: "nightly-2026-12-05"
+          - os: windows-2022
+            llvm: "21"
+            llvm_version: "21.1.8"
+            llvm_env: "211"
+            test_toolchain: "1.92.0"
+          - os: macos-15
+            llvm: "21"
+            llvm_version: "21.1.8"
+            llvm_env: "211"
+            test_toolchain: "1.92.0"
     steps:
       - uses: actions/checkout@v7
 
       - name: Install LLVM ${{ matrix.llvm }}
-        run: |
-          set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y wget lsb-release software-properties-common gnupg
-          wget -qO- https://apt.llvm.org/llvm.sh | sudo bash -s -- ${{ matrix.llvm }}
-          sudo apt-get install -y llvm-${{ matrix.llvm }}-dev clang-${{ matrix.llvm }}
+        uses: ./.github/actions/setup-llvm
+        with:
+          llvm: ${{ matrix.llvm }}
+          llvm_version: ${{ matrix.llvm_version }}
+          llvm_env: ${{ matrix.llvm_env }}
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
 
       - name: Install test toolchain ${{ matrix.test_toolchain }}
+        shell: bash
         run: |
           set -euo pipefail
           rustup toolchain install "${{ matrix.test_toolchain }}" \
@@ -132,24 +169,26 @@ jobs:
         with:
           # e2e target dirs are invalidated when the plugin is rebuilt; only cache the registry.
           cache-targets: false
-          key: test-llvm-${{ matrix.llvm }}-${{ matrix.test_toolchain }}
+          key: test-${{ runner.os }}-llvm-${{ matrix.llvm }}-${{ matrix.test_toolchain }}
 
-      - name: Configure LLVM and test toolchain environment
-        run: |
-          set -euo pipefail
-          echo "LLVM_CONFIG_PATH=/usr/bin/llvm-config-${{ matrix.llvm }}" >> "$GITHUB_ENV"
-          echo "LLVM_SYS_$(( ${{ matrix.llvm }} * 10 + 1 ))_PREFIX=/usr/lib/llvm-${{ matrix.llvm }}" >> "$GITHUB_ENV"
-          echo "FEATURES=llvm${{ matrix.llvm }}" >> "$GITHUB_ENV"
-          echo "OLLVM_TEST_TOOLCHAIN=${{ matrix.test_toolchain }}" >> "$GITHUB_ENV"
+      - name: Configure test toolchain environment
+        shell: bash
+        run: echo "OLLVM_TEST_TOOLCHAIN=${{ matrix.test_toolchain }}" >> "$GITHUB_ENV"
+
+      - name: Configure test target (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: echo "OLLVM_TEST_TARGET=x86_64-pc-windows-msvc" >> "$GITHUB_ENV"
 
       - name: Verify test toolchain LLVM major
+        shell: bash
         run: |
           set -euo pipefail
-          rustc +"$OLLVM_TEST_TOOLCHAIN" -vV | tee /tmp/rustc-vv
+          rustc +"${{ matrix.test_toolchain }}" -vV | tee /tmp/rustc-vv
           grep -F "LLVM version: ${{ matrix.llvm }}." /tmp/rustc-vv
 
       - name: cargo test
-        run: cargo test --no-default-features --features "$FEATURES" --locked
+        run: cargo test --no-default-features --features "llvm${{ matrix.llvm }}" --locked
 
   msrv:
     name: MSRV 1.92 + LLVM 23
