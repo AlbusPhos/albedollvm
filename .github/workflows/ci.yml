@@ -195,7 +195,28 @@ jobs:
           grep -F "LLVM version: ${{ matrix.llvm }}." /tmp/rustc-vv
 
       - name: cargo test
+        if: runner.os != 'Windows'
         run: cargo test --no-default-features --features "llvm${{ matrix.llvm }}" --locked
+
+      # Windows 上插件为链接期静态链入 LLVM 副本，与宿主 rustc 的 LLVM
+      # 双实例导致堆损坏（STATUS_HEAP_CORRUPTION），e2e（rustc 加载插件）
+      # 暂不可行；仅跑 lib 单测与 opt 驱动的 IR 测试。
+      - name: cargo test (Windows lib + IR only)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --lib --no-default-features --features "llvm${{ matrix.llvm }}" --locked
+          cargo test --no-default-features --features "llvm${{ matrix.llvm }}" --locked \
+            --test remove_leak_ir_scrub \
+            --test remove_leak_ir_disabled \
+            --test resolve_declare_ir_disabled \
+            --test rust_remove_panic_ir_trap \
+            --test rust_remove_panic_ir_exit \
+            --test slice_obfuscation_ir_rules_phi \
+            --test slice_obfuscation_ir_full_sampling \
+            --test slice_obfuscation_ir_disabled \
+            --test toolchain_rules
 
   msrv:
     name: MSRV 1.92 + LLVM 23
