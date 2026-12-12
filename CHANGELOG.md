@@ -128,8 +128,8 @@
   Windows 使用 LLVM 21（官方 `clang+llvm` MSVC 归档），macOS check 为
   LLVM 21、Full test 为 LLVM 23，并通过 `.github/actions/setup-llvm`
   统一安装与配置 `llvm-config`、`LLVM_SYS_*_PREFIX` 与 `opt-<major>`。
-  Windows 的 Cargo e2e 暂跳过：插件静态链接的 LLVM 副本与宿主 rustc 的
-  LLVM 双实例会触发堆损坏，仅运行 lib 单测与 opt 驱动的 IR 测试。
+  Windows 的加载型测试暂跳过：插件静态链接的 LLVM 副本与宿主
+  rustc/opt 的 LLVM 双实例会触发堆损坏，仅运行 lib 单测。
 - 新增 GitHub Actions 验证 CI（`.github/workflows/ci.yml`）：rustfmt、LLVM 21 ~ 23
   的 `cargo check --all-targets` / `clippy -D warnings` 与完整测试矩阵（匹配 Rust
   工具链 + `rust-src`）、MSRV 1.92 + LLVM 23 检查以及 rustdoc 构建；不含发布流程。
