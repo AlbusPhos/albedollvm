@@ -87,6 +87,12 @@ fn should_skip_function<'ctx>(
         pdebug!(tag, "函数 {} 跳过: 只有声明, 没有函数体", func_name);
         return true;
     }
+    // personality 例程由展开器在异常路径上直接调用，语义必须保持叶子函数式简单：
+    // 向其注入谓词调用与垃圾块可能扰乱展开期行为（macOS 上实测导致启动崩溃）。
+    if func_name == "rust_eh_personality" {
+        pdebug!(tag, "函数 {} 跳过: EH personality 例程不可切分", func_name);
+        return true;
+    }
     let block_count = func.count_basic_blocks() as usize;
     if block_count == 0 {
         pdebug!(tag, "函数 {} 跳过: 没有任何基本块", func_name);
