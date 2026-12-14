@@ -550,9 +550,9 @@ dependencies = [
 
 [[package]]
 name = "llvm-pass"
-version = "0.3.2"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6babb61056b7fdb9591e09a77995c72ab1bbd4efa1aef322e802356eab642455"
+checksum = "7643f819f742abfc3d8fe3284eac6fb1cb0324e9f3e06de1d54b685cdebf1a83"
 dependencies = [
  "cxx",
  "cxx-build",

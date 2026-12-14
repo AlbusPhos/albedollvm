@@ -131,10 +131,14 @@ default = ["llvm23"]
 llvm21 = ["llvm-pass/llvm21"]
 llvm22 = ["llvm-pass/llvm22"]
 llvm23 = ["llvm-pass/llvm23"]
+# 链接模式选择器（llvm-sys 正常链接 LLVM）：Windows CI 使用
+llvm21-link = ["llvm-pass/llvm21-link"]
+llvm22-link = ["llvm-pass/llvm22-link"]
+llvm23-link = ["llvm-pass/llvm23-link"]
 
 
 [dependencies]
-llvm-pass = { version = "0.3.2", default-features = false, features = ["inkwell"] }
+llvm-pass = { version = "0.4", default-features = false, features = ["inkwell"] }
 lib-unknown = { version = "0.7.0", features = ["default"]}
 rustc-demangle = "0.1"
 regex = "1"

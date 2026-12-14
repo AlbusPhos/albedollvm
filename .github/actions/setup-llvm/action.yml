@@ -136,161 +136,37 @@ runs:
         "$root\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
         Copy-Item $opt (Join-Path $root "bin\opt-${{ inputs.llvm }}.exe") -Force
 
-        # llvm-pass 的 build.rs 无条件传 -isystem：cl.exe 会忽略该参数并把
-        # 其后的目录当作源文件忽略（D9002/D9027），clang-cl 则直接报错。
-        # 让默认 cl.exe 通过 INCLUDE 环境变量找到 LLVM 头文件即可绕开该问题。
+        # llvm-pass 0.4 起 MSVC 目标经 builder.include() 输出 /I，
+        # 不再需要 INCLUDE 注入或编译器包装器；仅校验头文件目录存在。
         $includeDir = Join-Path $root "include"
         if (!(Test-Path $includeDir)) {
           throw "LLVM include directory not found at $includeDir"
         }
-        # 自定义 CC 后 cc 不再自动设置 VS 的 INCLUDE/LIB 环境，cl.exe 会找不到
-        # CRT 头文件（如 inttypes.h）；运行 vcvars64 捕获其 INCLUDE 后补上。
-        $vcInclude = $env:INCLUDE
-        $vcvars = Get-ChildItem "$env:ProgramFiles\Microsoft Visual Studio\2022\*\VC\Auxiliary\Build\vcvars64.bat" |
-          Select-Object -First 1
-        if ($null -ne $vcvars) {
-          $envLines = & $env:SystemRoot\System32\cmd.exe /c "`"$($vcvars.FullName)`" >nul 2>&1 && set"
-          $vcIncludeLine = $envLines | Where-Object { $_ -like "INCLUDE=*" } | Select-Object -First 1
-          if ($vcIncludeLine) {
-            $vcInclude = $vcIncludeLine.Substring("INCLUDE=".Length)
+
+
+        # llvm-pass 0.4 的 llvm21-link 模式经 llvm-sys 自行链接 LLVM 组件库，
+        # 不再需要 RUSTFLAGS 静态列表与 target-all 空桩。仅处理 --system-libs
+        # 里的 libxml2s：优先 vcpkg 的真实库，否则生成空存根 .lib 满足链接器
+        # 输入存在性（XMLPrinter 组件不会被拉入）。
+        $vcpkgLibxml = "C:\vcpkg\installed\x64-windows\lib\libxml2s.lib"
+        if (Test-Path $vcpkgLibxml) {
+          "RUSTFLAGS=-L native=C:\vcpkg\installed\x64-windows\lib" | Out-File -FilePath $env:GITHUB_ENV -Append
+          Write-Host "Using vcpkg libxml2s from C:\vcpkg\installed\x64-windows\lib"
+        } else {
+          $emptySrc = Join-Path $env:RUNNER_TEMP "llvm_empty_stub.c"
+          $emptyObj = Join-Path $env:RUNNER_TEMP "llvm_empty_stub.obj"
+          "" | Set-Content $emptySrc
+          & (Join-Path $root "bin\clang-cl.exe") /MT /nologo /c $emptySrc "/Fo$emptyObj"
+          if ($LASTEXITCODE -ne 0) {
+            throw "clang-cl empty stub compile failed with exit code $LASTEXITCODE"
           }
-        }
-        $includePath = if ($vcInclude) { "$includeDir;$vcInclude" } else { $includeDir }
-        "INCLUDE=$includePath" | Out-File -FilePath $env:GITHUB_ENV -Append
-        Write-Host "INCLUDE=$includePath"
-
-        # 编译一个原生 cl.exe 包装器（批处理的参数重组在括号块内展开不可靠）：
-        # 把 llvm-pass 传来的 -isystem <dir> 改写为 /I<dir>，把 --cxxflags
-        # 里的 -MD 改写为 /MT（与官方归档静态库对齐）。命名为 cl.exe 让 cc
-        # 识别为 MSVC 编译器；CFLAGS/CXXFLAGS=/MT 保留作为兜底。
-        $clExe = Get-ChildItem "$env:ProgramFiles\Microsoft Visual Studio\2022\*\VC\Tools\MSVC\*\bin\Hostx64\x64\cl.exe" |
-          Sort-Object FullName -Descending | Select-Object -First 1
-        if ($null -eq $clExe) {
-          throw "cl.exe not found under $env:ProgramFiles\Microsoft Visual Studio\2022"
-        }
-        $wrapperDir = Join-Path $env:RUNNER_TEMP "compiler-wrapper"
-        New-Item -ItemType Directory -Force -Path $wrapperDir | Out-Null
-        $wrapper = Join-Path $wrapperDir "cl.exe"
-        # 用正斜杠写进 C 字符串，避免反斜杠转义问题（Windows API 可接受）。
-        $realClEscaped = $clExe.FullName.Replace('\', '/')
-        $wrapperSrc = Join-Path $wrapperDir "clwrap.c"
-        $wrapperBody = @"
-        #include <process.h>
-        #include <stdio.h>
-        #include <stdlib.h>
-        #include <string.h>
-        static const char *const REAL_CL = "$realClEscaped";
-        int main(int argc, char **argv) {
-          const char **nargv = malloc(sizeof(char *) * (size_t)(argc + 2));
-          char buf[1024];
-          int n = 0;
-          if (!nargv) return 2;
-          nargv[n++] = REAL_CL;
-          for (int i = 1; i < argc; i++) {
-            if (strcmp(argv[i], "-isystem") == 0 && i + 1 < argc) {
-              i++;
-              snprintf(buf, sizeof(buf), "/I%s", argv[i]);
-              nargv[n++] = _strdup(buf);
-            } else if (strcmp(argv[i], "-MD") == 0) {
-              nargv[n++] = "/MT";
-            } else if (strcmp(argv[i], "-MDd") == 0) {
-              nargv[n++] = "/MTd";
-            } else {
-              nargv[n++] = argv[i];
-            }
+          & (Join-Path $root "bin\llvm-lib.exe") "/OUT:$root\lib\libxml2s.lib" $emptyObj
+          if ($LASTEXITCODE -ne 0) {
+            throw "llvm-lib empty stub archive failed with exit code $LASTEXITCODE"
           }
-          nargv[n] = NULL;
-          int rc = _spawnv(_P_WAIT, REAL_CL, nargv);
-          return rc < 0 ? 1 : rc;
+          Write-Host "Created empty libxml2s.lib stub in $root\lib"
         }
-        "@
-        $wrapperBody | Set-Content $wrapperSrc
-        $clangCl = Join-Path $root "bin\clang-cl.exe"
-        & $clangCl /MT /nologo $wrapperSrc "/Fe$wrapper"
-        if ($LASTEXITCODE -ne 0) {
-          throw "clang-cl wrapper compile failed with exit code $LASTEXITCODE"
-        }
-        "CC=$wrapper" | Out-File -FilePath $env:GITHUB_ENV -Append
-        "CXX=$wrapper" | Out-File -FilePath $env:GITHUB_ENV -Append
-        Write-Host "Compiler wrapper: $wrapper -> $($clExe.FullName)"
 
-        # llvm-pass 通过 inkwell 的 no-llvm-linking 特性不链接 LLVM，本应由
-        # 宿主进程在加载时提供符号（Linux/macOS 有对应处理，Windows 没有）。
-        # 因此在 Windows 上显式静态链接 LLVM 组件库到插件 cdylib。
-        # 不加 --libs core：该过滤只给出 7 个组件，覆盖不了 C API 的全部符号。
-        $staticLibs = & $config --libnames --link-static
-        if ($LASTEXITCODE -ne 0) {
-          throw "llvm-config --libnames failed with exit code $LASTEXITCODE"
-        }
-        $linkFlags = @("-L", "native=$root\lib")
-        foreach ($raw in ($staticLibs -split "\s+")) {
-          $name = $raw.Trim().Trim('"')
-          if ($name.EndsWith(".lib")) { $name = $name.Substring(0, $name.Length - 4) }
-          if ($name) { $linkFlags += "-l"; $linkFlags += "static=$name" }
-        }
-        $systemLibs = & $config --system-libs
-        if ($LASTEXITCODE -ne 0) {
-          throw "llvm-config --system-libs failed with exit code $LASTEXITCODE"
-        }
-        foreach ($raw in ($systemLibs -split "\s+")) {
-          $name = $raw.Trim().Trim('"')
-          if ($name.EndsWith(".lib")) { $name = $name.Substring(0, $name.Length - 4) }
-          # libxml2s 是 LLVM 构建用的第三方库，runner 上不在默认库路径中；
-          # LLVMSupport 的 XMLPrinter 组件本次不会被拉入，跳过以免找不到库。
-          if ($name -and $name -ne "libxml2s") { $linkFlags += "-l"; $linkFlags += "dylib=$name" }
-        }
-        # 官方 Windows 归档未构建 Mips/Lanai/Sparc/MSP430/XCore/AMDGPU/
-        # Hexagon/PowerPC/SystemZ/LoongArch 等 target，而 inkwell 的
-        # target-all 无条件引用这些 LLVMInitialize* 符号。用空桩补齐。
-        $stubNames = @(
-          "LLVMInitializeAMDGPUAsmParser", "LLVMInitializeAMDGPUAsmPrinter",
-          "LLVMInitializeAMDGPUTarget", "LLVMInitializeAMDGPUTargetInfo",
-          "LLVMInitializeAMDGPUTargetMC",
-          "LLVMInitializeHexagonAsmPrinter", "LLVMInitializeHexagonDisassembler",
-          "LLVMInitializeHexagonTarget", "LLVMInitializeHexagonTargetInfo",
-          "LLVMInitializeHexagonTargetMC",
-          "LLVMInitializeLanaiAsmParser", "LLVMInitializeLanaiAsmPrinter",
-          "LLVMInitializeLanaiDisassembler", "LLVMInitializeLanaiTarget",
-          "LLVMInitializeLanaiTargetInfo", "LLVMInitializeLanaiTargetMC",
-          "LLVMInitializeLoongArchAsmParser", "LLVMInitializeLoongArchAsmPrinter",
-          "LLVMInitializeLoongArchDisassembler", "LLVMInitializeLoongArchTarget",
-          "LLVMInitializeLoongArchTargetInfo", "LLVMInitializeLoongArchTargetMC",
-          "LLVMInitializeMipsAsmParser", "LLVMInitializeMipsAsmPrinter",
-          "LLVMInitializeMipsDisassembler", "LLVMInitializeMipsTarget",
-          "LLVMInitializeMipsTargetInfo", "LLVMInitializeMipsTargetMC",
-          "LLVMInitializeMSP430AsmPrinter", "LLVMInitializeMSP430Target",
-          "LLVMInitializeMSP430TargetInfo", "LLVMInitializeMSP430TargetMC",
-          "LLVMInitializePowerPCAsmParser", "LLVMInitializePowerPCAsmPrinter",
-          "LLVMInitializePowerPCDisassembler", "LLVMInitializePowerPCTarget",
-          "LLVMInitializePowerPCTargetInfo", "LLVMInitializePowerPCTargetMC",
-          "LLVMInitializeSparcAsmParser", "LLVMInitializeSparcAsmPrinter",
-          "LLVMInitializeSparcDisassembler", "LLVMInitializeSparcTarget",
-          "LLVMInitializeSparcTargetInfo", "LLVMInitializeSparcTargetMC",
-          "LLVMInitializeSystemZAsmParser", "LLVMInitializeSystemZAsmPrinter",
-          "LLVMInitializeSystemZDisassembler", "LLVMInitializeSystemZTarget",
-          "LLVMInitializeSystemZTargetInfo", "LLVMInitializeSystemZTargetMC",
-          "LLVMInitializeXCoreAsmPrinter", "LLVMInitializeXCoreDisassembler",
-          "LLVMInitializeXCoreTarget", "LLVMInitializeXCoreTargetInfo",
-          "LLVMInitializeXCoreTargetMC"
-        )
-        $stubSrc = Join-Path $env:RUNNER_TEMP "llvm_stub_inits.c"
-        $stubObj = Join-Path $env:RUNNER_TEMP "llvm_stub_inits.obj"
-        $stubLines = $stubNames | ForEach-Object { "void $_(void *registry) { (void)registry; }" }
-        $stubLines | Set-Content $stubSrc
-        & (Join-Path $root "bin\clang-cl.exe") /MT /nologo /c $stubSrc "/Fo$stubObj"
-        if ($LASTEXITCODE -ne 0) {
-          throw "clang-cl stub compile failed with exit code $LASTEXITCODE"
-        }
-        & (Join-Path $root "bin\llvm-lib.exe") "/OUT:$root\lib\albedollvm_stub_inits.lib" $stubObj
-        if ($LASTEXITCODE -ne 0) {
-          throw "llvm-lib stub archive failed with exit code $LASTEXITCODE"
-        }
-        $linkFlags += "-l"
-        $linkFlags += "static=albedollvm_stub_inits"
-
-        $rustflags = $linkFlags -join " "
-        Write-Host "Windows plugin RUSTFLAGS: $rustflags"
-        "RUSTFLAGS=$rustflags" | Out-File -FilePath $env:GITHUB_ENV -Append
 
         # 官方归档的静态库是 /MT 构建的，而 llvm-config --cxxflags 带 -MD；
         # 用 CXXFLAGS/CFLAGS（cc 追加在最后，/MT 覆盖 -MD）以及 target 专属

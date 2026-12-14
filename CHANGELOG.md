@@ -14,6 +14,11 @@
 
 ### Changed
 
+- 升级 `llvm-pass` 0.3.2 → 0.4.0：上游已修复 MSVC `-isystem` 传递与
+  `--cxxflags` 清洗、新增 `llvm*-link` 链接模式选择器与加载期版本自检、
+  `PreserveCFG` 不再引用 `CFGAnalyses::SetKey`。据此移除 Windows CI 的
+  编译器包装器、静态组件库 `RUSTFLAGS` 列表与 target-all 空桩（Windows
+  改用 `llvm21-link`，仅保留 `/MT` 对齐与 libxml2s 兜底）。
 - `resolve_declare` 白名单增加构建期 LZ4 压缩：`build.rs` 将
   `assets/symbols/*.symbols` 压缩到 `OUT_DIR`，运行时通过 `include_bytes!`
   嵌入并在首次查询时用 `LazyLock<Box<[u8]>>` 懒解压；查找改为解压字节上的

@@ -54,10 +54,9 @@ jobs:
       - name: Clippy xtask
         run: cargo clippy -p xtask --all-targets --locked -- -D warnings
 
-  # Windows / macOS 目前固定使用 LLVM 21：
-  # - Windows 使用官方 clang+llvm 21.1.8 MSVC 归档（带 llvm-config.exe）；
-  # - macOS 使用 Homebrew llvm@21 bottle；
-  # Linux 继续覆盖 LLVM 21 / 22 / 23。
+  # 平台矩阵：Linux 覆盖 LLVM 21/22/23；Windows 使用官方 clang+llvm
+  # 21.1.8 MSVC 归档（带 llvm-config.exe）与 llvm21-link 静态链接模式；
+  # macOS check 为 LLVM 21、Full test 为 LLVM 23（与宿主 rustc 对齐）。
   check:
     name: check/clippy ${{ matrix.os }} LLVM ${{ matrix.llvm }}
     runs-on: ${{ matrix.os }}
@@ -70,22 +69,27 @@ jobs:
             llvm: "21"
             llvm_version: "21.1.8"
             llvm_env: "211"
+            cargo_feature: "llvm21"
           - os: ubuntu-24.04
             llvm: "22"
             llvm_version: "22.1.8"
             llvm_env: "221"
+            cargo_feature: "llvm22"
           - os: ubuntu-24.04
             llvm: "23"
             llvm_version: "23.1.8"
             llvm_env: "231"
+            cargo_feature: "llvm23"
           - os: windows-2022
             llvm: "21"
             llvm_version: "21.1.8"
             llvm_env: "211"
+            cargo_feature: "llvm21-link"
           - os: macos-15
             llvm: "21"
             llvm_version: "21.1.8"
             llvm_env: "211"
+            cargo_feature: "llvm21"
     steps:
       - uses: actions/checkout@v7
 
@@ -106,10 +110,10 @@ jobs:
           key: check-${{ runner.os }}-llvm-${{ matrix.llvm }}
 
       - name: cargo check
-        run: cargo check --all-targets --no-default-features --features "llvm${{ matrix.llvm }}" --locked
+        run: cargo check --all-targets --no-default-features --features "${{ matrix.cargo_feature }}" --locked
 
       - name: clippy
-        run: cargo clippy --all-targets --no-default-features --features "llvm${{ matrix.llvm }}" -- -D warnings
+        run: cargo clippy --all-targets --no-default-features --features "${{ matrix.cargo_feature }}" -- -D warnings
 
   test:
     name: Full test ${{ matrix.os }} LLVM ${{ matrix.llvm }}
@@ -124,26 +128,31 @@ jobs:
             llvm: "21"
             llvm_version: "21.1.8"
             llvm_env: "211"
+            cargo_feature: "llvm21"
             test_toolchain: "1.92.0"
           - os: ubuntu-24.04
             llvm: "22"
             llvm_version: "22.1.8"
             llvm_env: "221"
+            cargo_feature: "llvm22"
             test_toolchain: "nightly-2026-04-02"
           - os: ubuntu-24.04
             llvm: "23"
             llvm_version: "23.1.8"
             llvm_env: "231"
+            cargo_feature: "llvm23"
             test_toolchain: "nightly-2026-12-05"
           - os: windows-2022
             llvm: "21"
             llvm_version: "21.1.8"
             llvm_env: "211"
+            cargo_feature: "llvm21-link"
             test_toolchain: "1.92.0"
           - os: macos-15
             llvm: "23"
             llvm_version: "23.1.8"
             llvm_env: "231"
+            cargo_feature: "llvm23"
             # macOS 插件以 -undefined dynamic_lookup 构建，符号须与宿主 rustc
             # 内置 LLVM 一致；与 Linux LLVM 23 一样使用 nightly-2026-12-05。
             test_toolchain: "nightly-2026-12-05"
@@ -196,14 +205,14 @@ jobs:
 
       - name: cargo test
         if: runner.os != 'Windows'
-        run: cargo test --no-default-features --features "llvm${{ matrix.llvm }}" --locked
+        run: cargo test --no-default-features --features "${{ matrix.cargo_feature }}" --locked
 
       # Windows 上插件为链接期静态链入 LLVM 副本，与宿主（rustc/opt）的 LLVM
       # 双实例导致堆损坏，加载型测试（Cargo e2e 与 opt IR）暂不可行；
       # 仅跑 lib 单测（含 rs2ir），编译覆盖由 check/clippy 提供。
       - name: cargo test (Windows lib only)
         if: runner.os == 'Windows'
-        run: cargo test --lib --no-default-features --features "llvm${{ matrix.llvm }}" --locked
+        run: cargo test --lib --no-default-features --features "${{ matrix.cargo_feature }}" --locked
 
   msrv:
     name: MSRV 1.92 + LLVM 23
