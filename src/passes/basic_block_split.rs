@@ -3,22 +3,18 @@
 // Copyright (c) 2026 AlbusPhos <owo.zzz@proton.me>
 //
 // This Source Code Form is subject to the terms of the Mozilla Public
-// License, v. 2.0. If a copy of the Mozilla Public
-// License, v. 2.0. If a copy of the Mozilla Public
-// along with this program.  If not, see <https://www.gnu.org/licenses/>.
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 // src/passes/basic_block_split.rs
-//
-//! 基本块切分混淆：把长基本块随机切为子块，每条切分边由 `lib-unknown-opaque`
-//! 的谓词桩（见 `utils::ir_utils::rs2ir::bbs_predicates_ir`）守卫：恒真走向真实
-//! 后继，另一侧插入 1~3 个填有克隆纯指令的垃圾块，垃圾块最终汇回真实后继。
-//!
-//! 思想移植自旧 C++ 项目 `ollvm_pass/all_pass/basic_block_split.cpp`，但不照搬两处：
-//! - 不透明谓词不再手写 IR 恒等式/指针/浮点谓词，改调 rs2ir 生成的 opaque 谓词桩
-//!   （black_box + 原子 nonce 自带抗折叠，强度分层可控）；
-//! - 垃圾块终结符不再产生 `ret undef`（静态可达的未定义返回路径）。
 
-use std::collections::HashMap;
+//! 基本块切分混淆：长基本块随机切为子块，切分边由 `lib-unknown-opaque` 谓词桩
+//! （见 `utils::ir_utils::rs2ir::bbs_predicates_ir`）守卫：恒真走向真实后继，另一侧
+//! 插入 1~3 个克隆纯指令的垃圾块并汇回真实后继。
+//!
+//! 谓词不使用手写 IR 恒等式（桩自带抗折叠与强度分层）；垃圾块不产生 `ret undef`。
+
+use std::collections::BTreeMap;
 
 use lib_unknown::rand::core::{random, random_range};
 use llvm_pass::inkwell::IntPredicate;
@@ -46,7 +42,7 @@ use crate::utils::ir_utils::{
 };
 use crate::*;
 
-const PASS_NAME: &str = "BasicBlockSplit";
+pub const PASS_NAME: &str = "BasicBlockSplit";
 /// 噪声状态全局量名（与旧 C++ 实现保持一致，便于在输出 IR 中识别）
 const NOISE_GV_NAME: &str = "__bbs_opaque_state";
 
@@ -113,6 +109,7 @@ fn should_skip_function<'ctx>(
         for inst in bb.get_instructions() {
             let inst_ref = inst.as_value_ref();
             // token 型指令（catchpad/cleanuppad 等）涉及 WinEH funclet 语义，整体回避
+            // SAFETY: inst_ref 来自本模块存活指令，与当前 LLVMContext 一致。
             if unsafe { LLVMGetTypeKind(LLVMTypeOf(inst_ref)) } == LLVMTypeKind::LLVMTokenTypeKind {
                 pdebug!(
                     tag,
@@ -121,6 +118,7 @@ fn should_skip_function<'ctx>(
                 );
                 return true;
             }
+            // SAFETY: 同上，inst_ref 为存活 CallInst 时 LLVMGetTailCallKind 合法。
             let opcode = unsafe { LLVMGetInstructionOpcode(inst_ref) };
             if opcode == LLVMOpcode::LLVMCall
                 && unsafe { LLVMGetTailCallKind(inst_ref) }
@@ -135,6 +133,7 @@ fn should_skip_function<'ctx>(
             }
         }
         if let Some(term) = bb.get_terminator() {
+            // SAFETY: term 是该块的存活终结指令。
             let opcode = unsafe { LLVMGetInstructionOpcode(term.as_value_ref()) };
             if matches!(
                 opcode,
@@ -160,6 +159,7 @@ fn should_skip_function<'ctx>(
 /// 判断块是否为 landingpad 块（其全部语义绑定于 EH 运行时，不可切分）。
 fn is_landing_pad_block(bb: BasicBlock<'_>) -> bool {
     matches!(
+        // SAFETY: get_first_instruction 返回块内仍存活的指令（若有）。
         bb.get_first_instruction()
             .map(|inst| unsafe { LLVMGetInstructionOpcode(inst.as_value_ref()) }),
         Some(LLVMOpcode::LLVMLandingPad)
@@ -252,6 +252,7 @@ fn build_safe_pool<'ctx>(func: FunctionValue<'ctx>) -> Vec<InstructionValue<'ctx
             if inst.is_terminator() {
                 continue;
             }
+            // SAFETY: inst 存活于本函数 IR 中。
             let opcode = unsafe { LLVMGetInstructionOpcode(inst.as_value_ref()) };
             if !is_cloneable_opcode(opcode) {
                 continue;
@@ -293,6 +294,7 @@ fn load_noise<'ctx>(
         .build_load(i32_ty, ptr, "bbs.noise")
         .expect("build_load noise")
         .into_int_value();
+    // SAFETY: loaded 是刚由 builder 生成并插入当前块的 load 指令。
     unsafe {
         LLVMSetVolatile(loaded.as_value_ref(), 1);
         LLVMSetAlignment(loaded.as_value_ref(), 4);
@@ -412,8 +414,10 @@ fn insert_opaque_guarded_edge<'ctx>(
         let noise = load_noise(builder, i32_ty, noise_gv);
 
         // 按 LLVM 类型指针分桶的同类型局部变量表（首项是噪声加载值）
+        // SAFETY: noise 是刚生成的存活 load 值。
         let i32_ty_ptr = unsafe { LLVMTypeOf(noise.as_value_ref()) } as usize;
-        let mut locals: HashMap<usize, Vec<BasicValueEnum<'ctx>>> = HashMap::new();
+        // BTreeMap 保证遍历顺序确定（同容器不依赖迭代序，但按规范统一有序容器）
+        let mut locals: BTreeMap<usize, Vec<BasicValueEnum<'ctx>>> = BTreeMap::new();
         locals.entry(i32_ty_ptr).or_default().push(noise.into());
 
         let bogus_inst_count = random_range(3..=8usize);
@@ -428,6 +432,7 @@ fn insert_opaque_guarded_edge<'ctx>(
                         can_build = false;
                         break;
                     };
+                    // SAFETY: op_val 来自存活原指令的操作数。
                     let op_ty_ptr = unsafe { LLVMTypeOf(op_val.as_value_ref()) } as usize;
                     if let Some(vars) = locals.get(&op_ty_ptr)
                         && !vars.is_empty()
@@ -457,15 +462,20 @@ fn insert_opaque_guarded_edge<'ctx>(
                     continue;
                 }
                 let cloned = orig.explicit_clone();
+                // 同类型分桶保证逐操作数类型一致；仍显式检查返回值，失败则放弃该克隆体，
+                // 不把残留原操作数的指令插入垃圾块（会引用未支配的值而非法）。
+                let mut operands_ok = true;
                 for (k, op) in new_ops.iter().enumerate() {
-                    // set_operand 以 (块, 指令) 形式引用 BasicValueEnum 即可，
-                    // 操作数必须与克隆指令签名类型逐位宽一致（同类型分桶保证）。
-                    cloned.set_operand(k as u32, *op);
+                    operands_ok &= cloned.set_operand(k as u32, *op);
+                }
+                if !operands_ok {
+                    cloned.erase_from_basic_block();
+                    continue;
                 }
                 builder.insert_instruction(&cloned, Some(&format!("bbs.gbg.{i}_{j}")));
+                // SAFETY: cloned 是刚克隆并插入垃圾块的存活指令；白名单 opcode 的
+                // 结果必为基本值类型，BasicValueEnum::new 不会落入 metadata 分支。
                 let result_ty_ptr = unsafe { LLVMTypeOf(cloned.as_value_ref()) } as usize;
-                // SAFETY: 白名单 opcode 的结果必为基本值类型（整数/浮点/指针/向量），
-                // BasicValueEnum::new 按 LLVMTypeOf 分派构造，不会落入 metadata 分支。
                 let cloned_val = unsafe { BasicValueEnum::new(cloned.as_value_ref()) };
                 locals.entry(result_ty_ptr).or_default().push(cloned_val);
             }
@@ -485,11 +495,12 @@ fn insert_opaque_guarded_edge<'ctx>(
             .expect("xor garbage tail");
         let store = builder.build_store(noise_ptr, mixed).expect("store noise");
         let _ = store.set_volatile(true);
+        // SAFETY: store 是刚由 builder 生成的存活 store 指令。
         unsafe {
             LLVMSetAlignment(store.as_value_ref(), 4);
         }
 
-        // ---- 垃圾块终结符（汇回真实后继或自环；不产生 ret undef） ----
+        // 垃圾块终结符必汇回真实后继（不自环、不产生 ret undef）
         let next_bogus = bogus_blocks.get(i + 1).copied();
         match next_bogus {
             Some(next) => match random_range(0..3u32) {
