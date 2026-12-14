@@ -3,11 +3,11 @@
 // Copyright (c) 2026 AlbusPhos <owo.zzz@proton.me>
 //
 // This Source Code Form is subject to the terms of the Mozilla Public
-// License, v. 2.0. If a copy of the Mozilla Public
-// License, v. 2.0. If a copy of the Mozilla Public
-// along with this program.  If not, see <https://www.gnu.org/licenses/>.
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 // tests/passes/basic_block_split/test_ir_predicates_survive_optimize.rs
+
 //
 // 场景：守卫边在后续 instcombine/simplifycfg/adce 后不得被折叠删除——
 // 谓词桩的 black_box + 原子 nonce + noinline 三重屏障应保住 bogus 边与调用。

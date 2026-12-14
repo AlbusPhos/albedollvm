@@ -105,6 +105,12 @@ fn should_skip_function<'ctx>(
         return true;
     }
 
+    // 按块门控模式下，token/musttail/EH 终结符只排除单个候选块（见 block_is_blocked），
+    // 不再因函数里某一处 invoke 而放弃整个函数（Rust 函数普遍带 unwind 边）。
+    if cfg.per_block_skip {
+        return false;
+    }
+
     for bb in func.get_basic_blocks() {
         for inst in bb.get_instructions() {
             let inst_ref = inst.as_value_ref();
@@ -135,15 +141,7 @@ fn should_skip_function<'ctx>(
         if let Some(term) = bb.get_terminator() {
             // SAFETY: term 是该块的存活终结指令。
             let opcode = unsafe { LLVMGetInstructionOpcode(term.as_value_ref()) };
-            if matches!(
-                opcode,
-                LLVMOpcode::LLVMInvoke
-                    | LLVMOpcode::LLVMCatchSwitch
-                    | LLVMOpcode::LLVMCleanupRet
-                    | LLVMOpcode::LLVMCatchRet
-                    | LLVMOpcode::LLVMIndirectBr
-                    | LLVMOpcode::LLVMCallBr
-            ) {
+            if is_blocking_terminator(opcode) {
                 pdebug!(
                     tag,
                     "函数 {} 跳过: 含异常处理/间接跳转终结指令, 暂不支持",
@@ -154,6 +152,46 @@ fn should_skip_function<'ctx>(
         }
     }
     false
+}
+
+/// EH / 间接跳转终结符：所在块不参与切分（其终结语义绑定运行时，移动风险过高）。
+fn is_blocking_terminator(opcode: LLVMOpcode) -> bool {
+    matches!(
+        opcode,
+        LLVMOpcode::LLVMInvoke
+            | LLVMOpcode::LLVMCatchSwitch
+            | LLVMOpcode::LLVMCleanupRet
+            | LLVMOpcode::LLVMCatchRet
+            | LLVMOpcode::LLVMResume
+            | LLVMOpcode::LLVMIndirectBr
+            | LLVMOpcode::LLVMCallBr
+    )
+}
+
+/// 按块门控下单个块是否被排除：含 token 型指令、musttail 调用，
+/// 或终结符为 EH/间接跳转类。切分点落在该块之外（前驱/后继块）不受影响，
+/// PHI 由 `split_at` 的 C++ 实现保证正确重连。
+fn block_is_blocked(bb: BasicBlock<'_>) -> bool {
+    for inst in bb.get_instructions() {
+        let inst_ref = inst.as_value_ref();
+        // SAFETY: inst 是块内存活指令。
+        if unsafe { LLVMGetTypeKind(LLVMTypeOf(inst_ref)) } == LLVMTypeKind::LLVMTokenTypeKind {
+            return true;
+        }
+        // SAFETY: 同上；musttail 要求调用后紧跟 ret，在块内切分可能破坏该相邻关系。
+        if unsafe { LLVMGetInstructionOpcode(inst_ref) } == LLVMOpcode::LLVMCall
+            && unsafe { LLVMGetTailCallKind(inst_ref) }
+                == LLVMTailCallKind::LLVMTailCallKindMustTail
+        {
+            return true;
+        }
+    }
+    matches!(
+        bb.get_terminator()
+            // SAFETY: terminator 是块内仍存活的指令（若有）。
+            .map(|t| unsafe { LLVMGetInstructionOpcode(t.as_value_ref()) }),
+        Some(op) if is_blocking_terminator(op)
+    )
 }
 
 /// 判断块是否为 landingpad 块（其全部语义绑定于 EH 运行时，不可切分）。
@@ -175,7 +213,7 @@ fn collect_splittable_blocks<'ctx>(
 ) -> Vec<(BasicBlock<'ctx>, Vec<InstructionValue<'ctx>>)> {
     let mut candidates = Vec::new();
     for bb in func.get_basic_blocks() {
-        if is_landing_pad_block(bb) {
+        if is_landing_pad_block(bb) || (cfg.per_block_skip && block_is_blocked(bb)) {
             continue;
         }
         let Some(start) = bb.first_non_phi_or_dbg_or_alloca() else {

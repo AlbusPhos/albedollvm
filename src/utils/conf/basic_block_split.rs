@@ -3,15 +3,14 @@
 // Copyright (c) 2026 AlbusPhos <owo.zzz@proton.me>
 //
 // This Source Code Form is subject to the terms of the Mozilla Public
-// License, v. 2.0. If a copy of the Mozilla Public
-// License, v. 2.0. If a copy of the Mozilla Public
-// along with this program.  If not, see <https://www.gnu.org/licenses/>.
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 // src/utils/conf/basic_block_split.rs
-//
-//! `[basic_block_split]` 配置段：基本块切分 + 不透明谓词守卫边的强度与预算。
-//! 选函数（强制/排除）复用 [`super::target_func::TargetFuncConfig`]，未命中
-//! 规则时由本段 `prob_pct` 决定是否启用（与 `resolve_declare` 的分工一致）。
+
+//! `[basic_block_split]` 配置段：基本块切分与不透明谓词守卫边的强度与预算。
+//! 选函数复用 [`super::target_func::TargetFuncConfig`]；未命中规则时由本段
+//! `prob_pct` 决定是否启用。
 
 use serde::Deserialize;
 
@@ -58,6 +57,10 @@ pub struct BasicBlockSplitConfig {
     pub bogus_max: usize,
     /// 不透明谓词强度层级（默认 fast）
     pub pred_level: PredLevel,
+    /// 门控粒度：`true`（默认）按基本块过滤——含 token 型指令、musttail 调用或
+    /// EH/间接跳转终结符的块不切分，其余块正常切分；`false` 恢复旧整函数语义：
+    /// 函数内任一处命中即整函数跳过，含 unwind 的函数将基本不被覆盖。
+    pub per_block_skip: bool,
 }
 
 impl Default for BasicBlockSplitConfig {
@@ -74,6 +77,7 @@ impl Default for BasicBlockSplitConfig {
             bogus_min: 1,
             bogus_max: 3,
             pred_level: PredLevel::Fast,
+            per_block_skip: true,
         }
     }
 }

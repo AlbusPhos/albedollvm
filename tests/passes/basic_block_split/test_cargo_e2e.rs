@@ -3,11 +3,11 @@
 // Copyright (c) 2026 AlbusPhos <owo.zzz@proton.me>
 //
 // This Source Code Form is subject to the terms of the Mozilla Public
-// License, v. 2.0. If a copy of the Mozilla Public
-// License, v. 2.0. If a copy of the Mozilla Public
-// along with this program.  If not, see <https://www.gnu.org/licenses/>.
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 // tests/passes/basic_block_split/test_cargo_e2e.rs
+
 //
 // 场景：效果验证——真实 Cargo 工程在 bbs 下编译并运行，
 // 直块/循环/match/递归的语义自检全部通过。

@@ -3,9 +3,10 @@
 // Copyright (c) 2026 AlbusPhos <owo.zzz@proton.me>
 //
 // This Source Code Form is subject to the terms of the Mozilla Public
-// License, v. 2.0. If a copy of the Mozilla Public
-// License, v. 2.0. If a copy of the Mozilla Public
-// along with this program.  If not, see <https://www.gnu.org/licenses/>.
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+// tests/passes/basic_block_split/demo_cargo/src/main.rs
 
 //! `BasicBlockSplit` 的效果验证 demo：长直线块、循环、match 与递归的运行期
 //! 语义自检（与单表达式参考实现逐值比对）。

@@ -3,11 +3,11 @@
 // Copyright (c) 2026 AlbusPhos <owo.zzz@proton.me>
 //
 // This Source Code Form is subject to the terms of the Mozilla Public
-// License, v. 2.0. If a copy of the Mozilla Public
-// License, v. 2.0. If a copy of the Mozilla Public
-// along with this program.  If not, see <https://www.gnu.org/licenses/>.
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 // tests/passes/basic_block_split/test_ir_disabled.rs
+
 //
 // 场景：配置禁用时，IR 必须原样保留（不链接谓词桩、不新增任何块）。
 

@@ -285,6 +285,7 @@ prob_pct = 65            # 未命中 target_func 规则的函数参与混淆的�
 mandatory_blocks = 3     # 概率未命中时仍强制切分最大的前 N 个基本块
 max_added_blocks = 30    # 单函数新增块预算 (切分子块 + 垃圾块)
 pred_level = "fast"      # fast | medium | heavy | mixed (不透明谓词强度层级)
+per_block_skip = true    # true：含 token/musttail/EH 终结符的块单独跳过；false：整函数跳过
 
 [resolve_declare]
 enabled = true
@@ -317,6 +318,13 @@ scope = "import"
 exclude = true
 ```
 
+`BasicBlockSplit` 的门控语义：声明函数、EH personality 例程（`rust_eh_personality`）、
+空函数与块数超过 `max_total_blocks` 的函数整函数跳过；`per_block_skip = true`（默认）时
+其余函数按块过滤——含 token 型指令（catchpad/cleanuppad 等 WinEH funclet）、musttail
+调用或 invoke/catchswitch/cleanupret/catchret/resume/indirectbr/callbr 终结符的块不参与
+切分，其余块正常切分（PHI 由切分实现保证重连），landingpad 块始终不切分。
+`per_block_skip = false` 时恢复整函数门控：函数内任一处命中即整函数跳过，
+含 unwind 的 Rust 函数将基本不被覆盖。
 
 ## 测试
 

@@ -145,6 +145,18 @@ path = "tests/passes/basic_block_split/test_cargo_e2e.rs"
 name = "basic_block_split_cargo_stress"
 path = "tests/passes/basic_block_split/test_cargo_stress.rs"
 
+[[test]]
+name = "basic_block_split_ir_edge_forms"
+path = "tests/passes/basic_block_split/test_ir_edge_forms.rs"
+
+[[test]]
+name = "basic_block_split_ir_max_blocks_skip"
+path = "tests/passes/basic_block_split/test_ir_max_blocks_skip.rs"
+
+[[test]]
+name = "basic_block_split_ir_whole_function_gating"
+path = "tests/passes/basic_block_split/test_ir_whole_function_gating.rs"
+
 # ---- test harness ----
 
 [[test]]

@@ -71,3 +71,99 @@ entry:
   %a = add i32 %x, 1
   ret i32 %a
 }
+
+declare void @llvm.va_start(ptr)
+declare void @llvm.va_end(ptr)
+
+@edge_arr = internal constant [4 x i32] [i32 10, i32 20, i32 30, i32 40]
+$comdat_fn = comdat any
+
+define i32 @empty_fn() {
+entry:
+  ret i32 0
+}
+
+define i32 @switch_phi(i32 %x) {
+entry:
+  %a1 = add i32 %x, 1
+  %a2 = mul i32 %a1, 7
+  %a3 = xor i32 %a2, 99991
+  %a4 = shl i32 %a3, 1
+  %a5 = and i32 %a4, 3
+  switch i32 %a5, label %def [
+    i32 0, label %case0
+    i32 1, label %case1
+    i32 2, label %case2
+  ]
+
+case0:
+  %v0 = add i32 %x, 100
+  br label %merge
+
+case1:
+  %v1 = mul i32 %x, 5
+  br label %merge
+
+case2:
+  %v2 = xor i32 %x, 77
+  br label %merge
+
+def:
+  br label %merge
+
+merge:
+  %m = phi i32 [ %v0, %case0 ], [ %v1, %case1 ], [ %v2, %case2 ], [ %x, %def ]
+  %r = call i32 @sink(i32 %m)
+  ret i32 %r
+}
+
+define i32 @constexpr_fn(i32 %x) {
+entry:
+  %v = load i32, ptr getelementptr inbounds ([4 x i32], ptr @edge_arr, i64 0, i64 1)
+  %a1 = add i32 %v, %x
+  %a2 = mul i32 %a1, 3
+  %a3 = xor i32 %a2, 12345
+  %a4 = shl i32 %a3, 2
+  %a5 = and i32 %a4, 65535
+  %r = call i32 @sink(i32 %a5)
+  ret i32 %r
+}
+
+define i32 @varargs_fn(i32 %x, ...) {
+entry:
+  %ap = alloca ptr
+  %apc = bitcast ptr %ap to ptr
+  call void @llvm.va_start(ptr %apc)
+  %a1 = add i32 %x, 1
+  %a2 = mul i32 %a1, 3
+  %a3 = xor i32 %a2, 305419896
+  %v = va_arg ptr %ap, i32
+  %a4 = add i32 %a3, %v
+  %a5 = shl i32 %a4, 2
+  %a6 = and i32 %a5, 65535
+  call void @llvm.va_end(ptr %apc)
+  %r = call i32 @sink(i32 %a6)
+  ret i32 %r
+}
+
+define i32 @musttail_fn(i32 %x) {
+entry:
+  %a1 = add i32 %x, 1
+  %a2 = mul i32 %a1, 3
+  %a3 = xor i32 %a2, 4242
+  %a4 = shl i32 %a3, 2
+  %a5 = and i32 %a4, 65535
+  %r = musttail call i32 @sink(i32 %a5)
+  ret i32 %r
+}
+
+define i32 @comdat_fn(i32 %x) comdat {
+entry:
+  %a1 = add i32 %x, 1
+  %a2 = mul i32 %a1, 3
+  %a3 = xor i32 %a2, 777
+  %a4 = shl i32 %a3, 2
+  %a5 = and i32 %a4, 65535
+  %r = call i32 @sink(i32 %a5)
+  ret i32 %r
+}

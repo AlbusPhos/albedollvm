@@ -3,14 +3,15 @@
 // Copyright (c) 2026 AlbusPhos <owo.zzz@proton.me>
 //
 // This Source Code Form is subject to the terms of the Mozilla Public
-// License, v. 2.0. If a copy of the Mozilla Public
-// License, v. 2.0. If a copy of the Mozilla Public
-// along with this program.  If not, see <https://www.gnu.org/licenses/>.
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 // tests/passes/basic_block_split/test_ir_split.rs
+
 //
 // 场景：启用且概率 100% 时，长直块与循环块被切分并插入不透明谓词守卫边；
-// 含 invoke 的函数与过短函数不被切分；全程 verify 通过。
+// 按块门控下含 invoke 的函数仅 landingpad 块与 invoke 块本身不切分，其余块正常切分；
+// 过短函数不被切分；全程 verify 通过。
 
 #[path = "../../common/mod.rs"]
 mod common;
@@ -67,12 +68,20 @@ fn run() {
 
     let eh_func = func_region(&ir, "eh_func");
     assert!(
-        !eh_func.contains("bbs.split"),
-        "含 invoke 的函数应整体跳过:\n{eh_func}"
-    );
-    assert!(
         eh_func.contains("landingpad"),
         "EH 函数原结构应保留:\n{eh_func}"
+    );
+    let lp_pos = eh_func
+        .find("\nlp:")
+        .unwrap_or_else(|| panic!("eh_func 应保留 lp 块:\n{eh_func}"));
+    assert!(
+        !eh_func[lp_pos..].contains("bbs.split"),
+        "landingpad 块不应被切分:\n{}",
+        &eh_func[lp_pos..]
+    );
+    assert!(
+        eh_func[..lp_pos].contains("bbs.split"),
+        "按块门控下 invoke 的正常后继块应正常切分:\n{eh_func}"
     );
 
     let small = func_region(&ir, "small");

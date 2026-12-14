@@ -26,6 +26,11 @@
 
 ### Changed
 
+- `BasicBlockSplit` 门控放宽为按块过滤（新增 `per_block_skip = true` 配置项）：
+  含 token 型指令、musttail 调用或 EH/间接跳转终结符的块单独跳过，其余块在含
+  unwind 的函数中也能正常切分；`per_block_skip = false` 恢复旧整函数跳过语义。
+  同时整函数跳过 `rust_eh_personality`（由展开器直接调用，不可注入谓词与垃圾块，
+  macOS 上实测全量作用于 build-std 时会导致启动崩溃）。
 - 升级 `llvm-pass` 0.3.2 → 0.4.0：上游已修复 MSVC `-isystem` 传递与
   `--cxxflags` 清洗、新增 `llvm*-link` 链接模式选择器与加载期版本自检、
   `PreserveCFG` 不再引用 `CFGAnalyses::SetKey`。据此移除 Windows CI 的
