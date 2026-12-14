@@ -12,6 +12,18 @@
 
 ## [Unreleased]
 
+### Added
+
+- 新增 `BasicBlockSplit`（`bbs`）Pass：移植旧 C++ 项目 `basic_block_split`
+  思想，把长基本块随机切分并以不透明谓词守卫切分边，假分支插入填有克隆纯
+  指令的垃圾块。不透明谓词不再手写 IR 恒等式，改由 `rs2ir` 在 Pass 期编译
+  `lib-unknown-opaque` 生成的 10 个谓词桩（fast/medium/heavy 三层）并链接进
+  宿主模块（进程内 `OnceLock` 缓存、无切分时不付编译成本）；选函数复用
+  `target_func`（显式规则强制/排除，未命中走 `prob_pct` 抽样），强度与预算
+  由 `[basic_block_split]` 配置段控制。
+- `rs2ir` 内部编译入口抽出 `compile_ir_unit(fns, extra_deps)` 支持按单元追加
+  临时工程依赖（锁缓存标签隔离），`to_ir` 签名与既有行为不变。
+
 ### Changed
 
 - 升级 `llvm-pass` 0.3.2 → 0.4.0：上游已修复 MSVC `-isystem` 传递与

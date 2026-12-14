@@ -83,6 +83,7 @@ LLVM_SYS_221_PREFIX=/opt/llvm-22 \
 | `RustRemovePanic` (`rp`)  | 移除 Rust panic 函数体与直接调用点，按配置终止进程                                                       |
 | `SliceObfuscation` (`so`) | 按规则匹配并混淆常量数组；`level = 0` 使用传统 `obfstr`，`1..=3` 使用 `obfstr2`                          |
 | `ResolveDeclare` (`rd`)   | 将外部函数 / 全局数据导入改写为零导入的动态符号解析桩；支持 PHI、ConstantExpr、`__imp_*` 槽与 EH funclet |
+| `BasicBlockSplit` (`bbs`) | 将长基本块切分为子块并以 `lib-unknown-opaque` 谓词守卫，假分支插入克隆纯指令的垃圾块，破坏直块线性结构 |
 
 
 ## 系统库白名单（resolve_declare）
@@ -277,6 +278,13 @@ max_len = 256
 substr = ["sk-live-so-e2e-"]
 regex = 'sk-live-so-e2e-[0-9a-f]{16}'
 level = 2                  # 0：传统 obfstr；1..=3：obfstr2
+
+[basic_block_split]
+enabled = true
+prob_pct = 65            # 未命中 target_func 规则的函数参与混淆的概率 (%)
+mandatory_blocks = 3     # 概率未命中时仍强制切分最大的前 N 个基本块
+max_added_blocks = 30    # 单函数新增块预算 (切分子块 + 垃圾块)
+pred_level = "fast"      # fast | medium | heavy | mixed (不透明谓词强度层级)
 
 [resolve_declare]
 enabled = true

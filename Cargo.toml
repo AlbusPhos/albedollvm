@@ -119,6 +119,32 @@ path = "tests/passes/slice_obfuscation/test_cargo_e2e.rs"
 name = "slice_obfuscation_cargo_stress"
 path = "tests/passes/slice_obfuscation/test_cargo_stress.rs"
 
+# ---- basic_block_split ----
+
+[[test]]
+name = "basic_block_split_ir_split"
+path = "tests/passes/basic_block_split/test_ir_split.rs"
+
+[[test]]
+name = "basic_block_split_ir_disabled"
+path = "tests/passes/basic_block_split/test_ir_disabled.rs"
+
+[[test]]
+name = "basic_block_split_ir_target_skip"
+path = "tests/passes/basic_block_split/test_ir_target_skip.rs"
+
+[[test]]
+name = "basic_block_split_ir_predicates_survive_optimize"
+path = "tests/passes/basic_block_split/test_ir_predicates_survive_optimize.rs"
+
+[[test]]
+name = "basic_block_split_cargo_e2e"
+path = "tests/passes/basic_block_split/test_cargo_e2e.rs"
+
+[[test]]
+name = "basic_block_split_cargo_stress"
+path = "tests/passes/basic_block_split/test_cargo_stress.rs"
+
 # ---- test harness ----
 
 [[test]]

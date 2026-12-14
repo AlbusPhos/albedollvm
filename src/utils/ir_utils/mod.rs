@@ -28,4 +28,7 @@ pub(crate) use rewrite::{
     materialize_const_expr_with_leaf, peel_constant_expr_users, replace_instruction_operand,
 };
 
-pub(crate) use rs2ir::{ObfElement, mem_builtins_ir, resolve_sym_multi, slice2fn, to_ir};
+pub(crate) use rs2ir::{
+    BBS_PREDICATES, BbsPredicateSpec, BbsPredicateTier, ObfElement, bbs_predicates_ir,
+    mem_builtins_ir, resolve_sym_multi, slice2fn, to_ir,
+};

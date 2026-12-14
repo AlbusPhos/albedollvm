@@ -12,7 +12,9 @@
 mod passes;
 mod utils;
 
-use crate::passes::{remove_leak, resolve_declare, rust_remove_panic, slice_obfuscation};
+use crate::passes::{
+    basic_block_split, remove_leak, resolve_declare, rust_remove_panic, slice_obfuscation,
+};
 use llvm_pass::*;
 
 export_llvm_plugin! {
@@ -36,6 +38,10 @@ export_llvm_plugin! {
             }
             "resolve_declare" | "rd" => {
                 mpm.add_pass(resolve_declare::ResolveDeclarePass);
+                true
+            }
+            "basic_block_split" | "bbs" => {
+                mpm.add_pass(basic_block_split::BasicBlockSplitPass);
                 true
             }
             _ => false,

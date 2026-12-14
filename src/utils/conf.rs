@@ -7,6 +7,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 // src/utils/conf.rs
+pub mod basic_block_split;
 pub mod default_rules;
 pub mod remove_leak;
 pub mod resolve_declare;
@@ -39,6 +40,7 @@ pub struct OllvmConfig {
     pub target_func: target_func::TargetFuncConfig,
     pub slice_obfuscation: slice_obfuscation::SliceObfuscationConfig,
     pub resolve_declare: resolve_declare::ResolveDeclareConfig,
+    pub basic_block_split: basic_block_split::BasicBlockSplitConfig,
 }
 
 impl OllvmConfig {
@@ -49,6 +51,7 @@ impl OllvmConfig {
         cfg.rust_toolchain.finalize();
         cfg.slice_obfuscation.finalize();
         cfg.resolve_declare.finalize();
+        cfg.basic_block_split.finalize();
         cfg
     }
 

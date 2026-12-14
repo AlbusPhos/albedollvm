@@ -26,6 +26,8 @@ const TAG: &str = "RS2IR";
 static C: AtomicUsize = AtomicUsize::new(0);
 /// 原生 `compiler_builtins::mem` IR 在同一进程内只编译一次。
 static MEM_BUILTINS_IR: OnceLock<Result<String, String>> = OnceLock::new();
+/// `basic_block_split` 不透明谓词桩 IR 在同一进程内只编译一次。
+static BBS_PREDICATES_IR: OnceLock<Result<String, String>> = OnceLock::new();
 /// 保护共享 `target_cache` 目录，防止并发 `cargo` 扫描与清理线程发生文件系统竞态
 static TARGET_CACHE_LOCK: Mutex<()> = Mutex::new(());
 
@@ -419,6 +421,122 @@ pub fn mem_builtins_ir() -> Result<String, String> {
     MEM_BUILTINS_IR.get_or_init(compile_mem_builtins_ir).clone()
 }
 
+/// `basic_block_split` 不透明谓词桩的强度层级（与 `lib-unknown-opaque` 的三层模块对应）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BbsPredicateTier {
+    /// fast 层（4 个谓词，~10~120ns）
+    Fast,
+    /// medium 层（4 个谓词，~60~1000ns）
+    Medium,
+    /// heavy 层（2 个谓词，~1.2~4.5µs）
+    Heavy,
+}
+
+/// 一条不透明谓词桩的规格：导出符号名、层级与 `lib-unknown-opaque` 内的计算函数路径。
+///
+/// 单一事实源：Pass 按 [`BBS_PREDICATES`] 的 `name` 在链接后的模块中查找函数，
+/// 并按 `tier` 做强度分层抽样；IR 生成直接由本表拼装，避免两处名单漂移。
+#[derive(Debug, Clone, Copy)]
+pub struct BbsPredicateSpec {
+    /// 链接进目标模块后的外部符号名（`extern "C"` 导出）
+    pub name: &'static str,
+    /// 强度层级
+    pub tier: BbsPredicateTier,
+    /// `lib_unknown_opaque::calc::…` 内的计算函数全路径（返回掩码令牌，恒真构造）
+    pub calc_fn: &'static str,
+}
+
+/// 全部不透明谓词桩规格（顺序即层级分组：fast ×4、medium ×4、heavy ×2）。
+///
+/// 直调 `calc::*` 而非 `opaque_true!` 系列宏：宏的 `poly_branch!` 按展开文本
+/// 种子在编译期随机只保留一个分支，同文本的多处展开会选同一谓词，多样性不足；
+/// 直引十个计算函数可让 Pass 按边在层级内均匀抽样。
+pub const BBS_PREDICATES: &[BbsPredicateSpec] = &[
+    BbsPredicateSpec {
+        name: "_llvm_bbs_pred_mba_identity",
+        tier: BbsPredicateTier::Fast,
+        calc_fn: "lib_unknown_opaque::calc::fast::t_mba_identity",
+    },
+    BbsPredicateSpec {
+        name: "_llvm_bbs_pred_fib_gcd_identity",
+        tier: BbsPredicateTier::Fast,
+        calc_fn: "lib_unknown_opaque::calc::fast::f_fib_gcd_identity",
+    },
+    BbsPredicateSpec {
+        name: "_llvm_bbs_pred_odd_square_mod8",
+        tier: BbsPredicateTier::Fast,
+        calc_fn: "lib_unknown_opaque::calc::fast::t_odd_square_mod8",
+    },
+    BbsPredicateSpec {
+        name: "_llvm_bbs_pred_pell_equation",
+        tier: BbsPredicateTier::Fast,
+        calc_fn: "lib_unknown_opaque::calc::fast::f_pell_equation",
+    },
+    BbsPredicateSpec {
+        name: "_llvm_bbs_pred_kaprekar_6174",
+        tier: BbsPredicateTier::Medium,
+        calc_fn: "lib_unknown_opaque::calc::medium::t_kaprekar_6174",
+    },
+    BbsPredicateSpec {
+        name: "_llvm_bbs_pred_collatz_convergence",
+        tier: BbsPredicateTier::Medium,
+        calc_fn: "lib_unknown_opaque::calc::medium::f_collatz_convergence",
+    },
+    BbsPredicateSpec {
+        name: "_llvm_bbs_pred_lagrange_four_squares",
+        tier: BbsPredicateTier::Medium,
+        calc_fn: "lib_unknown_opaque::calc::medium::t_lagrange_four_squares",
+    },
+    BbsPredicateSpec {
+        name: "_llvm_bbs_pred_two_squares_4k3",
+        tier: BbsPredicateTier::Medium,
+        calc_fn: "lib_unknown_opaque::calc::medium::f_two_squares_4k3",
+    },
+    BbsPredicateSpec {
+        name: "_llvm_bbs_pred_adjacent_cubic_primes",
+        tier: BbsPredicateTier::Heavy,
+        calc_fn: "lib_unknown_opaque::calc::heavy::t_adjacent_cubic_primes",
+    },
+    BbsPredicateSpec {
+        name: "_llvm_bbs_pred_goldbach_even_split",
+        tier: BbsPredicateTier::Heavy,
+        calc_fn: "lib_unknown_opaque::calc::heavy::f_goldbach_even_split",
+    },
+];
+
+/// 谓词桩临时工程的额外依赖（直引 `lib-unknown-opaque` 子 crate：
+/// 当前锁定的 facade `lib-unknown 0.7` 未单独发布该子 crate，只有 0.8.x）。
+const BBS_PREDICATE_DEP: &str =
+    r#"lib-unknown-opaque = { version = "0.8.1", default-features = false }"#;
+
+/// 生成（进程内只编译一次）`basic_block_split` 的不透明谓词桩 LLVM IR，
+/// 含 [`BBS_PREDICATES`] 中全部导出符号。
+pub fn bbs_predicates_ir() -> Result<String, String> {
+    BBS_PREDICATES_IR
+        .get_or_init(compile_bbs_predicates_ir)
+        .clone()
+}
+
+fn compile_bbs_predicates_ir() -> Result<String, String> {
+    let mut fn_codes: Vec<String> = Vec::with_capacity(BBS_PREDICATES.len());
+    for spec in BBS_PREDICATES {
+        // verify 解码掩码令牌；同一二进制内 mask/verify 共用同一生成的 SEED/NONCE，
+        // 令牌必然校验通过，unwrap_or(false) 仅为防御性兜底。
+        // #[inline(never)] 使导出函数带 noinline 属性，避免链接后被目标端
+        // 优化器内联并连同谓词体一起折叠。
+        fn_codes.push(format!(
+            r#"#[inline(never)]
+#[unsafe(no_mangle)]
+pub extern "C" fn {name}(x: u64) -> bool {{
+    lib_unknown_opaque::verify({calc_fn}(x, false)).map(|(b, _)| b).unwrap_or(false)
+}}"#,
+            name = spec.name,
+            calc_fn = spec.calc_fn,
+        ));
+    }
+    compile_ir_unit(&fn_codes, BBS_PREDICATE_DEP)
+}
+
 fn compiler_builtins_src_dir(tc_cfg: &RustToolchainConfig) -> Result<PathBuf, String> {
     let output = Command::new("rustc")
         .arg(tc_cfg.plus_arg())
@@ -651,6 +769,14 @@ fn panic(_: &PanicInfo) -> ! {
 
 /// 将传入的 Rust 函数源码数组组装为编译单元，并按配置的分配器策略编译为优化后的 LLVM IR
 pub fn to_ir<S: AsRef<str>>(fns: &[S]) -> Result<String, String> {
+    compile_ir_unit(fns, "")
+}
+
+/// 同 [`to_ir`]，但在临时工程依赖中追加 `extra_deps`（TOML 片段）。
+///
+/// 额外依赖不得污染共享的 `Cargo.lock.{alloc_tag}.cache`：存在额外依赖时
+/// 追加 `-x` 后缀到缓存标签，使两类单元的锁缓存互不复用。
+fn compile_ir_unit<S: AsRef<str>>(fns: &[S], extra_deps: &str) -> Result<String, String> {
     if fns.is_empty() {
         let msg = "待编译的 Rust 函数列表不能为空".to_string();
         pwarn!(TAG, "{}", msg);
@@ -660,7 +786,15 @@ pub fn to_ir<S: AsRef<str>>(fns: &[S]) -> Result<String, String> {
     let pid = std::process::id();
     let c = C.fetch_add(1, Ordering::Relaxed);
     let tc_cfg = &CONFIG.rust_toolchain;
-    let (deps, lib_header, alloc_tag) = build_allocator_parts(tc_cfg);
+    let (deps_base, lib_header, alloc_tag_base) = build_allocator_parts(tc_cfg);
+    let (deps, alloc_tag) = if extra_deps.is_empty() {
+        (deps_base, alloc_tag_base.to_owned())
+    } else {
+        (
+            format!("{deps_base}\n{extra_deps}"),
+            format!("{alloc_tag_base}-x"),
+        )
+    };
 
     let raw_build_dir = Path::new(tc_cfg.target_dir());
     if let Err(err) = fs::create_dir_all(raw_build_dir) {
