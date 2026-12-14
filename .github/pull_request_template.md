@@ -1,0 +1,46 @@
+<!--
+PR 自检清单。勾选即可，未覆盖项请写明原因。
+细节见 CONTRIBUTING.md：2.2 新增 Pass 落点 / 3.1 三层测试 / 6.5 注释风格 / 9 文档同步。
+-->
+
+## 改动概述
+
+<!-- 动机、影响范围（涉及哪些 Pass / 配置段 / 资产）、是否 BREAKING -->
+
+## 验证
+
+<!-- 勾选实际执行过的层级，并保留执行过的命令 -->
+
+- [ ] `cargo fmt --all -- --check`
+- [ ] `cargo xtask symbols check`（涉及 `assets/symbols/` 时）
+- [ ] `cargo check --all-targets --no-default-features --features llvm<XX> --locked`
+- [ ] `cargo clippy --all-targets --no-default-features --features llvm<XX> -- -D warnings`
+- [ ] `cargo test --test <pass>_<layer>_<scenario>`（列出跑过的目标）
+- [ ] 全量 `cargo test`（LLVM 版本 / 工具链：______）
+- [ ] `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps`（改动公开文档注释时）
+
+## 测试覆盖
+
+- [ ] IR 级：`tests/passes/<pass>/test_ir_*.rs`
+- [ ] Cargo 效果：`tests/passes/<pass>/test_cargo_e2e.rs`
+- [ ] 压测：`tests/passes/<pass>/test_cargo_stress.rs`（`poj_cargo` gate profile）
+- [ ] 新增测试文件已在 `Cargo.toml` 注册 `[[test]]`
+- [ ] 每个测试文件只有一个 `#[test] fn run()`
+
+未覆盖项说明：
+
+## 文档同步
+
+- [ ] CHANGELOG `[Unreleased]`（分类：Added / Changed / Fixed / Security）
+- [ ] 破坏性变更已标注 **BREAKING**
+- [ ] README（Pass 表 / 结构树 / 配置章节）
+- [ ] `ollvm.toml` 示例配置
+- [ ] `assets/symbols/README.md`（资产流程变化时）
+
+## 其他
+
+- [ ] 新增 / 修改 `.rs` 文件带 MPL-2.0 SPDX 文件头
+- [ ] 新增 `unsafe` 已注释不变量依据
+- [ ] 新增 / 修改的 `//`、`//!`、`///` 注释精简且关键（无复述代码、无过程叙述、无长段背景）
+- [ ] 未引入新的调试用环境变量开关（若有，说明用途与清理计划）
+- [ ] 未提交真实密钥 / 私有符号（测试夹具只用假数据）
