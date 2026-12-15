@@ -48,7 +48,7 @@ use crate::utils::conf::CONFIG;
 use crate::utils::conf::default_rules;
 use crate::utils::conf::resolve_declare::ResolveDeclareConfig;
 use crate::utils::conf::target_func::{
-    DeclKind, FuncSymbol, ImportForm, ImportSymbol, SymbolTarget, TargetDecision,
+    DeclKind, FuncSymbol, ImportForm, ImportSymbol, PassRule, SymbolTarget, TargetDecision,
 };
 use crate::utils::ir_utils::{
     FuncletCache, LinkOptions, build_funclet_call, collect_const_expr_users, for_each_user,
@@ -965,10 +965,7 @@ fn pick_decl(
 
     let sym = FuncSymbol::new_import(raw_name, import.target(), decl_scope);
     let decision = CONFIG.target_func.decide_symbol(&sym, PASS_NAME);
-    // 只有显式列出 resolve_declare 的规则才视为用户已确认目标。
-    let explicit = matches!(decision, TargetDecision::Explicit { .. })
-        && CONFIG.target_func.has_dedicated_include(&sym, PASS_NAME);
-    let rule_level = match decision {
+    let (rule_level, explicit) = match decision {
         TargetDecision::Skip => {
             pdebug!(
                 TAG,
@@ -979,7 +976,12 @@ fn pick_decl(
             );
             return None;
         }
-        TargetDecision::Explicit { level } => level,
+        TargetDecision::Explicit { config } => {
+            let rule_level = config
+                .and_then(PassRule::as_resolve_declare)
+                .and_then(|rule| rule.level);
+            (rule_level, config.is_some())
+        }
         TargetDecision::Abstain => {
             if cfg.other_pct == 0 {
                 return None;
@@ -992,9 +994,9 @@ fn pick_decl(
                 "符号 {} 命中 resolve_declare.other_pct ({}%) 抽样，level={}",
                 lookup,
                 cfg.other_pct,
-                cfg.level
+                cfg.other_level
             );
-            None
+            (None, false)
         }
     };
 

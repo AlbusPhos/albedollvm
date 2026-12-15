@@ -48,11 +48,12 @@ impl OllvmConfig {
     fn load() -> Self {
         let mut cfg = Self::load_raw();
         cfg.remove_leak.finalize();
-        cfg.target_func.finalize();
         cfg.rust_toolchain.finalize();
         cfg.slice_obfuscation.finalize();
         cfg.resolve_declare.finalize();
         cfg.basic_block_split.finalize();
+        let bbs_cfg = &cfg.basic_block_split;
+        cfg.target_func.finalize(bbs_cfg);
         cfg
     }
 
@@ -104,5 +105,116 @@ impl OllvmConfig {
                 Self::default()
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::utils::conf::basic_block_split::PredLevel;
+    use crate::utils::conf::target_func::PassRule;
+
+    #[test]
+    fn test_target_func_rule_pass_subtables_attach_to_latest_rule() {
+        let cfg: OllvmConfig = toml::from_str(
+            r#"
+            [rust_toolchain]
+            toolchain = "stable"
+
+            [[target_func.rules]]
+            func = "mix64"
+            path = ["demo"]
+            exclude = false
+
+            # 空行与注释不影响子表归属。
+            [target_func.rules.passes.resolve_declare]
+            level = 3
+
+            [target_func.rules.passes.BasicBlockSplit]
+            pred_level = "mixed"
+
+            [[target_func.rules]]
+            func = "second"
+
+            [target_func.rules.passes.resolve_declare]
+            level = 1
+
+            [target_func.rules.passes.BasicBlockSplit]
+            max_added_blocks = 7
+
+            [[target_func.rules]]
+            func = "inline"
+            passes = { resolve_declare = { level = 2 } }
+            "#,
+        )
+        .expect("target_func 子表写法应成功解析");
+
+        assert_eq!(cfg.target_func.rules.len(), 3);
+
+        let first = &cfg.target_func.rules[0];
+        assert_eq!(first.func.as_deref(), Some("mix64"));
+        assert_eq!(first.path, vec!["demo".to_string()]);
+        assert!(!first.exclude);
+        match first.passes.get("resolve_declare") {
+            Some(PassRule::ResolveDeclare(rule)) => assert_eq!(rule.level, Some(3)),
+            other => panic!("第一条规则的 resolve_declare 归属错误: {other:?}"),
+        }
+        match first.passes.get("BasicBlockSplit") {
+            Some(PassRule::BasicBlockSplit(rule)) => {
+                assert_eq!(rule.pred_level, Some(PredLevel::Mixed));
+                assert_eq!(rule.max_added_blocks, None);
+            }
+            other => panic!("第一条规则的 BasicBlockSplit 归属错误: {other:?}"),
+        }
+
+        let second = &cfg.target_func.rules[1];
+        assert_eq!(second.func.as_deref(), Some("second"));
+        match second.passes.get("resolve_declare") {
+            Some(PassRule::ResolveDeclare(rule)) => assert_eq!(rule.level, Some(1)),
+            other => panic!("第二条规则的 resolve_declare 归属错误: {other:?}"),
+        }
+        match second.passes.get("BasicBlockSplit") {
+            Some(PassRule::BasicBlockSplit(rule)) => {
+                assert_eq!(rule.pred_level, None);
+                assert_eq!(rule.max_added_blocks, Some(7));
+            }
+            other => panic!("第二条规则的 BasicBlockSplit 归属错误: {other:?}"),
+        }
+
+        let inline = &cfg.target_func.rules[2];
+        assert_eq!(inline.func.as_deref(), Some("inline"));
+        match inline.passes.get("resolve_declare") {
+            Some(PassRule::ResolveDeclare(rule)) => assert_eq!(rule.level, Some(2)),
+            other => panic!("第三条规则的内联 passes 解析错误: {other:?}"),
+        }
+        assert!(!inline.passes.contains_key("BasicBlockSplit"));
+    }
+
+    #[test]
+    fn test_target_func_pass_subtable_edge_cases() {
+        // 在任何 [[target_func.rules]] 之前定义子表应解析失败。
+        let before_rule = toml::from_str::<OllvmConfig>(
+            r#"
+            [target_func.rules.passes.resolve_declare]
+            level = 3
+
+            [[target_func.rules]]
+            func = "late"
+            "#,
+        );
+        assert!(before_rule.is_err());
+
+        // 同一规则内同时使用内联 passes 表与 passes 子表应因 TOML 表冲突失败。
+        let mixed = toml::from_str::<OllvmConfig>(
+            r#"
+            [[target_func.rules]]
+            func = "mixed"
+            passes = { resolve_declare = {} }
+
+            [target_func.rules.passes.BasicBlockSplit]
+            pred_level = "heavy"
+            "#,
+        );
+        assert!(mixed.is_err());
     }
 }

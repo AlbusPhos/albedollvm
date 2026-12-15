@@ -33,7 +33,7 @@ use llvm_pass::{BasicBlockExt, InstructionExt, ModulePass, ModuleRef, PreservedA
 
 use crate::utils::conf::CONFIG;
 use crate::utils::conf::basic_block_split::{BasicBlockSplitConfig, PredLevel};
-use crate::utils::conf::target_func::{FuncSymbol, TargetDecision};
+use crate::utils::conf::target_func::{FuncSymbol, PassRule, TargetDecision};
 use crate::utils::ir_utils::{
     BbsPredicateTier, LinkOptions, PREDICATES, link_ir_to_module, predicates_ir,
 };
@@ -68,13 +68,8 @@ fn plan_split_positions(total: usize, desired_cuts: usize, min_segment: usize) -
     positions
 }
 
-/// 函数级跳过判定。
-fn should_skip_function<'ctx>(
-    tag: &str,
-    func: FunctionValue<'ctx>,
-    func_name: &str,
-    cfg: &BasicBlockSplitConfig,
-) -> bool {
+/// 不依赖配置的函数级跳过判定。
+fn should_skip_function<'ctx>(tag: &str, func: FunctionValue<'ctx>, func_name: &str) -> bool {
     if func.as_global_value().is_declaration() {
         pdebug!(tag, "函数 {} 跳过: 只有声明, 没有函数体", func_name);
         return true;
@@ -84,18 +79,29 @@ fn should_skip_function<'ctx>(
         pdebug!(tag, "函数 {} 跳过: EH personality 例程不可切分", func_name);
         return true;
     }
-    let block_count = func.count_basic_blocks() as usize;
-    if block_count == 0 {
+    if func.count_basic_blocks() == 0 {
         pdebug!(tag, "函数 {} 跳过: 没有任何基本块", func_name);
         return true;
     }
-    if block_count > cfg.max_total_blocks {
+
+    false
+}
+
+/// 按有效配置检查函数块数是否超过 `max_total_blocks`。
+fn exceeds_max_total_blocks<'ctx>(
+    tag: &str,
+    func: FunctionValue<'ctx>,
+    func_name: &str,
+    max_total_blocks: usize,
+) -> bool {
+    let block_count = func.count_basic_blocks() as usize;
+    if block_count > max_total_blocks {
         pdebug!(
             tag,
             "函数 {} 跳过: 块数 {} 超过上限 {}",
             func_name,
             block_count,
-            cfg.max_total_blocks
+            max_total_blocks
         );
         return true;
     }
@@ -553,6 +559,7 @@ struct PlannedFunction<'ctx> {
     func: FunctionValue<'ctx>,
     name: String,
     force: bool,
+    cfg: BasicBlockSplitConfig,
     pool: Vec<InstructionValue<'ctx>>,
     candidates: Vec<(BasicBlock<'ctx>, Vec<InstructionValue<'ctx>>)>,
 }
@@ -578,18 +585,26 @@ impl ModulePass for BasicBlockSplitPass {
         let mut eligible: Vec<PlannedFunction<'_>> = Vec::new();
         for func in inkwell_module.get_functions() {
             let func_name = func.get_name().to_string_lossy().into_owned();
-            if should_skip_function(tag, func, &func_name, cfg) {
+            if should_skip_function(tag, func, &func_name) {
                 continue;
             }
-            let force = match CONFIG
+            let (force, effective_cfg) = match CONFIG
                 .target_func
                 .decide_symbol(&FuncSymbol::new(&func_name), PASS_NAME)
             {
                 TargetDecision::Skip => continue,
-                TargetDecision::Explicit { .. } => true,
-                TargetDecision::Abstain => random_range(1..=100u8) <= cfg.prob_pct,
+                TargetDecision::Explicit { config } => {
+                    let effective_cfg = config
+                        .and_then(PassRule::as_basic_block_split)
+                        .map_or_else(|| cfg.clone(), |rule| rule.resolve(cfg));
+                    (true, effective_cfg)
+                }
+                TargetDecision::Abstain => (random_range(1..=100u8) <= cfg.other_pct, cfg.clone()),
             };
-            let candidates = collect_splittable_blocks(func, cfg);
+            if exceeds_max_total_blocks(tag, func, &func_name, effective_cfg.max_total_blocks) {
+                continue;
+            }
+            let candidates = collect_splittable_blocks(func, &effective_cfg);
             if candidates.is_empty() {
                 continue;
             }
@@ -597,11 +612,14 @@ impl ModulePass for BasicBlockSplitPass {
                 func,
                 name: func_name,
                 force,
+                cfg: effective_cfg,
                 pool: build_safe_pool(func),
                 candidates,
             });
         }
-        let any_will_split = eligible.iter().any(|p| p.force || cfg.mandatory_blocks > 0);
+        let any_will_split = eligible
+            .iter()
+            .any(|p| p.force || p.cfg.mandatory_blocks > 0);
         if eligible.is_empty() || !any_will_split {
             pdebug!(tag, module, "当前模块没有可切分的函数。");
             return PreservedAnalyses::All;
@@ -638,10 +656,11 @@ impl ModulePass for BasicBlockSplitPass {
             let func = &planned.func;
             let func_name = &planned.name;
             let force = planned.force;
+            let planned_cfg = &planned.cfg;
             let guard = GuardContext {
                 ctx,
                 builder: &builder,
-                cfg,
+                cfg: planned_cfg,
                 ghost_state,
                 pool: &planned.pool,
                 pred_fns: &pred_fns,
@@ -653,29 +672,30 @@ impl ModulePass for BasicBlockSplitPass {
             let mut func_modified = false;
 
             for (cand_idx, (bb, insts)) in candidates.iter().enumerate() {
-                if added_blocks >= cfg.max_added_blocks {
+                if added_blocks >= planned_cfg.max_added_blocks {
                     pdebug!(
                         tag,
                         module,
                         "函数 {} 已达新增块上限 {}, 停止切分",
                         func_name,
-                        cfg.max_added_blocks
+                        planned_cfg.max_added_blocks
                     );
                     break;
                 }
-                if !force && cand_idx >= cfg.mandatory_blocks {
+                if !force && cand_idx >= planned_cfg.mandatory_blocks {
                     break;
                 }
 
-                let desired = random_range(1..=cfg.max_splits_per_block);
-                let positions = plan_split_positions(insts.len(), desired, cfg.min_segment_insts);
+                let desired = random_range(1..=planned_cfg.max_splits_per_block);
+                let positions =
+                    plan_split_positions(insts.len(), desired, planned_cfg.min_segment_insts);
                 if positions.is_empty() {
                     continue;
                 }
 
                 let mut cur = *bb;
                 for &pos in &positions {
-                    if added_blocks >= cfg.max_added_blocks {
+                    if added_blocks >= planned_cfg.max_added_blocks {
                         break;
                     }
                     if pos >= insts.len() {

@@ -33,7 +33,7 @@ fn run() {
 
         [basic_block_split]
         enabled = true
-        prob_pct = 100
+        other_pct = 100
         max_total_blocks = 2
     "#;
 
@@ -49,5 +49,46 @@ fn run() {
     assert!(
         long_straight.contains("bbs.split"),
         "块数不超限的函数应正常切分:\n{long_straight}"
+    );
+}
+
+#[test]
+fn target_func_rule_overrides_apply_per_function() {
+    let toml = r#"
+        [rust_toolchain]
+        toolchain = "__TEST_TOOLCHAIN__"
+
+        [basic_block_split]
+        enabled = true
+        other_pct = 100
+        max_total_blocks = 512
+
+        [[target_func.rules]]
+        func = "loopy"
+        passes = { BasicBlockSplit = { max_total_blocks = 2 } }
+
+        [[target_func.rules]]
+        func = "long_straight"
+        passes = { BasicBlockSplit = { max_added_blocks = 0 } }
+    "#;
+
+    let (ir, _logs) = common::run_opt("basic_block_split", "bbs.ll", "bbs,verify", toml);
+
+    let loopy = func_region(&ir, "loopy");
+    assert!(
+        !loopy.contains("bbs.split"),
+        "规则覆盖 max_total_blocks = 2 应跳过 loopy:\n{loopy}"
+    );
+
+    let long_straight = func_region(&ir, "long_straight");
+    assert!(
+        !long_straight.contains("bbs.split"),
+        "规则覆盖 max_added_blocks = 0 应阻止 long_straight 切分:\n{long_straight}"
+    );
+
+    let switch_phi = func_region(&ir, "switch_phi");
+    assert!(
+        switch_phi.contains("bbs.split"),
+        "未覆盖配置的函数应继续按全局配置切分:\n{switch_phi}"
     );
 }

@@ -68,7 +68,7 @@ LLVM 主版本通过互斥 Cargo 特性选择（必须且只能启用一个）�
 
 > **CHANGELOG 原则**：所有用户可见的功能增删、配置改动与 Bug 修复必须写入 `[Unreleased]`；纯内部代码整理、CI 脚本或格式化调整可省略。
 
-`PASS_NAME` 与 `target_func` 规则中的 `pass` / `passes` 字段逐字符精确匹配（TOML 键名 `passes`，别名 `pass`，值可为单字符串或字符串数组）。现有 Pass 的 `PASS_NAME` 并不统一，接入前须对照 `src/utils/conf/target_func.rs` 与现有定义。
+`PASS_NAME` 与 `target_func` 规则中 `passes` 表的键逐字符精确匹配（TOML 键名 `passes`，别名 `pass`，值为 Pass 名到专有配置表的映射，如 `passes = { resolve_declare = { level = 3 } }`；空表或省略表示全部 Pass 通配）。现有 Pass 的 `PASS_NAME` 并不统一，接入前须对照 `src/utils/conf/target_func.rs` 与现有定义，并在 `PassRule` 枚举中注册对应专有配置结构以避免未知名被静默接受。
 
 ### 2.2 测试目录与硬性规则
 
@@ -135,7 +135,7 @@ path = "tests/passes/slice_obfuscation/test_cargo_e2e.rs"
 
 - 配置结构体统一使用 `#[derive(Debug, Clone, Deserialize)] #[serde(default)]`，所有默认值写在手写 `impl Default` 中，不依赖 serde 字段级缺省函数。
 - 参数校验与归一统一放在 `finalize(&mut self)`：**只 `pwarn!` 并就地修正**（截断或回退默认值），禁止 panic；当 `enabled == false` 时应提前返回。凡实现 `finalize()` 的配置模块，必须在 `OllvmConfig::load()` 的初始化链中显式调用。
-- 接入 `target_func` 规则引擎时：`exclude = true` 的排除规则优先于启用规则；未命中任何规则时返回 `Abstain`，交由 Pass 自身的 `prob_pct` / `other_pct` 概率参数决定；`scope` 支持 `any`（默认）/ `import` / `definition`；`level` 有效范围 `0..=3`，越界值在 `finalize()` 中截断。
+- 接入 `target_func` 规则引擎时：`exclude = true` 的排除规则优先于启用规则；未命中任何规则时返回 `Abstain`，交由 Pass 自身的 `other_pct` 概率参数决定；`scope` 支持 `any`（默认）/ `import` / `definition`；Pass 专有规则配置通过 `PassRule` 枚举包装并在 `TargetFuncConfig::finalize()` 中校验（例如 `resolve_declare.level` 有效范围 `0..=3`，越界值截断为 `3`）。
 - 概率类字段统一使用 `u8` 百分比并在 `finalize()` 中截断至 `100`；预算类字段需明确上限与作用域语义（单函数 / 单基本块 / 单控制流边）。
 - 删除或重命名配置字段属于破坏性变更：`0.x` 阶段不保留废弃兼容层，但必须在 `CHANGELOG.md` 中显式标注 **BREAKING**。临时调试用环境变量开关不得作为正式配置接口，合并前必须清理或收敛为 `ollvm.toml` 中的正式配置项。
 

@@ -11,18 +11,24 @@
 // 函数名匹配与 Pass 目标选择决策。
 
 use std::cell::OnceCell;
+use std::collections::HashMap;
+use std::fmt;
 use std::sync::LazyLock;
 
 use dashmap::DashMap;
 use memchr::{memchr, memchr2, memmem, memrchr};
 use rustc_hash::FxBuildHasher;
+use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use symbolic_demangle::Demangle;
 
 use super::TAG;
+use super::basic_block_split::{BasicBlockSplitConfig, BasicBlockSplitRuleConfig};
+use super::resolve_declare::ResolveDeclareRuleConfig;
 use crate::{pdebug, pwarn};
 
 const MAX_PATH_SEGMENTS: usize = 64;
+const SUPPORTED_PASS_NAMES: &[&str] = &["resolve_declare", "BasicBlockSplit"];
 
 /// 全局符号 Demangle 与路径切分缓存。
 static SYM_CACHE: LazyLock<DashMap<Box<str>, &'static ParsedSym, FxBuildHasher>> =
@@ -405,24 +411,104 @@ pub struct TargetFuncConfig {
     pub rules: Vec<TargetFuncRule>,
 }
 
+/// `target_func` 规则中的 Pass 专有配置。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PassRule {
+    ResolveDeclare(ResolveDeclareRuleConfig),
+    BasicBlockSplit(BasicBlockSplitRuleConfig),
+}
+
+impl PassRule {
+    #[inline]
+    pub fn pass_name(&self) -> &'static str {
+        match self {
+            Self::ResolveDeclare(_) => "resolve_declare",
+            Self::BasicBlockSplit(_) => "BasicBlockSplit",
+        }
+    }
+
+    #[inline]
+    pub fn as_resolve_declare(&self) -> Option<&ResolveDeclareRuleConfig> {
+        match self {
+            Self::ResolveDeclare(cfg) => Some(cfg),
+            Self::BasicBlockSplit(_) => None,
+        }
+    }
+
+    #[inline]
+    pub fn as_basic_block_split(&self) -> Option<&BasicBlockSplitRuleConfig> {
+        match self {
+            Self::ResolveDeclare(_) => None,
+            Self::BasicBlockSplit(cfg) => Some(cfg),
+        }
+    }
+
+    fn finalize(&mut self, rule_index: usize, bbs_cfg: &BasicBlockSplitConfig) {
+        match self {
+            Self::ResolveDeclare(cfg) => cfg.finalize(rule_index),
+            Self::BasicBlockSplit(cfg) => cfg.finalize(bbs_cfg, rule_index),
+        }
+    }
+}
+
+/// 将 `passes = { pass_name = { ... } }` 按键名分发到对应的 [`PassRule`] 变体。
+fn deserialize_pass_rules<'de, D>(deserializer: D) -> Result<HashMap<String, PassRule>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct PassRulesVisitor;
+
+    impl<'de> Visitor<'de> for PassRulesVisitor {
+        type Value = HashMap<String, PassRule>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a map of pass names to pass rule configurations")
+        }
+
+        fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+        where
+            A: MapAccess<'de>,
+        {
+            let mut rules = HashMap::new();
+            while let Some(key) = map.next_key::<String>()? {
+                let rule = match key.as_str() {
+                    "resolve_declare" => {
+                        PassRule::ResolveDeclare(map.next_value::<ResolveDeclareRuleConfig>()?)
+                    }
+                    "BasicBlockSplit" => {
+                        PassRule::BasicBlockSplit(map.next_value::<BasicBlockSplitRuleConfig>()?)
+                    }
+                    _ => {
+                        return Err(de::Error::unknown_field(&key, SUPPORTED_PASS_NAMES));
+                    }
+                };
+                rules.insert(key, rule);
+            }
+            Ok(rules)
+        }
+    }
+
+    deserializer.deserialize_map(PassRulesVisitor)
+}
+
 /// 符号规则决策结果。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TargetDecision {
+pub enum TargetDecision<'a> {
     Skip,
     /// 未命中规则，交由 Pass 专属配置抽样。
     Abstain,
     Explicit {
-        level: Option<u8>,
+        /// 显式列出当前 Pass 的专有配置；通配规则命中时为 `None`。
+        config: Option<&'a PassRule>,
     },
 }
 
 impl TargetFuncConfig {
-    pub(super) fn finalize(&mut self) {
+    pub(super) fn finalize(&mut self, bbs_cfg: &BasicBlockSplitConfig) {
         self.rules.retain_mut(|rule| {
             if rule.func.as_deref().is_some_and(|f| f.trim().is_empty()) {
                 rule.func = None;
             }
-            rule.passes.retain(|p| !p.trim().is_empty());
 
             if rule.is_empty() {
                 pwarn!(
@@ -431,18 +517,29 @@ impl TargetFuncConfig {
                 );
                 return false;
             }
-            if let Some(level) = rule.level
-                && level > 3
-            {
-                pwarn!(
-                    TAG,
-                    "[[target_func.rules]] 规则 level = {} 超出 0..=3 范围，已截断为 3。",
-                    level
-                );
-                rule.level = Some(3);
-            }
             true
         });
+
+        for (rule_index, rule) in self.rules.iter_mut().enumerate() {
+            let mut pass_names: Vec<String> = rule.passes.keys().cloned().collect();
+            pass_names.sort();
+            for pass_name in pass_names {
+                let Some(pass_rule) = rule.passes.get_mut(&pass_name) else {
+                    continue;
+                };
+                if pass_rule.pass_name() != pass_name {
+                    pwarn!(
+                        TAG,
+                        "[[target_func.rules]] #{} passes.{} 与 PassRule {} 类型不一致，已跳过校验。",
+                        rule_index,
+                        pass_name,
+                        pass_rule.pass_name()
+                    );
+                    continue;
+                }
+                pass_rule.finalize(rule_index, bbs_cfg);
+            }
+        }
     }
 
     /// 判断指定函数 `raw_name` 是否应当运行 `pass_name`
@@ -472,7 +569,7 @@ impl TargetFuncConfig {
 
     /// 针对普通符号（不区分导入 / 定义）的决策入口
     #[inline]
-    pub fn decide(&self, raw_name: &str, pass_name: &str) -> TargetDecision {
+    pub fn decide<'a>(&'a self, raw_name: &str, pass_name: &str) -> TargetDecision<'a> {
         if raw_name.is_empty() || pass_name.is_empty() {
             return TargetDecision::Skip;
         }
@@ -481,13 +578,13 @@ impl TargetFuncConfig {
 
     /// 针对外部导入声明的决策入口
     #[inline]
-    pub fn decide_import(
-        &self,
+    pub fn decide_import<'a>(
+        &'a self,
         raw_name: &str,
         target: SymbolTarget,
         decl: DeclKind,
         pass_name: &str,
-    ) -> TargetDecision {
+    ) -> TargetDecision<'a> {
         if raw_name.is_empty() || pass_name.is_empty() {
             return TargetDecision::Skip;
         }
@@ -506,27 +603,28 @@ impl TargetFuncConfig {
     /// 是否存在显式列出 `pass_name` 的启用规则命中（空 `passes` 通配规则不算）。
     pub fn has_dedicated_include(&self, sym: &FuncSymbol<'_>, pass_name: &str) -> bool {
         self.rules.iter().any(|rule| {
-            !rule.exclude
-                && rule.passes.iter().any(|pass| pass == pass_name)
-                && rule.matches_symbol(sym)
+            !rule.exclude && rule.passes.contains_key(pass_name) && rule.matches_symbol(sym)
         })
     }
 
     /// 排除规则优先，否则取首个命中的启用规则；未命中返回 [`TargetDecision::Abstain`]。
-    pub fn decide_symbol(&self, sym: &FuncSymbol<'_>, pass_name: &str) -> TargetDecision {
+    pub fn decide_symbol<'a>(
+        &'a self,
+        sym: &FuncSymbol<'_>,
+        pass_name: &str,
+    ) -> TargetDecision<'a> {
         let raw = sym.raw_name();
         if raw.is_empty() || pass_name.is_empty() {
             return TargetDecision::Skip;
         }
 
         let mut matched_include: Option<(usize, &TargetFuncRule)> = None;
+        let mut assigned_other: Option<usize> = None;
 
         for (idx, rule) in self.rules.iter().enumerate() {
-            if !rule.applies_to_pass(pass_name) {
-                continue;
-            }
+            let applies = rule.applies_to_pass(pass_name);
             if rule.exclude {
-                if rule.matches_symbol(sym) {
+                if applies && rule.matches_symbol(sym) {
                     pdebug!(
                         TAG,
                         "[{}] 函数 {} 命中排除规则 #{}，跳过。",
@@ -536,8 +634,17 @@ impl TargetFuncConfig {
                     );
                     return TargetDecision::Skip;
                 }
-            } else if matched_include.is_none() && rule.matches_symbol(sym) {
-                matched_include = Some((idx, rule));
+                continue;
+            }
+
+            if matched_include.is_none() {
+                if applies {
+                    if rule.matches_symbol(sym) {
+                        matched_include = Some((idx, rule));
+                    }
+                } else if assigned_other.is_none() && rule.matches_symbol(sym) {
+                    assigned_other = Some(idx);
+                }
             }
         }
 
@@ -549,21 +656,20 @@ impl TargetFuncConfig {
                 raw,
                 idx
             );
-            return TargetDecision::Explicit { level: rule.level };
+            return TargetDecision::Explicit {
+                config: rule.passes.get(pass_name),
+            };
         }
 
-        // 显式指定给其他 Pass 的符号，交由对应 Pass 处理，本 Pass 不再抽样。
-        for (idx, rule) in self.rules.iter().enumerate() {
-            if !rule.exclude && !rule.applies_to_pass(pass_name) && rule.matches_symbol(sym) {
-                pdebug!(
-                    TAG,
-                    "[{}] 函数 {} 已被规则 #{} 指定给其他 Pass，跳过本 Pass。",
-                    pass_name,
-                    raw,
-                    idx
-                );
-                return TargetDecision::Skip;
-            }
+        if let Some(idx) = assigned_other {
+            pdebug!(
+                TAG,
+                "[{}] 函数 {} 已被规则 #{} 指定给其他 Pass，跳过本 Pass。",
+                pass_name,
+                raw,
+                idx
+            );
+            return TargetDecision::Skip;
         }
 
         TargetDecision::Abstain
@@ -572,31 +678,25 @@ impl TargetFuncConfig {
 
 /// 函数匹配规则：`[[target_func.rules]]`。
 #[derive(Debug, Clone, Default, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct TargetFuncRule {
     /// 目标函数名；不填则匹配 `path` 下所有函数。
     pub func: Option<String>,
     /// 模块/命名空间/类型路径段列表。
     #[serde(default, deserialize_with = "deserialize_string_or_vec")]
     pub path: Vec<String>,
-    /// 生效 Pass；为空表示全部 Pass。
-    #[serde(
-        default,
-        alias = "pass",
-        deserialize_with = "deserialize_string_or_vec"
-    )]
-    pub passes: Vec<String>,
+    /// 生效 Pass 及其专有配置；为空表示全部 Pass 通配。
+    #[serde(default, alias = "pass", deserialize_with = "deserialize_pass_rules")]
+    pub passes: HashMap<String, PassRule>,
     pub exclude: bool,
     #[serde(default)]
     pub scope: DeclScope,
-    #[serde(default)]
-    pub level: Option<u8>,
 }
 
 impl TargetFuncRule {
     #[inline]
     pub fn applies_to_pass(&self, pass_name: &str) -> bool {
-        self.passes.is_empty() || self.passes.iter().any(|p| p == pass_name)
+        self.passes.is_empty() || self.passes.contains_key(pass_name)
     }
 
     #[inline]
@@ -1143,15 +1243,15 @@ impl ParsedSym {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::conf::basic_block_split::PredLevel;
 
     fn rule(path: &[&str], func: Option<&str>) -> TargetFuncRule {
         TargetFuncRule {
             func: func.map(String::from),
             path: path.iter().map(|&s| String::from(s)).collect(),
-            passes: Vec::new(),
+            passes: HashMap::new(),
             exclude: false,
             scope: DeclScope::Any,
-            level: None,
         }
     }
 
@@ -1402,30 +1502,31 @@ mod tests {
             r#"
             [[rules]]
             func = "VirtualAlloc"
-            pass = ["resolve_declare"]
+            passes = { resolve_declare = { level = 3 } }
             scope = "import"
-            level = 3
 
             [[rules]]
             func = "malloc"
-            pass = ["resolve_declare"]
+            passes = { resolve_declare = {} }
             scope = "import"
             exclude = true
 
             [[rules]]
             func = "free"
-            pass = ["resolve_declare"]
+            passes = { resolve_declare = { level = 0 } }
             scope = "definition"
-            level = 0
             "#,
         )
         .expect("target_func 配置应当成功解析");
 
         let import_sym =
             FuncSymbol::new_import("VirtualAlloc", SymbolTarget::Coff, DeclKind::Import);
+        let level_3 = PassRule::ResolveDeclare(ResolveDeclareRuleConfig { level: Some(3) });
         assert_eq!(
             cfg.decide_symbol(&import_sym, "resolve_declare"),
-            TargetDecision::Explicit { level: Some(3) }
+            TargetDecision::Explicit {
+                config: Some(&level_3)
+            }
         );
 
         let definition_sym =
@@ -1445,9 +1546,12 @@ mod tests {
 
         let definition_only =
             FuncSymbol::new_import("free", SymbolTarget::Coff, DeclKind::Definition);
+        let level_0 = PassRule::ResolveDeclare(ResolveDeclareRuleConfig { level: Some(0) });
         assert_eq!(
             cfg.decide_symbol(&definition_only, "resolve_declare"),
-            TargetDecision::Explicit { level: Some(0) }
+            TargetDecision::Explicit {
+                config: Some(&level_0)
+            }
         );
 
         let import_of_definition_rule =
@@ -1461,8 +1565,7 @@ mod tests {
             r#"
             [[rules]]
             func = "unknown_symbol"
-            pass = ["resolve_declare"]
-            level = 1
+            passes = { resolve_declare = { level = 1 } }
             "#,
         )
         .expect("target_func 配置应当成功解析");
@@ -1482,7 +1585,7 @@ mod tests {
 
             [[rules]]
             func = "dedicated_symbol"
-            pass = ["resolve_declare"]
+            passes = { resolve_declare = {} }
             "#,
         )
         .expect("target_func 配置应当成功解析");
@@ -1492,11 +1595,232 @@ mod tests {
         assert!(!cfg.has_dedicated_include(&generic, "resolve_declare"));
         assert_eq!(
             cfg.decide_symbol(&generic, "resolve_declare"),
-            TargetDecision::Explicit { level: None }
+            TargetDecision::Explicit { config: None }
         );
 
         let dedicated =
             FuncSymbol::new_import("dedicated_symbol", SymbolTarget::Coff, DeclKind::Import);
         assert!(cfg.has_dedicated_include(&dedicated, "resolve_declare"));
+        let default_rule = PassRule::ResolveDeclare(ResolveDeclareRuleConfig::default());
+        assert_eq!(
+            cfg.decide_symbol(&dedicated, "resolve_declare"),
+            TargetDecision::Explicit {
+                config: Some(&default_rule)
+            }
+        );
+    }
+
+    #[test]
+    fn test_basic_block_split_rule_overrides_and_partial_fallback() {
+        let cfg: TargetFuncConfig = toml::from_str(
+            r#"
+            [[rules]]
+            func = "tuned"
+            passes = { BasicBlockSplit = {
+                max_total_blocks = 64,
+                min_block_insts = 8,
+                min_segment_insts = 3,
+                max_splits_per_block = 4,
+                max_added_blocks = 12,
+                bogus_min = 2,
+                bogus_max = 4,
+                pred_level = "heavy",
+            } }
+
+            [[rules]]
+            func = "partial"
+            passes = { BasicBlockSplit = {
+                max_added_blocks = 50,
+                pred_level = "mixed",
+            } }
+            "#,
+        )
+        .expect("BasicBlockSplit 规则配置应当成功解析");
+
+        let base = BasicBlockSplitConfig::default();
+        let decision = cfg.decide("tuned", "BasicBlockSplit");
+        let TargetDecision::Explicit {
+            config: Some(PassRule::BasicBlockSplit(rule_cfg)),
+        } = decision
+        else {
+            panic!("tuned 应命中 BasicBlockSplit 规则: {decision:?}");
+        };
+        let resolved = rule_cfg.resolve(&base);
+        assert_eq!(resolved.max_total_blocks, 64);
+        assert_eq!(resolved.min_block_insts, 8);
+        assert_eq!(resolved.min_segment_insts, 3);
+        assert_eq!(resolved.max_splits_per_block, 4);
+        assert_eq!(resolved.max_added_blocks, 12);
+        assert_eq!(resolved.bogus_min, 2);
+        assert_eq!(resolved.bogus_max, 4);
+        assert_eq!(resolved.pred_level, PredLevel::Heavy);
+        // 全局字段和未覆盖字段保持不变。
+        assert_eq!(resolved.enabled, base.enabled);
+        assert_eq!(resolved.other_pct, base.other_pct);
+        assert_eq!(resolved.mandatory_blocks, base.mandatory_blocks);
+
+        let decision = cfg.decide("partial", "BasicBlockSplit");
+        let TargetDecision::Explicit {
+            config: Some(PassRule::BasicBlockSplit(rule_cfg)),
+        } = decision
+        else {
+            panic!("partial 应命中 BasicBlockSplit 规则: {decision:?}");
+        };
+        let resolved = rule_cfg.resolve(&base);
+        assert_eq!(resolved.max_added_blocks, 50);
+        assert_eq!(resolved.pred_level, PredLevel::Mixed);
+        assert_eq!(resolved.max_total_blocks, base.max_total_blocks);
+        assert_eq!(resolved.min_block_insts, base.min_block_insts);
+        assert_eq!(resolved.bogus_max, base.bogus_max);
+    }
+
+    #[test]
+    fn test_multiple_passes_in_one_map_and_other_pass_skip() {
+        let cfg: TargetFuncConfig = toml::from_str(
+            r#"
+            [[rules]]
+            func = "multi"
+            passes = {
+                resolve_declare = { level = 2 },
+                BasicBlockSplit = { pred_level = "medium" },
+            }
+            "#,
+        )
+        .expect("多 Pass 规则配置应当成功解析");
+
+        let resolve_rule = PassRule::ResolveDeclare(ResolveDeclareRuleConfig { level: Some(2) });
+        assert_eq!(
+            cfg.decide("multi", "resolve_declare"),
+            TargetDecision::Explicit {
+                config: Some(&resolve_rule)
+            }
+        );
+
+        let bbs_rule = PassRule::BasicBlockSplit(BasicBlockSplitRuleConfig {
+            pred_level: Some(PredLevel::Medium),
+            ..BasicBlockSplitRuleConfig::default()
+        });
+        assert_eq!(
+            cfg.decide("multi", "BasicBlockSplit"),
+            TargetDecision::Explicit {
+                config: Some(&bbs_rule)
+            }
+        );
+        assert_eq!(
+            cfg.decide("multi", "SliceObfuscation"),
+            TargetDecision::Skip
+        );
+    }
+
+    #[test]
+    fn test_empty_map_alias_and_config_validation() {
+        let cfg: TargetFuncConfig = toml::from_str(
+            r#"
+            [[rules]]
+            func = "empty_map"
+            passes = {}
+
+            [[rules]]
+            func = "aliased"
+            pass = { resolve_declare = {} }
+            "#,
+        )
+        .expect("空 passes 表与 pass 别名应正常解析");
+        assert_eq!(
+            cfg.decide("empty_map", "BasicBlockSplit"),
+            TargetDecision::Explicit { config: None }
+        );
+        assert_eq!(
+            cfg.decide("other_symbol", "BasicBlockSplit"),
+            TargetDecision::Abstain
+        );
+        assert!(matches!(
+            cfg.decide("aliased", "resolve_declare"),
+            TargetDecision::Explicit {
+                config: Some(PassRule::ResolveDeclare(_))
+            }
+        ));
+
+        // 旧数组语法、已移除的顶层 level、未知 Pass 键和专有表未知字段均拒绝。
+        for raw in [
+            r#"
+            [[rules]]
+            func = "old_list"
+            pass = ["resolve_declare"]
+            "#,
+            r#"
+            [[rules]]
+            func = "old_level"
+            passes = { resolve_declare = {} }
+            level = 3
+            "#,
+            r#"
+            [[rules]]
+            func = "bad_pass"
+            passes = { slice_obfuscation = {} }
+            "#,
+            r#"
+            [[rules]]
+            func = "bad_field"
+            passes = { BasicBlockSplit = { other_pct = 100 } }
+            "#,
+        ] {
+            assert!(
+                toml::from_str::<TargetFuncConfig>(raw).is_err(),
+                "应拒绝非法配置:\n{raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_finalize_clamps_rule_configs() {
+        let mut cfg: TargetFuncConfig = toml::from_str(
+            r#"
+            [[rules]]
+            func = "clamp"
+            passes = {
+                resolve_declare = { level = 9 },
+                BasicBlockSplit = {
+                    min_segment_insts = 0,
+                    max_splits_per_block = 0,
+                    bogus_min = 0,
+                    bogus_max = 0,
+                },
+            }
+
+            [[rules]]
+            func = "bogus_min"
+            passes = { BasicBlockSplit = { bogus_min = 5 } }
+            "#,
+        )
+        .expect("规则配置应当成功解析");
+
+        cfg.finalize(&BasicBlockSplitConfig::default());
+
+        let clamp = &cfg.rules[0];
+        let resolve = clamp
+            .passes
+            .get("resolve_declare")
+            .and_then(PassRule::as_resolve_declare)
+            .expect("存在 resolve_declare 规则");
+        assert_eq!(resolve.level, Some(3));
+
+        let bbs = clamp
+            .passes
+            .get("BasicBlockSplit")
+            .and_then(PassRule::as_basic_block_split)
+            .expect("存在 BasicBlockSplit 规则");
+        assert_eq!(bbs.min_segment_insts, Some(1));
+        assert_eq!(bbs.max_splits_per_block, Some(1));
+        assert_eq!(bbs.bogus_min, Some(1));
+        assert_eq!(bbs.bogus_max, Some(1));
+
+        let bbs = cfg.rules[1]
+            .passes
+            .get("BasicBlockSplit")
+            .and_then(PassRule::as_basic_block_split)
+            .expect("存在 BasicBlockSplit 规则");
+        assert_eq!(bbs.bogus_min, Some(5));
+        assert_eq!(bbs.bogus_max, Some(5));
     }
 }

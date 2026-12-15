@@ -49,7 +49,7 @@ allocator = "talc"
 
 [resolve_declare]
 enabled = true
-level = 0
+other_level = 0
 other_pct = 100
 stub_mem_builtins = true        # 若已用 build-std-features 则可为 false
 resolve_math_intrinsics = true

@@ -28,7 +28,7 @@ fn run() {
 
         [resolve_declare]
         enabled = true
-        level = 1
+        other_level = 1
         other_pct = 100
     "#;
 

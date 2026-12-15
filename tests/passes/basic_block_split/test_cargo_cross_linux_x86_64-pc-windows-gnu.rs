@@ -27,13 +27,13 @@ fn run() {
 
         [basic_block_split]
         enabled = true
-        prob_pct = 0
+        other_pct = 0
         mandatory_blocks = 0
         pred_level = "mixed"
 
         [[target_func.rules]]
         path = ["atest"]
-        pass = ["BasicBlockSplit"]
+        passes = { BasicBlockSplit = {} }
         exclude = false
     "#;
 

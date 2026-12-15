@@ -19,13 +19,31 @@ use crate::pwarn;
 const MIN_OBF_LEVEL: u8 = 0;
 const MAX_OBF_LEVEL: u8 = 3;
 
+/// `target_func` 规则中 `resolve_declare` 的专有覆盖配置。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ResolveDeclareRuleConfig {
+    /// 覆盖全局 `resolve_declare.other_level`；未设置时回退全局默认。
+    pub level: Option<u8>,
+}
+
+impl ResolveDeclareRuleConfig {
+    pub(super) fn finalize(&mut self, rule_index: usize) {
+        if let Some(level) = self.level {
+            let context =
+                format!("[[target_func.rules]] #{rule_index} passes.resolve_declare.level");
+            self.level = Some(clamp_level(&context, level));
+        }
+    }
+}
+
 /// `[resolve_declare]` 顶层配置。
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct ResolveDeclareConfig {
     pub enabled: bool,
-    /// 默认混淆等级：`0` 为 `obfstr`，`1..=3` 为 `obfstr2`。
-    pub level: u8,
+    /// 未命中 target_func 规则时的默认混淆等级：`0` 为 `obfstr`，`1..=3` 为 `obfstr2`。
+    pub other_level: u8,
     /// 未命中 target_func 规则时的启用概率 (0..=100)。
     pub other_pct: u8,
     /// 将 `compiler_builtins::mem` 编译为 IR 注入每个 CGU，本地化 mem/str 符号（默认 false）。
@@ -38,7 +56,7 @@ impl Default for ResolveDeclareConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            level: 0,
+            other_level: 0,
             other_pct: 100,
             stub_mem_builtins: false,
             resolve_math_intrinsics: false,
@@ -52,7 +70,7 @@ impl ResolveDeclareConfig {
             return;
         }
 
-        self.level = clamp_level("[resolve_declare] level", self.level);
+        self.other_level = clamp_level("[resolve_declare] other_level", self.other_level);
         if self.other_pct > 100 {
             pwarn!(
                 TAG,
@@ -63,13 +81,13 @@ impl ResolveDeclareConfig {
         }
     }
 
-    /// 命中规则后的最终等级：优先使用规则等级，否则回退到本 Pass 默认等级。
+    /// 命中规则后的最终等级：优先使用规则等级，否则回退到 `other_level`。
     #[inline]
     #[must_use]
     pub fn effective_level(&self, rule_level: Option<u8>) -> u8 {
         clamp_level(
             "[resolve_declare] rule level",
-            rule_level.unwrap_or(self.level),
+            rule_level.unwrap_or(self.other_level),
         )
     }
 }
@@ -100,7 +118,7 @@ mod tests {
     #[test]
     fn test_effective_level() {
         let cfg = ResolveDeclareConfig {
-            level: 2,
+            other_level: 2,
             ..ResolveDeclareConfig::default()
         };
         assert_eq!(cfg.effective_level(None), 2);

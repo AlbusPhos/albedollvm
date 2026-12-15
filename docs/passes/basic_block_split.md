@@ -7,7 +7,7 @@
 ```toml
 [basic_block_split]
 enabled = true
-prob_pct = 65
+other_pct = 65
 mandatory_blocks = 3
 max_total_blocks = 512
 min_block_insts = 5
@@ -22,7 +22,7 @@ pred_level = "fast"
 | 字段 | 类型 | 默认值 | 说明 |
 |---|---|---|---|
 | `enabled` | `bool` | `true` | 关闭时输出跳过日志并返回 |
-| `prob_pct` | `u8` | `65` | 未命中 `target_func` 规则的函数参与混淆的概率（`0..=100`，越界截断） |
+| `other_pct` | `u8` | `65` | 未命中 `target_func` 规则的函数参与混淆的概率（`0..=100`，越界截断） |
 | `mandatory_blocks` | `usize` | `3` | 概率未命中（或被非强制抽样）时仍强制切分最大的前 N 个可切分基本块 |
 | `max_total_blocks` | `usize` | `512` | 函数基本块数超过该值时整函数跳过 |
 | `min_block_insts` | `usize` | `5` | 基本块参与切分所需最小指令数（不含 PHI / dbg / alloca 与终结符） |
@@ -53,9 +53,41 @@ pred_level = "fast"
 
 ## 与 `target_func` 的配合
 
-- 以 `PASS_NAME = "BasicBlockSplit"` 查询 `target_func`：`exclude` / 指定给其他 Pass → 跳过；显式启用 → `force = true`（不受 `prob_pct` 限制，但 `mandatory_blocks` 的限制不再截断）；`Abstain` → 按 `prob_pct` 抽样。
+- 以 `PASS_NAME = "BasicBlockSplit"` 查询 `target_func`：`exclude` / 指定给其他 Pass → 跳过；显式启用 → `force = true`（不受 `other_pct` 限制，但 `mandatory_blocks` 的限制不再截断）；`Abstain` → 按 `other_pct` 抽样。
+- `target_func` 规则可在 `passes.BasicBlockSplit` 中按函数覆盖切分参数：
+
+```toml
+[[target_func.rules]]
+func = "hot_function"
+passes = {
+    BasicBlockSplit = {
+        max_total_blocks = 64,
+        min_block_insts = 8,
+        min_segment_insts = 3,
+        max_splits_per_block = 4,
+        max_added_blocks = 12,
+        bogus_min = 1,
+        bogus_max = 2,
+        pred_level = "heavy",
+    },
+}
+```
+
+也可使用 TOML 子表写法；它会自动归属到最近一条 `[[target_func.rules]]`：
+
+```toml
+[[target_func.rules]]
+func = "hot_function"
+
+[target_func.rules.passes.BasicBlockSplit]
+max_added_blocks = 12
+pred_level = "heavy"
+```
+
+可覆盖字段：`max_total_blocks`、`min_block_insts`、`min_segment_insts`、`max_splits_per_block`、`max_added_blocks`、`bogus_min`、`bogus_max`、`pred_level`。未设置的字段以及空表 `BasicBlockSplit = {}` 都继承全局 `[basic_block_split]` 配置；`enabled`、`other_pct` 和 `mandatory_blocks` 仅属于全局配置，不能在规则内覆盖。
+- 只有第一条命中的启用规则生效；规则级配置只作用于该规则匹配到的函数，不会合并多条规则。
 - 只有实际需要切分时才会编译并链接不透明谓词桩；谓词桩由 `rs2ir` 在 Pass 运行期编译，需要匹配的 Rust 工具链与 `rust-src`。生成 / 链接失败会记录错误并放弃本次改写。
-- 示例中常用 `target_func` 仅指向自身 crate 并把 `prob_pct`、`mandatory_blocks` 设为 `0`，避免把 `std` / `core` 依赖一起纳入切分。
+- 示例中常用 `target_func` 仅指向自身 crate 并把 `other_pct`、`mandatory_blocks` 设为 `0`，避免把 `std` / `core` 依赖一起纳入切分。
 
 ## 限制与注意
 

@@ -7,7 +7,7 @@
 ```toml
 [resolve_declare]
 enabled = true
-level = 1
+other_level = 1
 other_pct = 100
 stub_mem_builtins = false
 resolve_math_intrinsics = false
@@ -16,7 +16,7 @@ resolve_math_intrinsics = false
 | 字段 | 类型 | 默认值 | 说明 |
 |---|---|---|---|
 | `enabled` | `bool` | `true` | 关闭时输出跳过日志并返回 |
-| `level` | `u8` | `0` | 默认混淆等级：`0` = `obfstr`，`1..=3` = `obfstr2`，越界截断 |
+| `other_level` | `u8` | `0` | 未命中 `target_func` 规则时的默认混淆等级：`0` = `obfstr`，`1..=3` = `obfstr2`，越界截断 |
 | `other_pct` | `u8` | `100` | 未命中 `target_func` 规则时的默认抽样概率，越界截断至 `100` |
 | `stub_mem_builtins` | `bool` | `false` | 将工具链 `rust-src` 中的 `compiler_builtins::mem` 编译为 LLVM IR，作为 hidden weak 定义注入每个 CGU（Windows 暂不启用）；需要 nightly + `rust-src` |
 | `resolve_math_intrinsics` | `bool` | `false` | 将 `llvm.pow` 等数学内建提升为普通 `libm` 动态解析导入 |
@@ -29,7 +29,7 @@ resolve_math_intrinsics = false
 2. **系统库白名单入口闸门**：动态符号名必须位于目标平台（ELF / Mach-O / COFF）白名单中；32 位 COFF 允许用 `alt_name()`（如 `_foo@12`）回退匹配。未命中白名单的声明保持原导入，并计入拦截统计。该闸门在 `target_func` 规则与 `other_pct` 抽样之前执行，避免对大量非白名单 mangled 声明触发全模块 SlotTracker。
 3. 以 `PASS_NAME = "resolve_declare"` 查询 `target_func`：
    - 命中 `exclude = true` 规则 → 跳过；
-   - 命中启用规则 → 使用规则 `level`（未指定则回退 Pass 的 `level`）；
+   - 命中启用规则 → 使用 `passes.resolve_declare.level`（未指定则回退 Pass 的 `other_level`）；可写内联表 `passes = { resolve_declare = { level = 3 } }`，也可在对应 `[[target_func.rules]]` 后写子表 `[target_func.rules.passes.resolve_declare]` + `level = 3`；
    - 命中仅指定给其他 Pass 的规则 → 本 Pass 跳过；
    - 未命中任何规则（`Abstain`）→ 按 `other_pct` 抽样，未抽中则跳过。
 4. 形态过滤：跳过 `dso_local` 外部声明，以及 `hidden` / `protected` 可见性声明。

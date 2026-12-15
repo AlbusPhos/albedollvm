@@ -9,7 +9,7 @@
 // tests/passes/basic_block_split/test_ir_target_skip.rs
 
 //
-// 场景：target_func 显式排除某函数时，即便 prob_pct = 100，该函数也不切分，
+// 场景：target_func 显式排除某函数时，即便 other_pct = 100，该函数也不切分，
 // 其余函数正常切分。
 
 #[path = "../../common/mod.rs"]
@@ -33,11 +33,11 @@ fn run() {
 
         [basic_block_split]
         enabled = true
-        prob_pct = 100
+        other_pct = 100
 
         [[target_func.rules]]
         func = "long_straight"
-        pass = ["BasicBlockSplit"]
+        passes = { BasicBlockSplit = {} }
         exclude = true
     "#;
 

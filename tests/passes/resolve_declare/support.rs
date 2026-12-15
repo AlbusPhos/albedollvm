@@ -24,7 +24,7 @@ pub const ZERO_IMPORT_TOML: &str = r#"
 
     [resolve_declare]
     enabled = true
-    level = 0
+    other_level = 0
     other_pct = 100
     stub_mem_builtins = true
     resolve_math_intrinsics = true

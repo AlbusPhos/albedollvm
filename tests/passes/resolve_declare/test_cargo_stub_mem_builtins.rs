@@ -28,7 +28,7 @@ const RD_E2E_TOML_MEM_BUILTINS: &str = r#"
 
     [resolve_declare]
     enabled = true
-    level = 0
+    other_level = 0
     other_pct = 100
     stub_mem_builtins = true
 "#;

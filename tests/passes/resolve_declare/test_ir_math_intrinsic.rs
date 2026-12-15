@@ -27,12 +27,22 @@ fn run() {
 
         [resolve_declare]
         enabled = true
-        level = 1
+        other_level = 1
         other_pct = 100
         resolve_math_intrinsics = true
+
+        [[target_func.rules]]
+        func = "pow"
+        passes = { resolve_declare = { level = 0 } }
     "#;
 
     let (ir, logs) = common::run_opt("resolve_declare", "math_intrinsic.ll", "rd,verify", toml);
+
+    assert!(
+        logs.contains("选中外部声明 pow -> pow")
+            && logs.contains("level=0, candidates=1, explicit=true"),
+        "target_func 规则应覆盖 pow 的混淆等级为 0，日志:\n{logs}"
+    );
 
     assert!(
         logs.contains("已把 1 处 llvm.* 数学内建调用提升为普通 libm 声明"),

@@ -35,7 +35,7 @@ fn run() {
 
         [basic_block_split]
         enabled = true
-        prob_pct = 100
+        other_pct = 100
     "#;
 
     let (ir, logs) = common::run_opt("basic_block_split", "bbs.ll", "bbs,verify", toml);

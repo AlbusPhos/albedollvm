@@ -47,38 +47,94 @@ talc_heap_size = 4194304            # 4096..=1 GiB，别名 heap_size
 
 ### `[[target_func.rules]]`
 
-用于显式选择或排除函数 / 符号，不负责概率与等级（概率与等级在对应 Pass 自己的配置段或规则 `level` 中设置）。
+用于显式选择或排除函数 / 符号；`passes` 现在是以 Pass 名为键的表，值为对应 Pass 的专有覆盖配置。未设置 `passes` 或 `passes = {}` 表示全部 Pass 通配。
 
 ```toml
 [[target_func.rules]]
 func = "mix64"
 path = ["demo"]
-pass = ["pass2", "pass3"]  # 键名 passes，别名 pass；可为字符串或数组
+passes = {
+    resolve_declare = { level = 3 },
+    BasicBlockSplit = { pred_level = "mixed", max_added_blocks = 50 },
+}
 exclude = false
 
 [[target_func.rules]]
 func = "VirtualProtect"
-pass = ["resolve_declare"]
 scope = "import"
-level = 3
+passes = { resolve_declare = { level = 3 } }
+
+[[target_func.rules]]
+path = ["lib_unknown", "core"]
+# 省略 passes 或 passes = {} 表示全部 Pass 通配
 ```
+
+> **BREAKING**：旧的 `passes = ["resolve_declare"]` / `pass = "resolve_declare"` 字符串或数组语法以及顶层 `level` 字段已移除，必须迁移为上述 map 语法。
+
+#### `passes` 子表写法与规则归属
+
+除了内联表，也可以使用 TOML 子表写法，两者语义等价：
+
+```toml
+[[target_func.rules]]
+func = "mix64"
+path = ["demo"]
+exclude = false
+
+[target_func.rules.passes.resolve_declare]
+level = 3
+
+[target_func.rules.passes.BasicBlockSplit]
+pred_level = "mixed"
+```
+
+`[target_func.rules.passes.<PassName>]` 是 TOML 数组表 `[[target_func.rules]]` 的子表：
+
+- 它会自动挂载到**最近一次声明的 `[[target_func.rules]]` 元素**下；空行、注释不会改变归属。
+- 连续多个 `[target_func.rules.passes....]` 子表都会归入同一条规则；只有出现新的 `[[target_func.rules]]` 后，后续子表才会挂载到新规则。
+- 为便于阅读，建议把子表紧邻放在所属的 `[[target_func.rules]]` 之后、下一条 `[[target_func.rules]]` 之前。
+- 在第一条 `[[target_func.rules]]` 之前出现 `[target_func.rules.passes....]` 会导致 TOML 解析失败。
+- 同一条规则内不要同时使用内联 `passes = { ... }` 和 `[target_func.rules.passes....]` 子表：TOML 禁止向已定义的内联表追加子表，会解析失败；任选一种写法即可。
+- `exclude = true` 的规则仍会解析并校验其 `passes` 配置，但专有配置值不会生效（该规则只负责排除）；排除规则使用空表即可，例如 `passes = { BasicBlockSplit = {} }`。
 
 | 字段 | 类型 | 默认值 | 说明 |
 |---|---|---|---|
 | `func` | 可选字符串 | 无 | 目标函数 / 符号名；不填则匹配 `path` 下所有函数 |
 | `path` | 字符串或数组 | `[]` | 模块 / 命名空间 / 类型路径段列表 |
-| `passes` | 字符串或数组 | `[]` | 生效 Pass 名（别名 `pass`）；为空表示全部 Pass 通配 |
+| `passes` | Pass 名 → 专有配置表 | `{}` | 生效 Pass 及其覆盖配置（别名 `pass`）；为空表示全部 Pass 通配 |
 | `exclude` | `bool` | `false` | 排除规则；命中后优先于启用规则 |
 | `scope` | 字符串 | `"any"` | `any` / `import`（别名 `imports`、`external`）/ `definition`（别名 `declaration`、`def`、`defined`） |
-| `level` | 可选整数 | 无 | 覆盖 Pass 等级，有效范围 `0..=3`，大于 3 在 `finalize()` 中截断为 3 |
+
+`passes` 的键与各 Pass 的 `PASS_NAME` **逐字符精确匹配**，当前仅支持以下键：
+
+| Pass 键 | 专有覆盖字段 |
+|---|---|
+| `resolve_declare` | `level: Option<u8>`：覆盖规则等级 `0..=3`，越界在 `finalize()` 中截断为 `3`；未设置时回退 `[resolve_declare].other_level` |
+| `BasicBlockSplit` | 见下方规则覆盖字段表；空表 `{}` 表示显式启用但完全继承 `[basic_block_split]` |
+
+`BasicBlockSplit` 规则可覆盖字段（未设置字段继承全局 `[basic_block_split]`）：
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `max_total_blocks` | `Option<usize>` | 匹配函数的块数上限 |
+| `min_block_insts` | `Option<usize>` | 候选基本块最小指令数 |
+| `min_segment_insts` | `Option<usize>` | 每个子段最小指令数；`0` 修正为 `1` |
+| `max_splits_per_block` | `Option<usize>` | 单块最大切分数；`0` 修正为 `1` |
+| `max_added_blocks` | `Option<usize>` | 单函数新增块预算 |
+| `bogus_min` | `Option<usize>` | 垃圾块最小数量；`0` 修正为 `1` |
+| `bogus_max` | `Option<usize>` | 垃圾块最大数量；小于有效 `bogus_min` 时修正为 `bogus_min` |
+| `pred_level` | `Option<"fast" / "medium" / "heavy" / "mixed">` | 不透明谓词强度层级 |
+
+`[basic_block_split]` 的 `enabled`、`other_pct` 和 `mandatory_blocks` 是 Pass 级/未命中规则时的全局字段，不能写入 `BasicBlockSplit` 规则表。
 
 匹配与决策语义：
 
-- `passes` 中的 Pass 名与各 Pass 的 `PASS_NAME` **逐字符精确匹配**；现有 Pass 的取值见 [passes/README.md](passes/README.md)；
+- `passes` 中的 Pass 名与各 Pass 的 `PASS_NAME` **逐字符精确匹配**；未知 Pass 键会在解析阶段报错；
 - `exclude = true` 的排除规则优先级高于启用规则；
 - 否则取第一条命中的启用规则；显式指定给其他 Pass 的符号会让当前 Pass 跳过；
-- 未命中任何规则时返回 `Abstain`，交由 Pass 自身的 `prob_pct` / `other_pct` 概率参数决定；
-- `func` 与 `path` 均为空的规则会在 `finalize()` 中被忽略；`level > 3` 会告警并截断。
+- 同一规则中可同时列出多个 Pass，各 Pass 只读取自己的专有配置；
+- 未命中任何规则时返回 `Abstain`，交由 Pass 自身的 `other_pct` 概率参数决定；
+- `func` 与 `path` 均为空的规则会在 `finalize()` 中被忽略；Pass 专有配置按各自规则在 `finalize()` 中校验与截断。
 
 ## 配置编写规范（贡献者）
 

@@ -23,7 +23,7 @@ fn run() {
 
         [basic_block_split]
         enabled = true
-        prob_pct = 100
+        other_pct = 100
         pred_level = "mixed"
     "#;
 
