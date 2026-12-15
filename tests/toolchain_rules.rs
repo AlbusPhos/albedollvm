@@ -7,6 +7,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 // tests/toolchain_rules.rs
+
 //
 // 场景：工具链规则表、rustup 输出解析与候选排序的纯逻辑验证，不依赖本机
 // 实际安装的 rustup 工具链。

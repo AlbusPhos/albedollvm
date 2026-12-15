@@ -7,6 +7,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 // tests/passes/resolve_declare/test_ir_math_intrinsic.rs
+
 //
 // 场景：`llvm.*` 数学内建调用提升为普通 libm 声明后，必须走跳板路径。
 //

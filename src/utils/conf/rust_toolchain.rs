@@ -5,7 +5,9 @@
 // This Source Code Form is subject to the terms of the Mozilla Public
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
 // src/utils/conf/rust_toolchain.rs
+
 use super::TAG;
 use crate::pwarn;
 use regex::Regex;
@@ -34,18 +36,10 @@ static TARGET_DIR_SEGMENT_REGEX: LazyLock<Regex> = LazyLock::new(|| {
         .expect("内置 TARGET_DIR_SEGMENT_REGEX 正则编译失败")
 });
 
-/// `[rust_toolchain]` 顶层配置
+/// `[rust_toolchain]` 顶层配置。
 ///
-/// 示例：
-/// ```toml
-/// [rust_toolchain]
-/// toolchain = "stable"                # 必须与所启用的 llvm* 特性主版本一致
-///                                     # 需要 stub_mem_builtins 时使用含 rust-src 的 nightly
-/// target = "x86_64-unknown-linux-gnu" # 可选，目标三元组：如 x86_64-unknown-linux-gnu / aarch64-apple-darwin
-/// target_dir = "/var/cache/albedollvm" # 必须是 POSIX、Windows 盘符或 UNC 绝对路径；默认是临时目录下按日期区分的目录
-/// allocator = "talc"                  # 可选，内存分配器（"talc" | "libc" | "std"）：默认 "talc"
-/// talc_heap_size = 4_194_304          # 可选，talc 静态堆大小（字节，亦支持别名 heap_size）：默认 4 MiB
-/// ```
+/// `rs2ir` 使用的工具链、目标与构建目录；字段默认值与约束见各字段注释，
+/// 完整示例见 `ollvm.toml` 与 README。
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct RustToolchainConfig {

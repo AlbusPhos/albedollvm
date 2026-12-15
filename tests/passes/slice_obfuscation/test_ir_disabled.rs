@@ -7,6 +7,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 // tests/passes/slice_obfuscation/test_ir_disabled.rs
+
 //
 // 场景：配置禁用时，常量数组必须保持明文。
 

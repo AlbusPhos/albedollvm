@@ -122,10 +122,6 @@
   - 修正此前「剥离外部 IR `!guid`」的错误做法：ThinLTO 模块依赖该元数据。
 - `stub_mem_builtins` 在模块已定义 `mem*`/`str*` 符号时跳过注入，避免重复定义干扰
   LTO 摘要索引。
-- 解析桩解析失败不再返回 null / 栈残留值：桩内改为发出真实 trap 指令（inline asm，
-  `sideeffect` 不会被宿主优化器折叠），跳板在转发前判空并调用 `llvm.trap`。
-  此前 `panic!` + `#[panic_handler] { loop {} }` 会被优化器折叠成「失败分支并入成功
-  分支」，导致桩缓存并返回栈残留地址，跳板 `jmp *%rax` 直接 SIGSEGV。
 - 修复 `clippy -D warnings` 报告的 `as_chunks`、`Option::map`、自动解引用和可折叠 `if` 问题，
   并将 `rust-version` 明确为 `1.92`（与 `lib-unknown 0.7` 等依赖的 MSRV 一致）。
 - `stub_mem_builtins` 生成的临时 crate 启用 `cold_path` 特性门并允许已稳定的特性门，

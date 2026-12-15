@@ -7,6 +7,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 // src/utils/logger.rs
+
 use core::fmt;
 use log::{Level, LevelFilter, Log, Metadata, Record};
 use std::env;

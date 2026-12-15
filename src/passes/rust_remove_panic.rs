@@ -7,6 +7,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 // src/passes/rust_remove_panic.rs
+
 use std::fmt::Write as _;
 use std::sync::LazyLock;
 use std::{ptr, slice};

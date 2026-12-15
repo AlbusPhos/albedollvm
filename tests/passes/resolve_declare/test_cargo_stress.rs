@@ -6,6 +6,8 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
+// tests/passes/resolve_declare/test_cargo_stress.rs
+
 #[path = "../../common/mod.rs"]
 mod common;
 

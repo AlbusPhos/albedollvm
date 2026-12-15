@@ -6,6 +6,8 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
+// src/passes/mod.rs
+
 pub mod basic_block_split;
 pub mod remove_leak;
 pub mod resolve_declare;

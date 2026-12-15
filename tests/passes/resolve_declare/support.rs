@@ -7,6 +7,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 // tests/passes/resolve_declare/support.rs
+
 //
 // `resolve_declare` 零导入场景共享的构建配置。
 

@@ -7,6 +7,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 // tests/passes/rust_remove_panic/test_cargo_e2e.rs
+
 //
 // 场景：效果验证——触发数组越界 panic，进程必须异常终止且不输出任何
 // panic 格式化文本。

@@ -7,6 +7,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 // tests/passes/resolve_declare/test_cargo_stub_mem_builtins.rs
+
 //
 // 场景：解析桩 mem/str 依赖在本地化后不得残留为未定义动态符号。
 //

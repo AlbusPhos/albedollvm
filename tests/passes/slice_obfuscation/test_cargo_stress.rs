@@ -7,6 +7,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 // tests/passes/slice_obfuscation/test_cargo_stress.rs
+
 //
 // 场景：压测——挂载 `so` 编译并运行公共压测样例，全部检查项必须通过。
 //

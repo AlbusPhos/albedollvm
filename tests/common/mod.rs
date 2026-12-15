@@ -7,6 +7,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 // tests/common/mod.rs
+
 #![allow(dead_code)]
 
 use llvm_pass::LLVM_VERSION_MAJOR;

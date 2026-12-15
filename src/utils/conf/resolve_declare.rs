@@ -5,6 +5,7 @@
 // This Source Code Form is subject to the terms of the Mozilla Public
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
 // src/utils/conf/resolve_declare.rs
 
 //! `[resolve_declare]` 动态导入解析 Pass 的专属配置。
@@ -32,28 +33,10 @@ const fn default_other_pct() -> u8 {
     100
 }
 
-/// `[resolve_declare]` 顶层配置
+/// `[resolve_declare]` 顶层配置。
 ///
-/// 示例：
-/// ```toml
-/// [resolve_declare]
-/// enabled = true
-/// level = 1
-/// other_pct = 100
-///
-/// # 符号选择 / 排除复用 target_func；未命中规则时由本段 other_pct / level 决定
-/// [[target_func.rules]]
-/// func = "VirtualProtect"
-/// pass = ["resolve_declare"]
-/// scope = "import"
-/// level = 3
-///
-/// [[target_func.rules]]
-/// func = "malloc"
-/// pass = ["resolve_declare"]
-/// scope = "import"
-/// exclude = true
-/// ```
+/// 符号选择复用 `target_func`：显式规则优先，未命中时由本段 `other_pct` / `level`
+/// 决定。字段约束见各字段注释，完整示例见 `ollvm.toml` 与 README。
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct ResolveDeclareConfig {

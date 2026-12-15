@@ -6,6 +6,8 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
+// tests/passes/resolve_declare/demo_cargo/src/main.rs
+
 //! `ResolveDeclare` 的效果验证 demo（常规 CRT 链接）：纯 Rust + Tokio 的最小工程，
 //! 用于断言「除 CRT / 链接器符号外的导入全部被消除」。
 //!

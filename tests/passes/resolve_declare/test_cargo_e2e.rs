@@ -7,6 +7,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 // tests/passes/resolve_declare/test_cargo_e2e.rs
+
 //
 // 场景：端到端校验——
 // 1. 运行期正确性：解析桩 / 跳板 ABI 必须保证程序正常运行；

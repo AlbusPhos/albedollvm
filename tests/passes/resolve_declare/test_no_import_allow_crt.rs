@@ -6,6 +6,8 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
+// tests/passes/resolve_declare/test_no_import_allow_crt.rs
+
 //! Linux 零导入能力验证（现实可接受模式）。
 //!
 //! 允许 Pass 真正触及不到的 CRT / 链接器符号

@@ -7,6 +7,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 // tests/passes/remove_leak/test_ir_scrub.rs
+
 //
 // 场景：启用内置规则与自定义规则时，敏感字符串、源码路径必须从 IR 中擦除。
 

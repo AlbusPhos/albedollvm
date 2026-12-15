@@ -7,6 +7,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 // tests/passes/rust_remove_panic/test_ir_exit.rs
+
 //
 // 场景：exit 模式下 panic 函数被改写为带自定义退出码的 `exit` 调用。
 

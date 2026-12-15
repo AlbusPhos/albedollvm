@@ -6,6 +6,8 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
+// tests/passes/resolve_declare/test_no_import_strict_zero.rs
+
 //! Linux 零导入能力验证（极限受限环境）。
 //!
 //! `-nostartfiles` + `demo_cargo_nostartfiles` 的自定义 `_start`，

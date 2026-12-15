@@ -6,6 +6,8 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
+// tests/passes/slice_obfuscation/demo_cargo/src/main.rs
+
 //! `SliceObfuscation` 的效果验证 demo：只包含命中混淆规则的密钥及其运行期解密断言。
 //!
 //! Pass 是否破坏程序语义由公共压测样例 `tests/samples/poj_cargo` 验证。

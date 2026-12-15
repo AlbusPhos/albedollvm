@@ -7,6 +7,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 // tests/passes/resolve_declare/test_ir_weak_constexpr.rs
+
 //
 // 场景：`ptrtoint (ptr @sym to i64)` 常量表达式必须重建为运行期 ptrtoint，
 // 且死 ConstantExpr 引用对应的声明保留、不触发 RAFW。

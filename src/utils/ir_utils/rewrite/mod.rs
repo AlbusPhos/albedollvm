@@ -5,13 +5,12 @@
 // This Source Code Form is subject to the terms of the Mozilla Public
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
 // src/utils/ir_utils/rewrite/mod.rs
-//
-// 各 Pass 共用的 LLVM IR 改写基础工具：
-// - Use 遍历与操作数替换；
-// - ConstantExpr 展开（peel / materialize）；
-// - PHI 前驱可插桩点判定；
-// - MSVC WinEH funclet pad 映射与带 `"funclet"` operand bundle 的调用构建。
+
+//! 各 Pass 共用的 LLVM IR 改写基础工具：
+//! Use 遍历与操作数替换、`ConstantExpr` 展开、PHI 前驱可插桩点判定，
+//! 以及 MSVC WinEH funclet pad 映射与带 `"funclet"` operand bundle 的调用构建。
 
 use std::ffi::{CStr, c_char, c_uint};
 

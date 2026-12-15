@@ -7,6 +7,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 // tests/passes/slice_obfuscation/test_ir_full_sampling.rs
+
 //
 // 场景：`other_pct = 100` 全量抽样时，所有候选常量数组都必须被混淆。
 

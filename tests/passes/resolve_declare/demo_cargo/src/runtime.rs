@@ -6,6 +6,8 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
+// tests/passes/resolve_declare/demo_cargo/src/runtime.rs
+
 //! `ResolveDeclare` 两个 demo 共用的运行期自检。
 //!
 //! 堆分配、格式化输出、阻塞线程、定时器与 Tokio 事件循环都依赖被动态解析的 libc

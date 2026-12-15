@@ -7,6 +7,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 // tests/passes/resolve_declare/test_ir_disabled.rs
+
 //
 // 场景：配置禁用时，所有外部声明必须保持原样。
 

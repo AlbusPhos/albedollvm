@@ -7,6 +7,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 // tests/passes/slice_obfuscation/test_cargo_e2e.rs
+
 //
 // 场景：效果验证——命中规则的密钥必须从二进制中彻底消失，且运行期解密
 // 结果正确。

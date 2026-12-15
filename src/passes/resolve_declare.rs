@@ -5,6 +5,7 @@
 // This Source Code Form is subject to the terms of the Mozilla Public
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
 // src/passes/resolve_declare.rs
 
 use std::ffi::{CStr, c_char, c_uint};
@@ -626,7 +627,6 @@ struct FallbackOutcome {
 
 /// 用块顶解析调用作为运行期叶子，重建所有“经 ConstantExpr 间接引用目标”的
 /// 指令操作数。
-#[allow(clippy::too_many_arguments)]
 unsafe fn rewrite_const_expr_uses_with_resolver(
     ctx_ref: LLVMContextRef,
     decl_ref: LLVMValueRef,
@@ -718,6 +718,7 @@ unsafe fn rewrite_const_expr_uses_with_resolver(
 
 /// 全局外部变量 / 变参函数 / 弱符号函数等无法原地转换为跳板的目标，
 /// 沿用 ConstantExpr 展开 + 块顶解析调用 + 操作数替换的兜底路径。
+// 参数均为该兜底路径的独立上下文，拆结构体反而增加调用点噪声。
 #[allow(clippy::too_many_arguments)]
 unsafe fn rewrite_decl_uses_instruction_level(
     ctx_ref: LLVMContextRef,

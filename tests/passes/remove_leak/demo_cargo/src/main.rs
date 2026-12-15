@@ -6,6 +6,8 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
+// tests/passes/remove_leak/demo_cargo/src/main.rs
+
 //! `RemoveLeak` 的效果验证 demo：只包含敏感字符串 / 源码路径擦除断言。
 //!
 //! Pass 是否破坏程序语义由公共压测样例 `tests/samples/poj_cargo` 验证。

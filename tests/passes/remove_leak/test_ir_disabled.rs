@@ -7,6 +7,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 // tests/passes/remove_leak/test_ir_disabled.rs
+
 //
 // 场景：配置禁用时，Pass 必须跳过且不改写任何常量。
 

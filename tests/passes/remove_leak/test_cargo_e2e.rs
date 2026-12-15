@@ -7,6 +7,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 // tests/passes/remove_leak/test_cargo_e2e.rs
+
 //
 // 场景：效果验证——敏感字符串与源码路径必须从二进制中擦除。
 

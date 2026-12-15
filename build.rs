@@ -7,6 +7,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 // build.rs
+
 //
 // 将 assets/symbols/*.symbols 压缩到 OUT_DIR，供 include_bytes! 嵌入。
 // 源资产保持纯文本，方便 review 和 `cargo xtask symbols check` 校验。

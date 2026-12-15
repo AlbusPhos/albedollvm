@@ -6,6 +6,8 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
+// tests/passes/resolve_declare/demo_cargo_nostartfiles/src/main.rs
+
 //! `ResolveDeclare` 严格零导入 demo：配合 `-nostartfiles` 提供自定义 `_start`。
 //!
 //! 该 crate 不定义 `zero-import-start` feature，入口始终存在；

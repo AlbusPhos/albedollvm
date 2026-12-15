@@ -7,6 +7,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 // src/utils/conf/default_rules/resolve_declare_whitelist.rs
+
 //
 // 白名单数据位于 `assets/symbols/*.symbols`，由 `cargo xtask symbols fetch`
 // 生成/更新，CI 在 `.github/workflows/symbols.yml` 中定期提交。**不要手工编辑资产**。

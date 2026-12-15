@@ -7,6 +7,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 // tests/passes/rust_remove_panic/test_ir_trap.rs
+
 //
 // 场景：trap 模式下 panic 函数被改写为 `llvm.trap`，保留 operand bundle，
 // 且空壳函数被 GlobalDCE 清理。
