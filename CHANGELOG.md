@@ -18,9 +18,22 @@
   思想，把长基本块随机切分并以不透明谓词守卫切分边，假分支插入填有克隆纯
   指令的垃圾块。不透明谓词不再手写 IR 恒等式，改由 `rs2ir` 在 Pass 期编译
   `lib-unknown-opaque` 生成的 10 个谓词桩（fast/medium/heavy 三层）并链接进
-  宿主模块（进程内 `OnceLock` 缓存、无切分时不付编译成本）；选函数复用
+  宿主模块（进程内 `LazyLock` 缓存、无切分时不付编译成本）；选函数复用
   `target_func`（显式规则强制/排除，未命中走 `prob_pct` 抽样），强度与预算
   由 `[basic_block_split]` 配置段控制。
+- 新增 Linux → Windows 交叉编译 Cargo e2e 测试：每个 Pass 提供
+  `test_cargo_cross_linux_x86_64-pc-windows-gnu.rs`，以
+  `x86_64-pc-windows-gnu` 构建 PE 产物并在 Wine 中运行验证；测试 harness
+  对非 Windows 宿主上的 `.exe` 自动调用 Wine，并向 `rs2ir` 注入与构建一致
+  的 `OLLVM_TEST_TARGET`；`rs2ir` 在目标标准库未安装时自动改用
+  `-Z build-std` 编译运行期桩；CI Linux 任务安装 `wine` / `wine64` 与
+  `gcc-mingw-w64-x86-64`。
+- 新增 macOS → Windows 交叉编译 Cargo 测试：每个 Pass 提供
+  `test_cargo_cross_macos_x86_64-pc-windows-gnu.rs`，以
+  `x86_64-pc-windows-gnu` 构建 PE 后通过 Wine 运行，并叠加 PE 静态效果校验
+  （明文擦除、PE 导入表差分、panic 文本移除、BBS `ghost_state` 链接）。
+  Homebrew 的 `wine-stable` cask 因 Gatekeeper 校验失败已禁用，CI macOS 任务
+  安装 Rosetta 2 与 Gcenx Wine 11.23（含 GStreamer）。
 - `rs2ir` 内部编译入口抽出 `compile_ir_unit(fns, extra_deps)` 支持按单元追加
   临时工程依赖（锁缓存标签隔离），`to_ir` 签名与既有行为不变。
 
@@ -51,9 +64,9 @@
   `thread-local-symbols`；不再依赖 libc-database。生成时恢复
   `deny-exact.txt` / `deny-prefixes.txt` 剔除规则，并修正 Mach-O 前导 `_` 与
   COFF 32 位修饰名的匹配问题。
-- 将 IR 链接、IR 改写与 Rust→IR 编译工具收敛到 `utils::ir_utils`：`link`、
-  `rewrite`、`rs2ir` 子模块保持私有，跨 Pass API 从模块根统一导出；同时删除
-  未使用的 `utils/predicates.rs`。
+- 将 IR 链接、IR 改写、Rust→IR 编译与 Pass 专用桩源码模板收敛到
+  `utils::ir_utils`：`link`、`rewrite`、`rs2ir`、`stubs` 与 `llvm_raw` 子模块保持
+  私有，跨 Pass API 从模块根统一导出；同时删除未使用的 `utils/predicates.rs`。
 - `resolve_declare` 解析桩统一采用 `lib-unknown-sys` 的 auto-open 语义：未命中已加载
   模块时仅扫描系统库目录并按需加载，移除 8 次忙重试、ELF/Mach-O 的冗余 ABI 候选
   （COFF x86 仍保留修饰名回退），普通构建不再需要仅为 `pow` 保留 `-lm`；`resolve`
@@ -65,17 +78,18 @@
   状态排序，并用 `rustc -vV` 最终校验；`OLLVM_TEST_TOOLCHAIN` 仍是最高优先级，
   但会校验 LLVM 主版本，未安装与版本不匹配分别给出明确错误。新增
   `tests/toolchain_rules.rs` 覆盖解析与排序逻辑。
-- **BREAKING**：`resolve_declare` 移除 8 个配置字段且不做兼容处理：
-  `resolve_functions` / `resolve_data` / `resolve_delay_load` / `try_abi_candidates` /
-  `resolve_plain_c` / `resolve_mangled_imports` / `resolve_dso_local` /
-  `resolve_hidden_visibility`。函数与全局数据声明一律处理；`dso_local`、`hidden`/`protected`
-  与延迟加载槽固定跳过；ABI 回退仅保留 32 位 COFF 修饰名。抽样（`other_pct`）、`target_func`
-  规则、`enable_builtins`、`stub_mem_builtins` 与 `resolve_math_intrinsics` 保持不变。
-- **BREAKING**：`resolve_declare` 新增「系统库白名单」作为符号选择的**最后一道闸门**
-  （在内置保留表、`target_func` 规则、`other_pct` 抽样与形态过滤之后）。只有
-  resolver 系统目录中可解析的导出会被改写为
-  动态解析；仅存在于静态归档、自定义库、TLS 或 Mangled 声明中的符号保持原导入
-  （若 `ZSTD_*` / `BZ2_*` / `sqlite3_*` 等已作为系统共享库安装，则可被解析）。
+- **BREAKING**：`resolve_declare` 移除 9 个配置字段且不做兼容处理：
+  `enable_builtins` / `resolve_functions` / `resolve_data` / `resolve_delay_load` /
+  `try_abi_candidates` / `resolve_plain_c` / `resolve_mangled_imports` /
+  `resolve_dso_local` / `resolve_hidden_visibility`。函数与全局数据声明一律处理；
+  `dso_local`、`hidden`/`protected` 与延迟加载槽固定跳过；ABI 回退仅保留 32 位
+  COFF 修饰名。抽样（`other_pct`）、`target_func` 规则、`stub_mem_builtins` 与
+  `resolve_math_intrinsics` 保持不变。
+- **BREAKING**：`resolve_declare` 新增「系统库白名单」作为符号选择的**入口闸门**
+  （在 `target_func` 规则、`other_pct` 抽样与 `dso_local` / 可见性过滤之前），
+  避免非白名单 mangled 声明触发全模块 SlotTracker。只有 resolver 系统目录中可解析的
+  导出会被改写为动态解析；仅存在于静态归档、自定义库、TLS 或 Mangled 声明中的符号
+  保持原导入（若 `ZSTD_*` / `BZ2_*` / `sqlite3_*` 等已作为系统共享库安装，则可被解析）。
   白名单按目标平台分区（ELF / Mach-O / COFF），数据位于
   `assets/symbols/*.symbols`，由 `cargo xtask symbols fetch` 生成，生成时按
   `deny-exact.txt` / `deny-prefixes.txt` 剔除链接单元 / CRT 提供的符号。
@@ -160,19 +174,21 @@
   `rs2ir` 生成的 IR 与插件 LLVM 主版本一致。
 - `[resolve_declare] stub_mem_builtins`（默认 `false`）：直接转发工具链
   `rust-src` 中的原生 `compiler_builtins::mem` 实现，编译为 IR 后以 hidden weak
-  定义注入每个 CGU，使解析桩自身依赖的 `bcmp` / `strlen` / `memcpy` / `memmove` /
-  `memset` 全部本地化。实测在不启用 `-Z build-std-features` 时，解析桩自身依赖的
-  这些符号也会从导入表消失（压测样例上的 `stub_mem_builtins` 用例断言
+  定义注入每个 CGU（Windows 目标暂不启用），使解析桩自身依赖的 `bcmp` / `strlen` /
+  `memcpy` / `memmove` / `memset` 全部本地化。实测在不启用 `-Z build-std-features` 时，
+  解析桩自身依赖的这些符号也会从导入表消失（压测样例上的 `stub_mem_builtins` 用例断言
   `bcmp` / `strlen` / `memcpy` / `memmove` / `memset` 不再作为未定义动态符号
   出现）。要求 nightly + `rust-src`；
   mem IR 在 `target_cache` 下按工具链/目标做磁盘缓存，跨 rustc 进程复用。
 - `[resolve_declare] resolve_math_intrinsics`（默认 `false`）：把 `llvm.pow.*` /
   `llvm.exp.*` / `llvm.log.*` / `llvm.sin.*` / `llvm.cos.*` / `llvm.tan.*` 提升为
   普通 libm 声明并生成动态解析跳板，消除后端合法化阶段产生的 `pow` 等未定义符号。
-  启用时需用 `-Wl,--no-as-needed -lm` 保留已载入的 libm。
+  解析桩默认启用 `sys-auto-open`，普通构建无需额外保留 `-lm`；仅 `-nostartfiles`
+  极限场景需要通过 `-lm` 建立 libm → libc 依赖链（见 `docs/zero-import.md`）。
 - 零导入 Linux PoC 文档：`compiler-builtins-mem` + `resolve_math_intrinsics` +
   `-nostartfiles` + 自定义 `_start` 可让 std/Tokio 二进制达到 `nm -D` 空输出。
-- 新增 `tests/passes/resolve_declare/test_cargo_no_import.rs`：
+- 新增 `tests/passes/resolve_declare/test_no_import_allow_crt.rs` 与
+  `test_no_import_strict_zero.rs`：
   - `allow_crt`：允许 Pass 触及不到的 CRT 符号，验证其余导入全部消除；
   - `strict_zero`：`-nostartfiles` + 自定义 naked `_start`，验证 `nm -D`
     未定义动态符号严格为空。两个用例均校验 demo 的运行期自检，

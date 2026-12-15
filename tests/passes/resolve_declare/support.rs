@@ -26,7 +26,6 @@ pub const ZERO_IMPORT_TOML: &str = r#"
     enabled = true
     level = 0
     other_pct = 100
-    enable_builtins = false
     stub_mem_builtins = true
     resolve_math_intrinsics = true
 "#;

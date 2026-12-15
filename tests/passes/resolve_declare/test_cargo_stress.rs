@@ -22,7 +22,6 @@ fn run() {
         enabled = true
         level = 0
         other_pct = 100
-        enable_builtins = false
     "#;
 
     let bin_path = common::build_stress_sample(common::StressOptions {

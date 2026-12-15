@@ -23,6 +23,7 @@ LLVM 主版本通过互斥 Cargo 特性选择（必须且只能启用一个）�
 - `rs2ir`（`stub_mem_builtins`、不透明谓词桩）与全部 Cargo 端到端测试需要匹配工具链安装 `rust-src`；缺组件时测试会提前失败并提示 `rustup component add rust-src`。纯 IR 测试不依赖匹配工具链与 `rust-src`。
 - 工具链探测：`OLLVM_TEST_TOOLCHAIN` 优先级最高并校验 LLVM 主版本；未设置时由 `tests/common/toolchain.rs` 自动探测。
 - 平台限制：macOS **不要**设全局 `DYLD_LIBRARY_PATH`（`build.rs` 已写 LLVM rpath，避免干扰宿主 rustc）；Windows 插件以 `llvm21-link` 静态链接形成 LLVM 双实例，加载型测试（`opt` IR、Cargo e2e）不可行，仅可跑 `--lib`，完整测试请在 WSL2 中进行。
+- Linux → Windows 交叉编译运行测试依赖 `wine` / `wine64` 与 MinGW-w64 链接器 `x86_64-w64-mingw32-gcc`（Debian / Ubuntu：`sudo apt-get install -y wine wine64 gcc-mingw-w64-x86-64`）；macOS → Windows 交叉编译测试依赖 Homebrew `mingw-w64` 与 Gcenx 提供的 x86_64 Wine（Homebrew 的 `wine-stable` cask 自 2026-09-01 起因 Gatekeeper 校验失败被禁用，`--no-quarantine` 已移除），Apple Silicon 还需 Rosetta 2。两类用例的目标三元组均为 `x86_64-pc-windows-gnu`，非对应平台通过文件级 `#![cfg(...)]` 跳过；CI Linux 任务安装 Wine / MinGW-w64，macOS 任务安装 `mingw-w64`、Rosetta 2 与 Gcenx Wine。
 
 本地分级验证（改动越靠近 Pass 本体或共享 `ir_utils`，验证层级越高）：
 
@@ -81,6 +82,8 @@ tests/passes/<pass>/
 ├── test_ir_disabled.rs      # 必选：禁用时跳过且 IR 保持不变
 ├── test_ir_<scenario>.rs    # IR 级场景测试
 ├── test_cargo_e2e.rs        # 必选：demo_cargo 编译 + 运行期自检通过
+├── test_cargo_cross_linux_x86_64-pc-windows-gnu.rs  # 可选：Linux 交叉编译 Windows + Wine 运行
+├── test_cargo_cross_macos_x86_64-pc-windows-gnu.rs  # 可选：macOS 交叉编译 Windows + Wine 运行
 ├── test_cargo_stress.rs     # 必选：poj_cargo 在 gate profile 下全部检查项通过
 └── support.rs               # 可选：多个用例共享构建配置时使用
 ```
@@ -118,6 +121,7 @@ path = "tests/passes/slice_obfuscation/test_cargo_e2e.rs"
 |---|---|---|
 | IR 级 | `demo_llvm_ir/` + `test_ir_*.rs` | 验证 IR 变换形态、跳过条件、配置开关 |
 | Cargo 效果 | `demo_cargo/` + `test_cargo_e2e.rs` | 验证编译期与运行期可见效果（擦除/解密、panic 终止、导入表收敛等） |
+| 交叉编译 | `demo_cargo/` + `test_cargo_cross_{linux,macos}_x86_64-pc-windows-gnu.rs` | 验证 Linux / macOS → Windows（`x86_64-pc-windows-gnu`）交叉编译，并通过 Wine 运行与 PE 静态校验 |
 | 语义压测 | `tests/samples/poj_cargo` + `test_cargo_stress.rs` | 验证不破坏程序语义（控制流与 PHI、并发与 TLS、原子操作、FFI、内联汇编、SIMD、unwind、正则与压缩、本地 HTTP 服务） |
 
 - `poj_cargo` 使用 `gate` profile（`opt-level = 3` + fat LTO + 单 CGU + `panic = "unwind"`）；默认开启 `panic-probes`，剥离 panic 机制的 Pass（如 `rust_remove_panic`）压测时须通过 `--no-default-features` 关闭。

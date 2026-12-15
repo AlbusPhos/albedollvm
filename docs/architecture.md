@@ -7,7 +7,7 @@
 - `src/utils/conf/`：TOML 配置模型与 `CONFIG` 单例（`LazyLock`）；各模块提供手写 `Default` 与 `finalize()`；`default_rules/` 负责符号白名单懒解压与二分查询。
 - `src/utils/ir_utils/`：Pass 共享 IR 基础设施：`link.rs`（跨模块链接与 GUID）、`llvm_raw.rs`（raw LLVM 资源 RAII 封装）、`rewrite/`（指令 / 常量 / PHI / EH 改写原语）、`rs2ir/`（临时 Cargo 工程、分配器策略、缓存与 Rust → LLVM IR 编译）、`stubs/`（Pass 专用运行期桩源码模板：混淆/解析/谓词）。
 - `build.rs`：构建期校验并 LZ4 压缩 `assets/symbols/*.symbols` 到 `OUT_DIR`，供插件通过 `include_bytes!` 嵌入。
-- `tests/`：IR 级、Cargo e2e、公共压测样例 `samples/poj_cargo` 与 harness。
+- `tests/`：IR 级、Cargo e2e、Linux / macOS → Windows 交叉编译测试（均通过 Wine 运行并做 PE 静态校验）、公共压测样例 `samples/poj_cargo` 与 harness。
 - `xtask/`：符号白名单抓取 / 校验与 CI 定向测试规划工具。
 
 Pass 运行期处理流程：
@@ -111,6 +111,8 @@ rustc -Z llvm-plugins=... -C passes=<pass>
 │       │   ├── test_ir_max_blocks_skip.rs
 │       │   ├── test_ir_predicates_survive_optimize.rs
 │       │   ├── test_cargo_e2e.rs
+│       │   ├── test_cargo_cross_linux_x86_64-pc-windows-gnu.rs
+│       │   ├── test_cargo_cross_macos_x86_64-pc-windows-gnu.rs
 │       │   └── test_cargo_stress.rs
 │       ├── remove_leak
 │       │   ├── demo_cargo            # 敏感字符串擦除效果验证
@@ -118,6 +120,8 @@ rustc -Z llvm-plugins=... -C passes=<pass>
 │       │   ├── test_ir_scrub.rs
 │       │   ├── test_ir_disabled.rs
 │       │   ├── test_cargo_e2e.rs
+│       │   ├── test_cargo_cross_linux_x86_64-pc-windows-gnu.rs
+│       │   ├── test_cargo_cross_macos_x86_64-pc-windows-gnu.rs
 │       │   └── test_cargo_stress.rs
 │       ├── resolve_declare
 │       │   ├── demo_cargo            # 导入表收敛效果验证（纯 Rust + Tokio）
@@ -129,6 +133,8 @@ rustc -Z llvm-plugins=... -C passes=<pass>
 │       │   ├── test_ir_math_intrinsic.rs
 │       │   ├── test_ir_disabled.rs
 │       │   ├── test_cargo_e2e.rs
+│       │   ├── test_cargo_cross_linux_x86_64-pc-windows-gnu.rs
+│       │   ├── test_cargo_cross_macos_x86_64-pc-windows-gnu.rs
 │       │   ├── test_cargo_stub_mem_builtins.rs
 │       │   ├── test_no_import_allow_crt.rs
 │       │   └── test_no_import_strict_zero.rs
@@ -138,6 +144,8 @@ rustc -Z llvm-plugins=... -C passes=<pass>
 │       │   ├── test_ir_trap.rs
 │       │   ├── test_ir_exit.rs
 │       │   ├── test_cargo_e2e.rs
+│       │   ├── test_cargo_cross_linux_x86_64-pc-windows-gnu.rs
+│       │   ├── test_cargo_cross_macos_x86_64-pc-windows-gnu.rs
 │       │   └── test_cargo_stress.rs
 │       └── slice_obfuscation
 │           ├── demo_cargo            # 运行期解密效果验证
@@ -146,6 +154,8 @@ rustc -Z llvm-plugins=... -C passes=<pass>
 │           ├── test_ir_full_sampling.rs
 │           ├── test_ir_disabled.rs
 │           ├── test_cargo_e2e.rs
+│           ├── test_cargo_cross_linux_x86_64-pc-windows-gnu.rs
+│           ├── test_cargo_cross_macos_x86_64-pc-windows-gnu.rs
 │           └── test_cargo_stress.rs
 └── xtask
     ├── Cargo.toml

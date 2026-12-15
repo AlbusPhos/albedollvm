@@ -80,6 +80,9 @@ pub fn cargo_demo(pass: &str) -> PathBuf {
     pass_dir(pass).join("demo_cargo")
 }
 
+/// Linux 交叉编译 Windows 测试使用的目标三元组。
+pub const WINDOWS_GNU_TARGET: &str = "x86_64-pc-windows-gnu";
+
 /// 各 Pass 共用的独立压测样例工程（`tests/samples/poj_cargo`）。
 pub fn stress_sample() -> PathBuf {
     manifest_dir().join("tests/samples/poj_cargo")
@@ -233,6 +236,17 @@ pub fn build_demo_atest(
     passes: &str,
     custom_toml: Option<&str>,
 ) -> PathBuf {
+    build_demo_atest_for_target(pass, suite_tag, passes, custom_toml, None)
+}
+
+/// 与 [`build_demo_atest`] 相同，但显式指定目标三元组（用于交叉编译测试）。
+pub fn build_demo_atest_for_target(
+    pass: &str,
+    suite_tag: &str,
+    passes: &str,
+    custom_toml: Option<&str>,
+    target: Option<&str>,
+) -> PathBuf {
     build_demo_atest_with(CargoBuildOptions {
         project_dir: cargo_demo(pass),
         package: "atest",
@@ -240,7 +254,7 @@ pub fn build_demo_atest(
         suite_tag,
         passes,
         custom_toml,
-        target: None,
+        target,
         extra_rustflags: "",
         cargo_features: &[],
         no_default_features: false,
@@ -389,6 +403,8 @@ pub fn build_cargo_project(opts: CargoBuildOptions<'_>) -> PathBuf {
         .current_dir(&project_dir)
         .env_remove("RUSTC_WRAPPER")
         .env("RUSTC_BOOTSTRAP", "1")
+        // 让 rs2ir 编译运行期桩时使用与本次 Cargo 构建一致的目标三元组。
+        .env("OLLVM_TEST_TARGET", &target)
         .env("OLLVM_CONFIG", &cfg_path)
         .env("OLLVM_LOG_LEVEL", "INFO")
         .env("OLLVM_LOG_COLOR", "always")
@@ -429,11 +445,49 @@ pub fn build_cargo_project(opts: CargoBuildOptions<'_>) -> PathBuf {
     bin_path
 }
 
+fn is_windows_exe(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+}
+
+/// 非 Windows 宿主运行 PE 产物所需的 Wine 程序（`wine` 或 `wine64`）。
+fn wine_program() -> &'static str {
+    static WINE: LazyLock<&'static str> = LazyLock::new(|| {
+        for program in ["wine", "wine64", "wine64-stable"] {
+            let available = Command::new(program)
+                .arg("--version")
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|status| status.success());
+            if available {
+                return program;
+            }
+        }
+        panic!(
+            "运行 Windows 交叉编译测试需要安装 Wine：Linux 可安装 wine/wine64；\
+             macOS 请使用 Gcenx Wine 构建（Homebrew wine-stable cask 已被禁用）"
+        );
+    });
+    *WINE
+}
+
 /// 运行一个已构建的测试二进制，超过 `timeout` 则强制终止并返回 `Err`。
 ///
+/// 在非 Windows 宿主上遇到 `.exe` 时自动通过 Wine 运行；
 /// stdout / stderr 分别由独立线程排空，避免输出填满管道导致子进程阻塞。
 fn run_binary_with_timeout(bin: &Path, args: &[&str], timeout: Duration) -> Result<Output, String> {
-    let mut child = Command::new(bin)
+    let mut command = if !cfg!(windows) && is_windows_exe(bin) {
+        let mut cmd = Command::new(wine_program());
+        cmd.arg(bin);
+        cmd.env("WINEDEBUG", "-all");
+        cmd.env("WINEDLLOVERRIDES", "winedbg.exe=d;mscoree,mshtml=");
+        cmd
+    } else {
+        Command::new(bin)
+    };
+    let mut child = command
         .args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

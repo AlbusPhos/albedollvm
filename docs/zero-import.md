@@ -72,4 +72,4 @@ cargo +nightly build -Z build-std=std,panic_abort,core,alloc \
 - 普通启动流程中 `pow` 由解析桩按需从系统库目录加载，不需要显式保留 `NEEDED libm.so.6`；`-nostartfiles` 极限模式由于没有普通 libc 动态引用，加载器可能不建立 libc 映射，而 auto-open 出于安全原因不会自动加载 libc，因此示例通过 `-lm` 形成 `libm → libc` 依赖链。
 - 自动加载会执行目标系统库的构造器 / `DllMain`；若部署要求严格“不改变模块集合”，应评估解析桩的 auto-open 行为。
 - 自定义 `_start` 绕过了 libc 启动流程，对依赖 `__environ` / `__libc_start_main` 初始化副作用的 std API 需逐项验证。
-- 符号白名单是最后一道闸门，只放行系统库白名单内的导出；详见 [passes/resolve_declare.md](passes/resolve_declare.md) 与 [assets/symbols/README.md](../assets/symbols/README.md)。
+- 符号白名单是符号选择的入口闸门，只有系统库白名单内的导出会进入后续规则 / 抽样；详见 [passes/resolve_declare.md](passes/resolve_declare.md) 与 [assets/symbols/README.md](../assets/symbols/README.md)。

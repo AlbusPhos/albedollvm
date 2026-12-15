@@ -8,12 +8,13 @@ tests/passes/<pass>/test_<layer>_<scenario>.rs
 
 Cargo 目标名统一为 `<pass>_<layer>_<scenario>`；场景配置就近内联，公共 harness 位于 `tests/common/mod.rs`。规范性要求（测试命名、必选文件、`[[test]]` 注册、日志契约等）见 [CONTRIBUTING.md](../CONTRIBUTING.md)。
 
-## 三层测试
+## 测试分层
 
 | 测试层 | 存放位置 | 核心职责 | 触发时机 |
 |---|---|---|---|
 | IR 级 | `tests/passes/<pass>/demo_llvm_ir/` + `test_ir_*.rs` | 验证 IR 变换形态、跳过条件、配置开关；通过 `opt-<LLVM_VERSION_MAJOR>`（如 `opt-23`）加载插件运行指定 Pass | 每次改动 IR 生成或改写逻辑 |
 | Cargo 效果 | `demo_cargo/` + `test_cargo_e2e.rs` | 验证编译期与运行期可见效果（字符串擦除、运行期解密、panic 终止、导入表收敛、零导入等） | 每次改动用户可见功能 |
+| 交叉编译 | `demo_cargo/` + `test_cargo_cross_{linux,macos}_x86_64-pc-windows-gnu.rs` | 以 `x86_64-pc-windows-gnu` 交叉编译每个 Pass 的 demo，在 Linux / macOS 上通过 Wine 运行验证效果与运行期正确性，并做 PE 静态校验 | 改动 Cargo 构建、目标平台相关代码或 Pass 行为时 |
 | 语义压测 | `tests/samples/poj_cargo` + `test_cargo_stress.rs` | 验证**不破坏程序语义**：控制流与 PHI、并发与 TLS、原子操作、FFI 与 C++ 桥接、内联汇编、SIMD、unwind、正则与压缩、本地 HTTP 服务 | 每次改动 Pass 本体或共享 `ir_utils` |
 
 - `demo_cargo` 是各 Pass 独立的最小 Cargo 工程，使用与所选 LLVM 版本匹配的 Rust 工具链（自动探测，可用 `OLLVM_TEST_TOOLCHAIN` 覆盖）+ `-Z build-std` 编译。
@@ -28,6 +29,25 @@ Cargo 目标名统一为 `<pass>_<layer>_<scenario>`；场景配置就近内联�
 - `strict_zero`：`-nostartfiles` + `demo_cargo_nostartfiles` 的自定义 naked `_start`，验证 `nm -D` 未定义动态符号严格为空，用于评估 shellcode / 极限受限环境。
 
 这两个用例必须跑在纯 Rust 的最小 demo 上：压测样例链接了 C/C++ 目标文件（`zstd-sys`、cxx 桥接），其中的 libc 调用不经过 rustc，Pass 无法触及。
+
+## Linux / macOS → Windows 交叉编译测试
+
+每个 Pass 目录均提供两个目标为 `x86_64-pc-windows-gnu` 的交叉编译用例：
+
+- `test_cargo_cross_linux_x86_64-pc-windows-gnu.rs`（Cargo 目标名 `<pass>_cargo_cross_linux_x86_64_pc_windows_gnu`）：`#![cfg(target_os = "linux")]` 门控；构建 PE 后由 harness 自动通过 `wine` / `wine64` 运行，验证效果与运行期正确性。
+- `test_cargo_cross_macos_x86_64-pc-windows-gnu.rs`（Cargo 目标名 `<pass>_cargo_cross_macos_x86_64_pc_windows_gnu`）：`#![cfg(target_os = "macos")]` 门控；构建 PE 后同样由 harness 调用 Wine 运行，并保留 PE 静态效果断言。
+- harness 为非 Windows 宿主上的 `.exe` 自动选择 Wine；测试配置中的 `[rust_toolchain] target` 与构建 target 保持一致。
+- 各 Pass 验证内容与对应 `test_cargo_e2e.rs` 对齐：`remove_leak` / `slice_obfuscation` 检查 PE 中明文擦除与运行期解密，`rust_remove_panic` 检查 Wine 下的异常终止与无 panic 文本，`resolve_declare` 检查 PE 导入表差分与运行期 ABI 自检，`basic_block_split` 检查谓词桩链接与完整语义自检。
+- 跨目标运行时，测试 harness 会向 `rs2ir` 注入与本次构建一致的 `OLLVM_TEST_TARGET`；若目标工具链未安装对应目标标准库，`rs2ir` 会自动回退到 `-Z build-std`（`allocator = "std"` 时含 `std`），仅需 `rust-src`。
+- 本机依赖：
+  - Linux：Wine 与 MinGW-w64 交叉链接器，例如 Debian / Ubuntu：
+    `sudo apt-get install -y wine wine64 gcc-mingw-w64-x86-64`；
+  - macOS：Homebrew MinGW-w64（`brew install mingw-w64`）与 Wine。Homebrew 的 `wine-stable` cask 自 2026-09-01 起因 Gatekeeper 校验失败被禁用，`--no-quarantine` 也已移除，需从
+    [Gcenx/macOS_Wine_builds](https://github.com/Gcenx/macOS_Wine_builds/releases) 手动安装 x86_64 Wine，并将 `Wine Staging.app/Contents/Resources/wine/bin` 加入 `PATH`；Apple Silicon 另需 Rosetta 2。
+- CI 的 Linux 测试任务安装 Wine 与 MinGW-w64；macOS 测试任务安装 `mingw-w64`、Rosetta 2 与 Gcenx Wine 11.23（含 GStreamer）。
+- 单跑示例：
+  `cargo test --test remove_leak_cargo_cross_linux_x86_64_pc_windows_gnu`、
+  `cargo test --test remove_leak_cargo_cross_macos_x86_64_pc_windows_gnu`。
 
 ## 工具链自动探测与 LLVM 版本
 

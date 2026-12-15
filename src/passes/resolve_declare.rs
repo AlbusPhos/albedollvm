@@ -946,6 +946,23 @@ fn pick_decl(
         ImportForm::Plain | ImportForm::DelayLoad => DeclKind::Import,
     };
 
+    // 系统 C ABI 白名单闸门提前到文本解析/抽样之前：避免对大量非白名单
+    // mangled 声明逐个调用 LLVMPrintValueToString（会反复构建全模块 SlotTracker）。
+    let whitelisted = default_rules::is_whitelisted(lookup, import.target())
+        || (import.target() == SymbolTarget::CoffX86
+            && import
+                .alt_name()
+                .is_some_and(|alt| default_rules::is_whitelisted(alt, import.target())));
+    if !whitelisted {
+        *blocked += 1;
+        pdebug!(
+            TAG,
+            "符号 {} 未列入系统 C ABI 白名单，跳过动态解析。",
+            lookup
+        );
+        return None;
+    }
+
     let sym = FuncSymbol::new_import(raw_name, import.target(), decl_scope);
     let decision = CONFIG.target_func.decide_symbol(&sym, PASS_NAME);
     // 只有显式列出 resolve_declare 的规则才视为用户已确认目标。
@@ -981,7 +998,8 @@ fn pick_decl(
         }
     };
 
-    // Mangled / 非 C ABI 符号由末尾的系统白名单统一拦截。
+    // Mangled / 非 C ABI 符号已在入口白名单闸门统一拦截；此处继续做
+    // dso_local / 可见性等形态过滤。
     if unsafe { is_dso_local_decl(decl_ref) } {
         pdebug!(
             TAG,
@@ -1006,22 +1024,6 @@ fn pick_decl(
     }
 
     let level = cfg.effective_level(rule_level);
-
-    // 系统 C ABI 白名单闸门。
-    let whitelisted = default_rules::is_whitelisted(lookup, import.target())
-        || (import.target() == SymbolTarget::CoffX86
-            && import
-                .alt_name()
-                .is_some_and(|alt| default_rules::is_whitelisted(alt, import.target())));
-    if !whitelisted {
-        *blocked += 1;
-        pdebug!(
-            TAG,
-            "符号 {} 未列入系统 C ABI 白名单，跳过动态解析。",
-            lookup
-        );
-        return None;
-    }
 
     let candidate_names: Vec<String> = import.candidates().map(ToOwned::to_owned).collect();
 

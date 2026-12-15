@@ -237,8 +237,7 @@ mod tests {
 
     #[test]
     fn whitelist_keeps_resolvable_runtime_symbols() {
-        // 这些符号在内置保留表中（enable_builtins = true 时保留），
-        // 但运行期确实可以动态解析，因此必须留在白名单里。
+        // 这些符号运行期确实可以动态解析，因此必须留在白名单里。
         for name in [
             "memcpy",
             "memset",

@@ -65,7 +65,6 @@ pred_level = "fast"      # fast | medium | heavy | mixed (不透明谓词强度�
 enabled = true
 level = 1
 other_pct = 100
-# enable_builtins = true           # 内置运行时符号保留表
 # stub_mem_builtins = false        # 转发 rust-src 的 compiler_builtins::mem 实现
-# resolve_math_intrinsics = false  # 启用时需用 --no-as-needed 保留 libm 依赖
-# 注意：符号最终还需通过「系统 C ABI 白名单」闸门（见 assets/symbols/ 与 cargo xtask symbols）
+# resolve_math_intrinsics = false  # 启用后由解析桩按需加载 libm；-nostartfiles 场景需保留 -lm
+# 注意：动态符号必须先通过「系统 C ABI 白名单」入口闸门（见 assets/symbols/ 与 cargo xtask symbols）

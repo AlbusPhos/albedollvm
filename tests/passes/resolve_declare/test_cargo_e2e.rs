@@ -28,7 +28,6 @@ const RD_E2E_TOML_ON: &str = r#"
     enabled = true
     level = 0
     other_pct = 100
-    enable_builtins = false
 
 "#;
 

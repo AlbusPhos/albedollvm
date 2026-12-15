@@ -26,14 +26,14 @@ resolve_math_intrinsics = false
 ## 符号选择顺序
 
 1. 跳过空名、`llvm.*` / `_llvm_*` / `__llvm_*` 内部符号，以及延迟加载槽（`__imp_load_*` 等）。
-2. 以 `PASS_NAME = "resolve_declare"` 查询 `target_func`：
+2. **系统库白名单入口闸门**：动态符号名必须位于目标平台（ELF / Mach-O / COFF）白名单中；32 位 COFF 允许用 `alt_name()`（如 `_foo@12`）回退匹配。未命中白名单的声明保持原导入，并计入拦截统计。该闸门在 `target_func` 规则与 `other_pct` 抽样之前执行，避免对大量非白名单 mangled 声明触发全模块 SlotTracker。
+3. 以 `PASS_NAME = "resolve_declare"` 查询 `target_func`：
    - 命中 `exclude = true` 规则 → 跳过；
    - 命中启用规则 → 使用规则 `level`（未指定则回退 Pass 的 `level`）；
    - 命中仅指定给其他 Pass 的规则 → 本 Pass 跳过；
    - 未命中任何规则（`Abstain`）→ 按 `other_pct` 抽样，未抽中则跳过。
-3. 形态过滤：跳过 `dso_local` 外部声明，以及 `hidden` / `protected` 可见性声明。
-4. 计算最终等级 `effective_level(rule_level)`，并截断到 `0..=3`。
-5. **系统库白名单闸门**：动态符号名必须位于目标平台（ELF / Mach-O / COFF）白名单中；32 位 COFF 允许用 `alt_name()`（如 `_foo@12`）回退匹配。未命中白名单的声明保持原导入，并计入拦截统计。
+4. 形态过滤：跳过 `dso_local` 外部声明，以及 `hidden` / `protected` 可见性声明。
+5. 计算最终等级 `effective_level(rule_level)`，并截断到 `0..=3`。
 
 因此仅存在于静态归档、自定义库、TLS 或 Mangled 声明中的符号不会被改写。注意：如果 `ZSTD_*`、`BZ2_*`、`sqlite3_*` 等库已作为系统共享库安装且 resolver 能解析到，它们也会在白名单中并被放行。
 

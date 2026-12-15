@@ -30,7 +30,6 @@ fn run() {
         enabled = true
         level = 1
         other_pct = 100
-        enable_builtins = false
     "#;
 
     let (ir, logs) = common::run_opt("resolve_declare", "weak_constexpr.ll", "rd,verify", toml);
