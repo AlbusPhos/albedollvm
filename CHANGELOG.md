@@ -14,6 +14,11 @@
 
 ### Added
 
+- 新增 `ControlFlowFlattening`（`cff`）Pass：移植旧 C++ PRNG 控制流平坦化思想（不迁移 XorDelta），
+  通过 `rs2ir` 编译 `lib-unknown-rand` 的 `SplitMix64` / `Xoshiro256PlusPlus` / `Cwg64`
+  `init`/`peek`/`consume` helper，函数入口在栈上分配不透明 PRNG 状态槽并通过指针调用 helper 推进状态；
+  PHI 与跨块 SSA 值先降级到栈槽，原基本块随机排序后生成 switch 状态机分发器，支持诱饵 case 与
+  `target_func` 规则键 `control_flow_flattening` 及规则级覆盖配置。
 - 新增 `AntiDisassembly`（`ad`）Pass：通过 `rs2ir` 编译
   `anti_disassembly!` 模板函数，并借助 `llvm-pass 0.4.1` 原生
   `AlwaysInlinerPass` 与 `GlobalDCEPass` 在目标函数中注入反反汇编内联汇编；

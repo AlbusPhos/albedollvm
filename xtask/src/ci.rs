@@ -31,6 +31,7 @@ const PASS_ALIASES: &[(&str, &str)] = &[
     ("so", "slice_obfuscation"),
     ("rd", "resolve_declare"),
     ("bbs", "basic_block_split"),
+    ("cff", "control_flow_flattening"),
     ("ad", "anti_disassembly"),
 ];
 
@@ -571,6 +572,7 @@ mod tests {
             "slice_obfuscation",
             "resolve_declare",
             "basic_block_split",
+            "control_flow_flattening",
             "anti_disassembly",
         ] {
             let pass_targets = targets

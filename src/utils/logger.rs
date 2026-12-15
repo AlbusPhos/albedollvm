@@ -125,7 +125,7 @@ pub struct Bracket<'a>(pub &'a str);
 impl fmt::Display for Bracket<'_> {
     #[inline]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        const WIDTH: usize = 16;
+        const WIDTH: usize = 24;
 
         let clean = self.0.trim_start_matches('[').trim_end_matches(']');
         let display = match clean.char_indices().nth(WIDTH) {

@@ -25,11 +25,19 @@ use symbolic_demangle::Demangle;
 use super::TAG;
 use super::anti_disassembly::AntiDisassemblyRuleConfig;
 use super::basic_block_split::{BasicBlockSplitConfig, BasicBlockSplitRuleConfig};
+use super::control_flow_flattening::{
+    ControlFlowFlatteningConfig, ControlFlowFlatteningRuleConfig,
+};
 use super::resolve_declare::ResolveDeclareRuleConfig;
 use crate::{pdebug, pwarn};
 
 const MAX_PATH_SEGMENTS: usize = 64;
-const SUPPORTED_PASS_NAMES: &[&str] = &["resolve_declare", "basic_block_split", "anti_disassembly"];
+const SUPPORTED_PASS_NAMES: &[&str] = &[
+    "resolve_declare",
+    "basic_block_split",
+    "control_flow_flattening",
+    "anti_disassembly",
+];
 
 /// 规则键（snake_case）到日志展示名（PascalCase）的映射。
 #[inline]
@@ -40,6 +48,7 @@ fn pass_display_name(pass_name: &str) -> &str {
         "slice_obfuscation" => "SliceObfuscation",
         "resolve_declare" => "ResolveDeclare",
         "basic_block_split" => "BasicBlockSplit",
+        "control_flow_flattening" => "ControlFlowFlattening",
         "anti_disassembly" => "AntiDisassembly",
         other => other,
     }
@@ -431,6 +440,7 @@ pub struct TargetFuncConfig {
 pub enum PassRule {
     ResolveDeclare(ResolveDeclareRuleConfig),
     BasicBlockSplit(BasicBlockSplitRuleConfig),
+    ControlFlowFlattening(ControlFlowFlatteningRuleConfig),
     AntiDisassembly(AntiDisassemblyRuleConfig),
 }
 
@@ -440,6 +450,7 @@ impl PassRule {
         match self {
             Self::ResolveDeclare(_) => "resolve_declare",
             Self::BasicBlockSplit(_) => "basic_block_split",
+            Self::ControlFlowFlattening(_) => "control_flow_flattening",
             Self::AntiDisassembly(_) => "anti_disassembly",
         }
     }
@@ -448,7 +459,9 @@ impl PassRule {
     pub fn as_resolve_declare(&self) -> Option<&ResolveDeclareRuleConfig> {
         match self {
             Self::ResolveDeclare(cfg) => Some(cfg),
-            Self::BasicBlockSplit(_) | Self::AntiDisassembly(_) => None,
+            Self::BasicBlockSplit(_)
+            | Self::ControlFlowFlattening(_)
+            | Self::AntiDisassembly(_) => None,
         }
     }
 
@@ -456,7 +469,17 @@ impl PassRule {
     pub fn as_basic_block_split(&self) -> Option<&BasicBlockSplitRuleConfig> {
         match self {
             Self::BasicBlockSplit(cfg) => Some(cfg),
-            Self::ResolveDeclare(_) | Self::AntiDisassembly(_) => None,
+            Self::ResolveDeclare(_) | Self::ControlFlowFlattening(_) | Self::AntiDisassembly(_) => {
+                None
+            }
+        }
+    }
+
+    #[inline]
+    pub fn as_control_flow_flattening(&self) -> Option<&ControlFlowFlatteningRuleConfig> {
+        match self {
+            Self::ControlFlowFlattening(cfg) => Some(cfg),
+            Self::ResolveDeclare(_) | Self::BasicBlockSplit(_) | Self::AntiDisassembly(_) => None,
         }
     }
 
@@ -464,14 +487,22 @@ impl PassRule {
     pub fn as_anti_disassembly(&self) -> Option<&AntiDisassemblyRuleConfig> {
         match self {
             Self::AntiDisassembly(cfg) => Some(cfg),
-            Self::ResolveDeclare(_) | Self::BasicBlockSplit(_) => None,
+            Self::ResolveDeclare(_) | Self::BasicBlockSplit(_) | Self::ControlFlowFlattening(_) => {
+                None
+            }
         }
     }
 
-    fn finalize(&mut self, rule_index: usize, bbs_cfg: &BasicBlockSplitConfig) {
+    fn finalize(
+        &mut self,
+        rule_index: usize,
+        bbs_cfg: &BasicBlockSplitConfig,
+        cff_cfg: &ControlFlowFlatteningConfig,
+    ) {
         match self {
             Self::ResolveDeclare(cfg) => cfg.finalize(rule_index),
             Self::BasicBlockSplit(cfg) => cfg.finalize(bbs_cfg, rule_index),
+            Self::ControlFlowFlattening(cfg) => cfg.finalize(rule_index),
             Self::AntiDisassembly(cfg) => cfg.finalize(rule_index),
         }
     }
@@ -504,6 +535,9 @@ where
                     "basic_block_split" => {
                         PassRule::BasicBlockSplit(map.next_value::<BasicBlockSplitRuleConfig>()?)
                     }
+                    "control_flow_flattening" => PassRule::ControlFlowFlattening(
+                        map.next_value::<ControlFlowFlatteningRuleConfig>()?,
+                    ),
                     "anti_disassembly" => {
                         PassRule::AntiDisassembly(map.next_value::<AntiDisassemblyRuleConfig>()?)
                     }
@@ -533,7 +567,11 @@ pub enum TargetDecision<'a> {
 }
 
 impl TargetFuncConfig {
-    pub(super) fn finalize(&mut self, bbs_cfg: &BasicBlockSplitConfig) {
+    pub(super) fn finalize(
+        &mut self,
+        bbs_cfg: &BasicBlockSplitConfig,
+        cff_cfg: &ControlFlowFlatteningConfig,
+    ) {
         self.rules.retain_mut(|rule| {
             if rule.func.as_deref().is_some_and(|f| f.trim().is_empty()) {
                 rule.func = None;
@@ -566,7 +604,7 @@ impl TargetFuncConfig {
                     );
                     continue;
                 }
-                pass_rule.finalize(rule_index, bbs_cfg);
+                pass_rule.finalize(rule_index, bbs_cfg, cff_cfg);
             }
         }
     }
@@ -1846,7 +1884,10 @@ mod tests {
         assert_eq!(resolved.count, 99);
         assert_eq!(resolved.garbage, 0);
 
-        cfg.finalize(&BasicBlockSplitConfig::default());
+        cfg.finalize(
+            &BasicBlockSplitConfig::default(),
+            &ControlFlowFlatteningConfig::default(),
+        );
         let rule_cfg = cfg.rules[0]
             .passes
             .get("anti_disassembly")
@@ -1884,7 +1925,10 @@ mod tests {
         )
         .expect("规则配置应当成功解析");
 
-        cfg.finalize(&BasicBlockSplitConfig::default());
+        cfg.finalize(
+            &BasicBlockSplitConfig::default(),
+            &ControlFlowFlatteningConfig::default(),
+        );
 
         let clamp = &cfg.rules[0];
         let resolve = clamp

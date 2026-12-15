@@ -10,6 +10,7 @@
 
 pub mod anti_disassembly;
 pub mod basic_block_split;
+pub mod control_flow_flattening;
 pub mod remove_leak;
 pub mod resolve_declare;
 pub mod rust_remove_panic;
@@ -42,6 +43,10 @@ mod tests {
         assert_eq!(
             ModulePass::name(&basic_block_split::BasicBlockSplitPass),
             "BasicBlockSplit"
+        );
+        assert_eq!(
+            ModulePass::name(&control_flow_flattening::ControlFlowFlatteningPass),
+            "ControlFlowFlattening"
         );
     }
 }

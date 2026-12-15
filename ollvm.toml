@@ -62,6 +62,17 @@ bogus_min = 1
 bogus_max = 3
 pred_level = "fast"      # fast | medium | heavy | mixed (不透明谓词强度层级)
 
+[control_flow_flattening]
+enabled = true
+other_pct = 65             # 未命中 target_func 规则时的函数抽样概率 (%)
+max_flatten_blocks = 100   # 函数基本块数超过此值整函数跳过
+max_native_switch_cases = 512 # 原生 switch case 数超过此值整函数跳过
+max_fix_stack_iters = 100  # SSA 降级最大迭代次数
+decoy_cases = 3            # 诱饵 case 基础数量
+splitmix64_weight = 60     # SplitMix64 编码器权重
+xoshiro_weight = 75        # Xoshiro256PlusPlus 编码器权重
+cwg_weight = 50            # Cwg64 编码器权重（仅 >=15 基本块可用）
+
 [resolve_declare]
 enabled = true
 other_level = 1

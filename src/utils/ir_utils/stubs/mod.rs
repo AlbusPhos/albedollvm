@@ -11,6 +11,7 @@
 //! Pass 专用运行期桩源码生成器（纯字符串模板，不直接访问文件系统或工具链）。
 
 mod anti_disassembly;
+mod cff;
 mod literal;
 mod obf_slice;
 mod predicates;
@@ -25,6 +26,7 @@ pub(super) fn next_symbol_seq() -> usize {
 }
 
 pub(crate) use anti_disassembly::anti_disassembly_markers_ir;
+pub(crate) use cff::{CffHelperSymbols, CffRngFamily, cff_helper_ir};
 pub(crate) use obf_slice::slice2fn;
 pub(crate) use predicates::{BbsPredicateTier, PREDICATES, predicates_ir};
 pub(crate) use sym_resolve::resolve_sym_multi;

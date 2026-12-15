@@ -10,6 +10,7 @@
 
 pub mod anti_disassembly;
 pub mod basic_block_split;
+pub mod control_flow_flattening;
 pub mod default_rules;
 pub mod remove_leak;
 pub mod resolve_declare;
@@ -43,6 +44,7 @@ pub struct OllvmConfig {
     pub slice_obfuscation: slice_obfuscation::SliceObfuscationConfig,
     pub resolve_declare: resolve_declare::ResolveDeclareConfig,
     pub basic_block_split: basic_block_split::BasicBlockSplitConfig,
+    pub control_flow_flattening: control_flow_flattening::ControlFlowFlatteningConfig,
     pub anti_disassembly: anti_disassembly::AntiDisassemblyConfig,
 }
 
@@ -54,9 +56,11 @@ impl OllvmConfig {
         cfg.slice_obfuscation.finalize();
         cfg.resolve_declare.finalize();
         cfg.basic_block_split.finalize();
+        cfg.control_flow_flattening.finalize();
         cfg.anti_disassembly.finalize();
         let bbs_cfg = &cfg.basic_block_split;
-        cfg.target_func.finalize(bbs_cfg);
+        let cff_cfg = &cfg.control_flow_flattening;
+        cfg.target_func.finalize(bbs_cfg, cff_cfg);
         cfg
     }
 
