@@ -78,7 +78,19 @@ OLLVM_CONFIG=/path/to/ollvm.toml \
 - [测试体系](docs/testing.md)
 - [项目结构](docs/architecture.md)
 - [符号白名单资产](assets/symbols/README.md)
+- [赞助说明](docs/sponsorship.md)
 - [贡献指南](CONTRIBUTING.md) · [变更记录](CHANGELOG.md)
+
+## 赞助 / Sponsorship
+
+如果 Albedollvm 对你有帮助，欢迎赞助项目。当前支持以下 USDT 网络：
+
+| 网络 | 地址 |
+|---|---|
+| TRON（TRC-20） | `TXWG3bKvipyrsnuPo9gUZoYxVkdS3s7K66` |
+| BNB Smart Chain（BEP-20） | `0xC26FFF3FBEd5Dd0fa8d261bc2d5c32836270EB31` |
+
+> 请务必确认转账网络与地址对应的链一致；仅发送 USDT，转错链可能导致资产无法找回。详情与风险提示见 [赞助说明](docs/sponsorship.md)。
 
 ## 许可证
 

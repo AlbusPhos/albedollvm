@@ -12,6 +12,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- 新增 [赞助说明](docs/sponsorship.md) 与 GitHub Sponsor 入口，支持 USDT（TRON TRC-20 / BNB Smart Chain BEP-20）。
+
 ### Changed
 
 - 统一 Pass 命名约定：`ModulePass::name()` 与日志标签使用 PascalCase
