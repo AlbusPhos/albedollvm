@@ -7,7 +7,7 @@ resolver = "3"
 
 [package]
 name = "albedollvm"
-version = "0.1.1-rc2"
+version = "0.1.1-rc3"
 edition = "2024"
 rust-version = "1.92"
 authors = ["AlbusPhos <owo.zzz@proton.me>"]

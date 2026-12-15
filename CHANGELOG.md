@@ -12,6 +12,8 @@
 
 ## [Unreleased]
 
+## [0.1.1-rc3] - 2026-12-15
+
 ### Added
 
 - 新增 `BasicBlockSplit`（`bbs`）Pass：移植旧 C++ 项目 `basic_block_split`
@@ -330,7 +332,8 @@
 
 ---
 
-[Unreleased]: https://github.com/AlbusPhos/albedollvm/compare/v0.1.1-rc2...HEAD
+[Unreleased]: https://github.com/AlbusPhos/albedollvm/compare/v0.1.1-rc3...HEAD
+[0.1.1-rc3]: https://github.com/AlbusPhos/albedollvm/compare/v0.1.1-rc2...v0.1.1-rc3
 [0.1.1-rc2]: https://github.com/AlbusPhos/albedollvm/compare/v0.1.1-rc1...v0.1.1-rc2
 [0.1.1-rc1]: https://github.com/AlbusPhos/albedollvm/compare/b8f54ae0c3b4c7c13a7ca7f3472062d72522da0a...v0.1.1-rc1
 [0.1.0]: https://github.com/AlbusPhos/albedollvm/commit/b8f54ae0c3b4c7c13a7ca7f3472062d72522da0a
