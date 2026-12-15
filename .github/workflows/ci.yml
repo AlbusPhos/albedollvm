@@ -115,8 +115,55 @@ jobs:
       - name: clippy
         run: cargo clippy --all-targets --no-default-features --features "${{ matrix.cargo_feature }}" -- -D warnings
 
+  # 解析提交信息中的 [TEST_PASSES ...]：无标记或 main push / 手动触发时全量测试。
+  # 仅 PR 与非 main 分支 push 启用定向，避免带标记提交绕过 main 的完整测试。
+  prepare:
+    name: prepare test scope
+    runs-on: ubuntu-24.04
+    outputs:
+      scoped: ${{ steps.plan.outputs.scoped }}
+      passes: ${{ steps.plan.outputs.passes }}
+      test_args: ${{ steps.plan.outputs.test_args }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: xtask-plan
+
+      - name: Extract commit message
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            ref="$PR_HEAD_SHA"
+          elif [ "$EVENT_NAME" = "push" ] && [ "${GITHUB_REF:-}" != "refs/heads/main" ]; then
+            ref="$GITHUB_SHA"
+          else
+            : > "$RUNNER_TEMP/commit-message.txt"
+            exit 0
+          fi
+          git show -s --format=%B "$ref" > "$RUNNER_TEMP/commit-message.txt"
+
+      - name: Resolve cargo test plan
+        id: plan
+        shell: bash
+        run: |
+          cargo xtask ci-test-plan \
+            --message-file "$RUNNER_TEMP/commit-message.txt" \
+            --github-output "$GITHUB_OUTPUT"
+
   test:
     name: Full test ${{ matrix.os }} LLVM ${{ matrix.llvm }}
+    needs: prepare
     runs-on: ${{ matrix.os }}
     timeout-minutes: 180
     strategy:
@@ -205,13 +252,29 @@ jobs:
 
       - name: cargo test
         if: runner.os != 'Windows'
-        run: cargo test --no-default-features --features "${{ matrix.cargo_feature }}" --locked
+        shell: bash
+        env:
+          SCOPED: ${{ needs.prepare.outputs.scoped }}
+          TEST_ARGS: ${{ needs.prepare.outputs.test_args }}
+        run: |
+          set -euo pipefail
+          args=(
+            --no-default-features
+            --features "${{ matrix.cargo_feature }}"
+            --locked
+          )
+          if [ "$SCOPED" = "true" ]; then
+            read -r -a extra <<< "$TEST_ARGS"
+            args+=("${extra[@]}")
+          fi
+          cargo test "${args[@]}"
 
       # Windows 上插件为链接期静态链入 LLVM 副本，与宿主（rustc/opt）的 LLVM
       # 双实例导致堆损坏，加载型测试（Cargo e2e 与 opt IR）暂不可行；
       # 仅跑 lib 单测（含 rs2ir），编译覆盖由 check/clippy 提供。
+      # 定向模式没有 Pass 级 Windows 加载型测试，跳过 lib 全量单测。
       - name: cargo test (Windows lib only)
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && needs.prepare.outputs.scoped != 'true'
         run: cargo test --lib --no-default-features --features "${{ matrix.cargo_feature }}" --locked
 
   msrv:

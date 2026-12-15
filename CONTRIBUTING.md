@@ -98,6 +98,10 @@ LLVM_SYS_221_PREFIX=/opt/llvm-22 \
 
 - `msrv` job 使用 `1.92.0` + `llvm23` 执行 `cargo check`；`docs` job 固定使用 `llvm23`；
 - CI 在 push / PR 到 `main` 时执行：`fmt`、`symbols`、LLVM 21~23 矩阵的 `check` + `clippy`、完整测试矩阵、`msrv`、`docs`；
+- **CI 定向测试**：PR 最新提交或非 `main` 分支 push 的提交信息包含 `[TEST_PASSES pass1,pass2]` 时，`test` 矩阵的 `cargo test` 只运行对应 Pass 下的集成测试 target；无标记、push 到 `main`、`workflow_dispatch` 均执行全量测试。Pass 名使用 `tests/passes/<pass>/` 目录名，也支持短名 `rl` / `rp` / `so` / `rd` / `bbs`。定向模式不运行 `--lib`、`tests/toolchain_rules.rs` 与 Windows `--lib` 步骤，其他 CI job 不受影响。可本地预览：
+  ```bash
+  cargo xtask ci-test-plan --message "[TEST_PASSES basic_block_split]"
+  ```
 - Windows 上 `cargo test` 仅执行 `--lib`（见 [1.4](#14-平台差异与替代方案)）；
 - e2e 产物目录：插件位于 `target/test-plugin-llvm<major>/release/`，被测工程位于 `target/test-<package>-llvm<major>-<suite_tag>`；插件源码更新后，harness 会依据 mtime 戳记自动重建。
 
@@ -223,7 +227,7 @@ path = "tests/passes/slice_obfuscation/test_cargo_e2e.rs"
 
 - `name` = `<pass>_<layer>_<scenario>`，全局唯一；
 - `path` = `tests/passes/<pass>/test_<layer>_<scenario>.rs`；
-- **防呆说明**：漏写 `[[test]]` 不会触发编译错误，但会导致 CI 静默跳过该测试。新增测试后务必运行 `cargo test --test <name>` 确认目标可被发现；同时建议在 `xtask` 校验中维持 `tests/passes/*/test_*.rs` 与 `Cargo.toml` 的一致性检查；
+- **防呆说明**：漏写 `[[test]]` 不会触发编译错误，但会导致 CI 静默跳过该测试。新增测试后务必运行 `cargo test --test <name>` 确认目标可被发现；`cargo xtask ci-test-plan` 也会校验选中 Pass 的 `tests/passes/<pass>/test_*.rs` 与 `Cargo.toml` 注册一致性；
 - 依赖变更必须同步更新 `Cargo.lock`（CI 全程使用 `--locked`）。
 
 ---
@@ -600,6 +604,7 @@ cargo fmt --all -- --check
 cargo xtask symbols check                                          # 校验已提交符号资产（离线）
 cargo test -p xtask --locked
 cargo clippy -p xtask --all-targets --locked -- -D warnings
+cargo xtask ci-test-plan --message "[TEST_PASSES bbs]"   # 预览 CI 定向测试目标
 
 # ── L1：编译与静态检查（把 llvm23 换成目标版本）─────────────────────────────
 cargo check  --all-targets --no-default-features --features llvm23 --locked

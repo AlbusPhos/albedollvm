@@ -8,6 +8,7 @@
 
 // xtask/src/main.rs
 
+mod ci;
 mod symbols;
 
 use clap::{Parser, Subcommand};
@@ -26,10 +27,13 @@ enum Command {
         #[command(subcommand)]
         command: symbols::SymbolsCommand,
     },
+    /// 根据提交信息解析 cargo test 定向测试范围。
+    CiTestPlan(ci::CiTestPlanArgs),
 }
 
 fn main() -> anyhow::Result<()> {
     match Cli::parse().command {
         Command::Symbols { command } => symbols::run(command),
+        Command::CiTestPlan(args) => ci::run(args),
     }
 }

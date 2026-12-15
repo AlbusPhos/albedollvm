@@ -12,7 +12,7 @@ mod check;
 mod elf;
 mod macho;
 mod pe;
-mod util;
+pub(crate) mod util;
 
 use std::collections::BTreeSet;
 use std::fs;

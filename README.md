@@ -72,7 +72,9 @@ LLVM_SYS_221_PREFIX=/opt/llvm-22 \
 - `rustfmt` 格式检查；
 - LLVM 21 ~ 23 全矩阵的 `cargo check --all-targets` 与 `clippy -D warnings`；
 - LLVM 21 ~ 23 的完整测试矩阵：安装与 LLVM 主版本匹配的 Rust 工具链及 `rust-src`，
-  运行全部单元测试、IR 测试和 Cargo 端到端测试；
+  运行全部单元测试、IR 测试和 Cargo 端到端测试；PR 最新提交或非 `main` 分支 push
+  的提交信息包含 `[TEST_PASSES pass1,pass2]` 时仅运行对应 Pass 的集成测试，
+  `main` push / 无标记 / 手动触发仍执行全量测试（见 `CONTRIBUTING.md`）；
 - MSRV `1.92` + LLVM 23 的 `cargo check`，以及 LLVM 23 下的 `cargo doc -D warnings`。
 
 ## Pass 一览
@@ -386,6 +388,9 @@ cargo test --test resolve_declare_no_import_strict_zero
 # 自动探测失败或需要固定工具链时：
 OLLVM_TEST_TOOLCHAIN=nightly-2026-04-02 \
   cargo test --no-default-features --features llvm22
+
+# 本地预览 CI 定向测试范围：
+cargo xtask ci-test-plan --message "[TEST_PASSES basic_block_split]"
 ```
 
 
