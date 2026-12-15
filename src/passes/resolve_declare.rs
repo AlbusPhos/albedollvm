@@ -51,7 +51,7 @@ use crate::utils::conf::target_func::{
     DeclKind, FuncSymbol, ImportForm, ImportSymbol, SymbolTarget, TargetDecision,
 };
 use crate::utils::ir_utils::{
-    FuncletCache, MAX_CONST_EXPR_DEPTH, build_funclet_call, for_each_user,
+    FuncletCache, LinkOptions, build_funclet_call, collect_const_expr_users, for_each_user,
     get_phi_incoming_terminator, is_non_insertable_eh_opcode, link_ir_to_module,
     materialize_const_expr_with_leaf, mem_builtins_ir, replace_instruction_operand,
     resolve_sym_multi, to_ir,
@@ -562,23 +562,11 @@ unsafe fn rewrite_const_expr_uses_with_resolver(
     funclet_cache: &mut FuncletCache,
 ) -> usize {
     unsafe {
-        let mut const_exprs: Vec<LLVMValueRef> = Vec::new();
-        let mut seen_exprs: FxHashSet<usize> = FxHashSet::default();
-        let mut worklist: Vec<(LLVMValueRef, usize)> = vec![(decl_ref, 0)];
-        while let Some((val, depth)) = worklist.pop() {
-            if depth >= MAX_CONST_EXPR_DEPTH {
-                continue;
-            }
-            for_each_user(val, |user| {
-                if !LLVMIsAConstantExpr(user).is_null() && seen_exprs.insert(user as usize) {
-                    const_exprs.push(user);
-                    worklist.push((user, depth + 1));
-                }
-            });
-        }
+        let const_exprs = collect_const_expr_users(decl_ref);
         if const_exprs.is_empty() {
             return 0;
         }
+        let seen_exprs: FxHashSet<usize> = const_exprs.iter().map(|&expr| expr as usize).collect();
 
         let mut uses: Vec<(LLVMValueRef, LLVMValueRef, c_uint)> = Vec::new();
         let mut seen_uses: FxHashSet<(usize, usize)> = FxHashSet::default();
@@ -1121,7 +1109,7 @@ impl ModulePass for ResolveDeclarePass {
         let mem_builtins_linked =
             if cfg.stub_mem_builtins && !triple_str.contains("windows") && !mem_already_defined {
                 match mem_builtins_ir() {
-                    Ok(mem_ir) => match link_ir_to_module(m, mem_ir, false) {
+                    Ok(mem_ir) => match link_ir_to_module(m, mem_ir, LinkOptions::PRESERVE) {
                         Ok(_) => {
                             // 保持 weak 以便链接器合并，但设为 hidden，避免出现在
                             // 最终二进制的 .dynsym 导出表中。
@@ -1338,7 +1326,7 @@ impl ModulePass for ResolveDeclarePass {
         // 解析桩自身的外部依赖（libc 等）不得参与本轮改写，否则会自递归。
         let stub_deps = collect_ir_external_symbols(&ir_text);
 
-        if let Err(err) = link_ir_to_module(m, ir_text, true) {
+        if let Err(err) = link_ir_to_module(m, ir_text, LinkOptions::INTERNALIZE) {
             perror!(tag, module, "链接导入解析桩 IR 失败: {}", err);
             return if mem_builtins_linked {
                 PreservedAnalyses::None

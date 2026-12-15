@@ -34,7 +34,7 @@ fn run() {
         toml,
     );
 
-    let pred_calls = ir.matches("call i1 @_llvm_bbs_pred_").count();
+    let pred_calls = ir.matches("call i1 @_llvm_pred_").count();
     assert!(
         pred_calls >= 1,
         "优化后谓词调用应存活 (实际 {pred_calls} 处):\n{ir}"

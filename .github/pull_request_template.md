@@ -1,6 +1,6 @@
 <!--
 PR 自检清单。勾选即可，未覆盖项请写明原因。
-细节见 CONTRIBUTING.md：2.2 新增 Pass 落点 / 3.1 三层测试 / 6.5 注释风格 / 9 文档同步。
+细节见 CONTRIBUTING.md：2.1 新增 Pass 落点与文档同步 / 2.2 测试目录与规则 / 3 测试与日志契约 / 4.4 日志与注释。
 -->
 
 ## 改动概述
@@ -33,7 +33,7 @@ PR 自检清单。勾选即可，未覆盖项请写明原因。
 
 - [ ] CHANGELOG `[Unreleased]`（分类：Added / Changed / Fixed / Security）
 - [ ] 破坏性变更已标注 **BREAKING**
-- [ ] README（Pass 表 / 结构树 / 配置章节）
+- [ ] README（Pass 一览 / 快速开始）与对应 `docs/` 页面（`passes/` / `configuration.md` / `architecture.md` / `building.md` 等）
 - [ ] `ollvm.toml` 示例配置
 - [ ] `assets/symbols/README.md`（资产流程变化时）
 

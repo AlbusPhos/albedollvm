@@ -28,10 +28,7 @@ fn run() {
         "logs:\n{logs}"
     );
     assert!(!ir.contains("bbs.split"), "禁用时不应有切分子块:\n{ir}");
-    assert!(!ir.contains("__bbs_opaque_state"));
-    assert!(
-        !ir.contains("_llvm_bbs_pred_"),
-        "禁用时不应链接谓词桩:\n{ir}"
-    );
+    assert!(!ir.contains("__llvm_ghost_state"));
+    assert!(!ir.contains("_llvm_pred_"), "禁用时不应链接谓词桩:\n{ir}");
     assert!(ir.contains("@long_straight"), "原函数应保留:\n{ir}");
 }

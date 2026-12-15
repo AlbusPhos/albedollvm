@@ -47,8 +47,6 @@ pub struct BasicBlockSplitConfig {
     pub bogus_min: usize,
     pub bogus_max: usize,
     pub pred_level: PredLevel,
-    /// `true` 按块过滤受限块；`false` 为整函数跳过语义。
-    pub per_block_skip: bool,
 }
 
 impl Default for BasicBlockSplitConfig {
@@ -65,7 +63,6 @@ impl Default for BasicBlockSplitConfig {
             bogus_min: 1,
             bogus_max: 3,
             pred_level: PredLevel::Fast,
-            per_block_skip: true,
         }
     }
 }

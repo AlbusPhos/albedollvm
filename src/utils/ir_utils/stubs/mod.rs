@@ -1,0 +1,28 @@
+// SPDX-License-Identifier: MPL-2.0
+//
+// Copyright (c) 2026 AlbusPhos <owo.zzz@proton.me>
+//
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+// src/utils/ir_utils/stubs/mod.rs
+
+//! Pass 专用运行期桩源码生成器（纯字符串模板，不直接访问文件系统或工具链）。
+
+mod literal;
+mod obf_slice;
+mod predicates;
+mod sym_resolve;
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static SYMBOL_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+pub(super) fn next_symbol_seq() -> usize {
+    SYMBOL_SEQ.fetch_add(1, Ordering::Relaxed)
+}
+
+pub(crate) use obf_slice::slice2fn;
+pub(crate) use predicates::{BbsPredicateTier, PREDICATES, predicates_ir};
+pub(crate) use sym_resolve::resolve_sym_multi;

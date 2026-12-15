@@ -1,0 +1,61 @@
+# SliceObfuscation (`so`)
+
+按规则匹配 LLVM 模块中的常量数组，将其改写为运行期解密调用，隐藏明文常量。`level = 0` 使用传统 `obfstr`，`level = 1..=3` 使用 `obfstr2`。
+
+## 配置
+
+```toml
+[slice_obfuscation]
+enabled = true
+stack_budget = 4096
+other_pct = 0
+other_level = 1
+
+[[slice_obfuscation.rules]]
+name = "SoE2ESecret"
+min_len = 24
+max_len = 256
+substr = ["sk-live-so-e2e-"]
+regex = 'sk-live-so-e2e-[0-9a-f]{16}'
+level = 2
+```
+
+| 字段 | 类型 | 默认值 | 说明 |
+|---|---|---|---|
+| `enabled` | `bool` | `true` | 关闭时输出跳过日志并返回 |
+| `stack_budget` | `usize` | `4096` | 单函数栈解密字节预算；上限 `65536`（越界截断），`0` 表示全部使用 Lazy 静态堆模式 |
+| `other_pct` | `u8` | `0` | 未命中显式规则时的抽样概率（`0..=100`，越界截断）；仅对 8-bit 字节串生效 |
+| `other_level` | `u8` | `1` | `other_pct` 命中时使用的等级，越界截断到 `0..=3` |
+| `rules` | `Vec<SliceRuleConfig>` | `[]` | 规则列表，别名 `rule` |
+
+### `[[slice_obfuscation.rules]]`
+
+| 字段 | 类型 | 默认值 | 说明 |
+|---|---|---|---|
+| `name` | `String` | 空则生成 `unnamed_N` | 规则名 |
+| `width` | `u8` | `8` | 元素位宽，仅支持 `8` / `16` / `32` / `64` / `128` |
+| `len` | 可选整数 | 无 | 精确字节长度；与 `min_len` / `max_len` 互斥 |
+| `min_len` / `max_len` | 可选整数 | `1` / 无上限 | 字节长度范围；配置子序列预筛时会按最短子序列收紧下限 |
+| `module` | 可选字符串 | 无 | 仅匹配模块名包含该子串的模块 |
+| `substr` | `Vec<String>` | `[]` | 子序列预筛：字符串按 `width` 编码为机器端序字节 |
+| `subb64` | `Vec<String>` | `[]` | 子序列预筛：Base64 编码的原始字节 |
+| `subarr` | `Vec<u128>` | `[]` | 子序列预筛：整数或 `"0x..."` 字符串，按 `width` 展开 |
+| `regex` | 可选字符串 | 无 | 按原始字节匹配的正则 |
+| `with_nul` | `bool` | `false` | 要求数据以元素级 NUL 结尾；匹配时先剥离末尾 NUL |
+| `exclude` | `bool` | `false` | 排除规则，命中后直接跳过该常量 |
+| `level` | `u8` | `1` | 混淆等级，`0` = `obfstr`，`1..=3` = `obfstr2`，越界截断 |
+
+规则约束：
+
+- `substr` / `subb64` / `subarr` 至多启用一种；
+- 必须在 `substr`/`subb64`/`subarr`、`regex`、`module` 中至少配置一项匹配器；
+- `substr` 编码规则：8-bit 直接 UTF-8 字节，16-bit 为 UTF-16 机器端序，32/64/128-bit 按字符码点转为对应宽度整数再按机器端序编码；
+- 无效规则（非法 `width`、长度冲突、正则非法、解码失败、`with_nul` 冲突等）会告警并被忽略。
+
+## 行为与限制
+
+- 仅候选纯常量全局数组（直接数组成员或单字段 struct 包裹的数组，地址空间为 0），且必须有指令级引用；无指令引用的常量会跳过。
+- 匹配判定顺序：`exclude` 规则优先（命中即排除）；否则取第一条命中的启用规则；未命中显式规则时仅对 8-bit 字节串按 `other_pct` 抽样。
+- 优先在单函数栈预算内选择非 Lazy 栈解密（按 `level` 降序、字节数升序、引用数升序分配预算），超出预算或存在跨函数引用时使用 Lazy 静态堆解密。
+- 生成 IR 前会剥离 `ConstantExpr` 引用、按需重建解密函数并去重；改写指令引用后，若内部/私有全局常量已无任何引用则删除明文符号，外部可见符号保留声明以保证链接合法。
+- 插件生成运行期解密代码依赖 `src/utils/ir_utils/stubs/`、`src/utils/ir_utils/rs2ir/` 与 `[rust_toolchain]` 配置，需要匹配的 Rust 工具链及 `rust-src`。

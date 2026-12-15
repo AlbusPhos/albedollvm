@@ -43,10 +43,10 @@ fn run() {
     assert!(logs.contains("共切分"), "应有切分统计日志:\n{logs}");
 
     assert!(
-        ir.contains("@__bbs_opaque_state"),
-        "应创建噪声全局量:\n{ir}"
+        ir.contains("@__llvm_ghost_state"),
+        "应创建 ghost_state 全局量:\n{ir}"
     );
-    assert!(ir.contains("_llvm_bbs_pred_"), "应链接不透明谓词桩:\n{ir}");
+    assert!(ir.contains("_llvm_pred_"), "应链接不透明谓词桩:\n{ir}");
 
     let long_straight = func_region(&ir, "long_straight");
     assert!(
@@ -58,7 +58,7 @@ fn run() {
         "应存在垃圾块:\n{long_straight}"
     );
     assert!(
-        long_straight.contains("call i1 @_llvm_bbs_pred_"),
+        long_straight.contains("call i1 @_llvm_pred_"),
         "切分边应由谓词调用守卫:\n{long_straight}"
     );
 

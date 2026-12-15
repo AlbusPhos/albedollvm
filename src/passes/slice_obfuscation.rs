@@ -34,9 +34,9 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::utils::conf::CONFIG;
 use crate::utils::ir_utils::{
-    FuncletCache, build_funclet_call, for_each_user, get_or_build_funclet_map,
-    get_phi_incoming_terminator, is_non_insertable_eh_opcode, link_ir_to_module,
-    peel_constant_expr_users, replace_instruction_operand, slice2fn, to_ir,
+    FuncletCache, LinkOptions, build_funclet_call, for_each_user, get_phi_incoming_terminator,
+    is_non_insertable_eh_opcode, link_ir_to_module, peel_constant_expr_users,
+    replace_instruction_operand, slice2fn, to_ir,
 };
 use crate::*;
 
@@ -239,8 +239,7 @@ unsafe fn instruction_in_funclet_region(
         if function.is_null() {
             return true;
         }
-        let map = get_or_build_funclet_map(funclet_cache, function);
-        map.contains_key(&block)
+        funclet_cache.contains_block(function, block)
     }
 }
 
@@ -656,7 +655,7 @@ impl ModulePass for SliceObfuscationPass {
             }
         };
 
-        if let Err(err) = link_ir_to_module(&inkwell_module, ir_str, true) {
+        if let Err(err) = link_ir_to_module(&inkwell_module, ir_str, LinkOptions::INTERNALIZE) {
             perror!(tag, module, "链接混淆 IR 到宿主模块失败: {}", err);
             return PreservedAnalyses::All;
         }

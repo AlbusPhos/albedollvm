@@ -1,0 +1,45 @@
+# RemoveLeak (`rl`)
+
+清理 LLVM 模块中字符串常量里的路径、密钥、panic / backtrace 提示与运行时指纹。Pass 不修改源码，只改写 LLVM IR 中 `ConstantDataArray` 全局常量的初始值。
+
+## 配置
+
+```toml
+[remove_leak]
+enabled = true
+enable_builtins = true
+# rules = [...] 也可写成 [[remove_leak.rules]] 或 [[remove_leak.rule]]
+```
+
+| 字段 | 类型 | 默认值 | 说明 |
+|---|---|---|---|
+| `enabled` | `bool` | `true` | 关闭时直接跳过并输出跳过日志 |
+| `enable_builtins` | `bool` | `true` | 是否合并内置规则；同名自定义规则会覆盖内置规则 |
+| `rules` | `Vec<LeakRuleConfig>` | `[]` | 自定义规则列表，别名 `rule` |
+
+内置规则（`enable_builtins = true` 时生效）：
+
+| 规则名 | 匹配内容 |
+|---|---|
+| `HomeDir` | 环境变量 `HOME` / `USERPROFILE` 指向的路径及其后缀 |
+| `RustcLibrary` | `/rustc/<40位hash>/library/...` 路径 |
+| `SrcPath` | `src/` 或 `src\` 开头的源码路径 |
+| `RustPanicAndBacktrace` | `panicked at`、`RUST_BACKTRACE`、`RUST_MIN_STACK`、`stack backtrace`、panic / unwrap 提示等 |
+| `TokioRuntimeFingerprint` | `tokio-rt-worker`、`TOKIO_*`、`Tokio ...` 等运行时指纹 |
+
+### `[[remove_leak.rules]]`
+
+| 字段 | 类型 | 默认值 | 说明 |
+|---|---|---|---|
+| `name` | `String` | 空则生成 `unnamed_N` | 规则名；与内置规则同名时覆盖内置规则 |
+| `min_len` | `usize` | `1` | 最小字节长度；若配置了子串预筛，会被收紧到最短子串长度 |
+| `max_len` | 可选整数 | 无上限 | 最大字节长度；`max_len < min_len` 时规则被跳过并告警 |
+| `substrings` | `Vec<String>` | `[]` | 非空时需至少包含其中一个子串才进入正则匹配 |
+| `regex` | `String` | 必填 | 匹配字节序列的正则；为空或编译失败时规则被跳过并告警 |
+
+## 行为与限制
+
+- 仅处理初始值为 `ConstantDataArray` 的全局常量字符串；匹配到的字节区间会被替换为**等长随机小写字母**，不会改变字符串长度或全局布局。
+- 规则按顺序应用，后续规则看到的是前面规则修改后的内容；`min_len` / `max_len` 与 `substrings` 会产生告警并自动修正或过滤无效规则。
+- 只覆盖编译期静态字符串常量；堆上拼接或运行期生成的字符串不在处理范围内。
+- 配置关闭、无可用规则或无需清理时输出调试日志并保持 IR 不变；清理完成输出统计日志。

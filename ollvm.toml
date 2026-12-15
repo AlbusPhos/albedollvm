@@ -60,7 +60,6 @@ max_added_blocks = 30    # 单函数新增块预算 (切分子块 + 垃圾块)
 bogus_min = 1
 bogus_max = 3
 pred_level = "fast"      # fast | medium | heavy | mixed (不透明谓词强度层级)
-per_block_skip = true    # true：含 token/musttail/EH 终结符的块单独跳过；false：整函数跳过
 
 [resolve_declare]
 enabled = true

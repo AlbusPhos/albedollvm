@@ -9,21 +9,23 @@
 // src/utils/ir_utils/mod.rs
 
 //! LLVM IR 基础设施：`link`（模块链接与 GUID）、`rewrite`（IR 改写原语）、
-//! `rs2ir`（Rust → LLVM IR 编译）。子模块私有，跨 Pass API 从本模块根导出。
+//! `rs2ir`（Rust → LLVM IR 编译）、`stubs`（Pass 专用运行期桩源码生成）。
+//! 子模块私有，跨 Pass API 从本模块根导出。
 
 mod link;
+mod llvm_raw;
 mod rewrite;
 mod rs2ir;
+mod stubs;
 
-pub(crate) use link::{LinkedIrReport, link_ir_to_module};
+pub(crate) use link::{LinkOptions, link_ir_to_module};
 
 pub(crate) use rewrite::{
-    FuncletCache, MAX_CONST_EXPR_DEPTH, build_funclet_call, for_each_user,
-    get_or_build_funclet_map, get_phi_incoming_terminator, is_non_insertable_eh_opcode,
-    materialize_const_expr_with_leaf, peel_constant_expr_users, replace_instruction_operand,
+    FuncletCache, build_funclet_call, collect_const_expr_users, for_each_user,
+    get_phi_incoming_terminator, is_non_insertable_eh_opcode, materialize_const_expr_with_leaf,
+    peel_constant_expr_users, replace_instruction_operand,
 };
 
-pub(crate) use rs2ir::{
-    BBS_PREDICATES, BbsPredicateSpec, BbsPredicateTier, ObfElement, bbs_predicates_ir,
-    mem_builtins_ir, resolve_sym_multi, slice2fn, to_ir,
-};
+pub(crate) use rs2ir::{mem_builtins_ir, to_ir};
+
+pub(crate) use stubs::{BbsPredicateTier, PREDICATES, predicates_ir, resolve_sym_multi, slice2fn};

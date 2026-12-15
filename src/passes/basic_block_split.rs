@@ -35,13 +35,13 @@ use crate::utils::conf::CONFIG;
 use crate::utils::conf::basic_block_split::{BasicBlockSplitConfig, PredLevel};
 use crate::utils::conf::target_func::{FuncSymbol, TargetDecision};
 use crate::utils::ir_utils::{
-    BBS_PREDICATES, BbsPredicateTier, bbs_predicates_ir, link_ir_to_module,
+    BbsPredicateTier, LinkOptions, PREDICATES, link_ir_to_module, predicates_ir,
 };
 use crate::*;
 
 pub const PASS_NAME: &str = "BasicBlockSplit";
-/// 噪声状态全局量名。
-const NOISE_GV_NAME: &str = "__bbs_opaque_state";
+/// ghost_state 全局量名。
+const GHOST_STATE_NAME: &str = "__llvm_ghost_state";
 
 /// 将 `total` 条指令随机切成若干段（每段至少 `min_segment`），返回累计切分点。
 fn plan_split_positions(total: usize, desired_cuts: usize, min_segment: usize) -> Vec<usize> {
@@ -100,49 +100,6 @@ fn should_skip_function<'ctx>(
         return true;
     }
 
-    if cfg.per_block_skip {
-        return false;
-    }
-
-    for bb in func.get_basic_blocks() {
-        for inst in bb.get_instructions() {
-            let inst_ref = inst.as_value_ref();
-            // SAFETY: inst_ref 来自本模块存活指令，与当前 LLVMContext 一致。
-            if unsafe { LLVMGetTypeKind(LLVMTypeOf(inst_ref)) } == LLVMTypeKind::LLVMTokenTypeKind {
-                pdebug!(
-                    tag,
-                    "函数 {} 跳过: 含 token 型指令, 暂不支持异常路径",
-                    func_name
-                );
-                return true;
-            }
-            // SAFETY: 同上，inst_ref 为存活 CallInst 时 LLVMGetTailCallKind 合法。
-            let opcode = unsafe { LLVMGetInstructionOpcode(inst_ref) };
-            if opcode == LLVMOpcode::LLVMCall
-                && unsafe { LLVMGetTailCallKind(inst_ref) }
-                    == LLVMTailCallKind::LLVMTailCallKindMustTail
-            {
-                pdebug!(
-                    tag,
-                    "函数 {} 跳过: 含 musttail 调用, 暂不支持切分",
-                    func_name
-                );
-                return true;
-            }
-        }
-        if let Some(term) = bb.get_terminator() {
-            // SAFETY: term 是该块的存活终结指令。
-            let opcode = unsafe { LLVMGetInstructionOpcode(term.as_value_ref()) };
-            if is_blocking_terminator(opcode) {
-                pdebug!(
-                    tag,
-                    "函数 {} 跳过: 含异常处理/间接跳转终结指令, 暂不支持",
-                    func_name
-                );
-                return true;
-            }
-        }
-    }
     false
 }
 
@@ -197,7 +154,7 @@ fn collect_splittable_blocks<'ctx>(
                 .map(|inst| unsafe { LLVMGetInstructionOpcode(inst.as_value_ref()) }),
             Some(LLVMOpcode::LLVMLandingPad)
         );
-        if is_landing_pad || (cfg.per_block_skip && block_is_blocked(bb)) {
+        if is_landing_pad || block_is_blocked(bb) {
             continue;
         }
         let Some(start) = bb.first_non_phi_or_dbg_or_alloca() else {
@@ -287,33 +244,33 @@ fn build_safe_pool(func: FunctionValue) -> Vec<InstructionValue> {
     pool
 }
 
-/// 取得或创建模块级噪声状态全局量（i32，随机初值）。
-fn get_or_create_noise_gv<'ctx>(
+/// 取得或创建模块级 ghost_state 全局量（i32，随机初值）。
+fn get_or_create_ghost_state<'ctx>(
     module: &llvm_pass::inkwell::module::Module<'ctx>,
     ctx: ContextRef<'ctx>,
 ) -> GlobalValue<'ctx> {
-    if let Some(gv) = module.get_global(NOISE_GV_NAME) {
-        return gv;
+    if let Some(ghost_state) = module.get_global(GHOST_STATE_NAME) {
+        return ghost_state;
     }
     let i32_ty = ctx.i32_type();
-    let gv = module.add_global(i32_ty, None, NOISE_GV_NAME);
-    gv.set_linkage(Linkage::Internal);
-    gv.set_alignment(4);
+    let ghost_state = module.add_global(i32_ty, None, GHOST_STATE_NAME);
+    ghost_state.set_linkage(Linkage::Internal);
+    ghost_state.set_alignment(4);
     let init = i32_ty.const_int(u64::from(random::<u32>()), false);
-    gv.set_initializer(&init);
-    gv
+    ghost_state.set_initializer(&init);
+    ghost_state
 }
 
-/// volatile 加载噪声状态，避免常量折叠。
-fn load_noise<'ctx>(
+/// volatile 加载 ghost_state，避免常量折叠。
+fn load_ghost_state<'ctx>(
     builder: &Builder<'ctx>,
     i32_ty: IntType<'ctx>,
-    noise_gv: GlobalValue<'ctx>,
+    ghost_state: GlobalValue<'ctx>,
 ) -> IntValue<'ctx> {
-    let ptr: PointerValue<'ctx> = noise_gv.as_pointer_value();
+    let ptr: PointerValue<'ctx> = ghost_state.as_pointer_value();
     let loaded = builder
-        .build_load(i32_ty, ptr, "bbs.noise")
-        .expect("build_load noise")
+        .build_load(i32_ty, ptr, "bbs.ghost_state")
+        .expect("build_load ghost_state")
         .into_int_value();
     // SAFETY: loaded 是刚由 builder 生成并插入当前块的 load 指令。
     unsafe {
@@ -339,7 +296,7 @@ fn pick_predicate_fn<'ctx>(
             _ => BbsPredicateTier::Heavy,
         },
     };
-    let candidates: Vec<usize> = BBS_PREDICATES
+    let candidates: Vec<usize> = PREDICATES
         .iter()
         .enumerate()
         .filter(|(_, spec)| spec.tier == tier)
@@ -353,7 +310,7 @@ struct GuardContext<'a, 'ctx> {
     ctx: ContextRef<'ctx>,
     builder: &'a Builder<'ctx>,
     cfg: &'a BasicBlockSplitConfig,
-    noise_gv: GlobalValue<'ctx>,
+    ghost_state: GlobalValue<'ctx>,
     pool: &'a [InstructionValue<'ctx>],
     pred_fns: &'a [FunctionValue<'ctx>],
 }
@@ -369,12 +326,12 @@ fn insert_opaque_guarded_edge<'ctx>(
     let ctx = g.ctx;
     let builder = g.builder;
     let cfg = g.cfg;
-    let noise_gv = g.noise_gv;
+    let ghost_state = g.ghost_state;
     let pool = g.pool;
     let pred_fns = g.pred_fns;
     let i32_ty = ctx.i32_type();
     let i64_ty = ctx.i64_type();
-    let noise_ptr: PointerValue<'ctx> = noise_gv.as_pointer_value();
+    let ghost_ptr: PointerValue<'ctx> = ghost_state.as_pointer_value();
 
     if let Some(term) = prev.get_terminator() {
         term.erase_from_basic_block();
@@ -391,17 +348,17 @@ fn insert_opaque_guarded_edge<'ctx>(
     }
 
     builder.position_at_end(prev);
-    let noise = load_noise(builder, i32_ty, noise_gv);
+    let ghost_val = load_ghost_state(builder, i32_ty, ghost_state);
     let x = builder
         .build_xor(
-            noise,
+            ghost_val,
             i32_ty.const_int(u64::from(random::<u32>()), false),
             "bbs.x",
         )
-        .expect("xor noise");
+        .expect("xor ghost_state");
     let x64 = builder
         .build_int_z_extend(x, i64_ty, "bbs.x64")
-        .expect("zext noise to i64");
+        .expect("zext ghost_state to i64");
     let pred_fn = pick_predicate_fn(cfg, pred_fns);
     let call = builder
         .build_call(pred_fn, &[x64.into()], "bbs.pred")
@@ -427,12 +384,12 @@ fn insert_opaque_guarded_edge<'ctx>(
 
     for (i, &bogus) in bogus_blocks.iter().enumerate() {
         builder.position_at_end(bogus);
-        let noise = load_noise(builder, i32_ty, noise_gv);
+        let ghost_val = load_ghost_state(builder, i32_ty, ghost_state);
 
-        // SAFETY: noise 是刚生成的存活 load 值。
-        let i32_ty_ptr = unsafe { LLVMTypeOf(noise.as_value_ref()) } as usize;
+        // SAFETY: ghost_val 是刚生成的存活 load 值。
+        let i32_ty_ptr = unsafe { LLVMTypeOf(ghost_val.as_value_ref()) } as usize;
         let mut locals: BTreeMap<usize, Vec<BasicValueEnum<'ctx>>> = BTreeMap::new();
-        locals.entry(i32_ty_ptr).or_default().push(noise.into());
+        locals.entry(i32_ty_ptr).or_default().push(ghost_val.into());
 
         let bogus_inst_count = random_range(3..=8usize);
         if !pool.is_empty() {
@@ -493,10 +450,10 @@ fn insert_opaque_guarded_edge<'ctx>(
             }
         }
 
-        // 回写噪声状态，防止垃圾指令链被 DCE。
+        // 回写 ghost_state，防止垃圾指令链被 DCE。
         let final_val: IntValue<'ctx> = match locals.get(&i32_ty_ptr).and_then(|vars| vars.last()) {
             Some(BasicValueEnum::IntValue(v)) => *v,
-            _ => noise,
+            _ => ghost_val,
         };
         let mixed = builder
             .build_xor(
@@ -505,7 +462,9 @@ fn insert_opaque_guarded_edge<'ctx>(
                 "bbs.garbage.end",
             )
             .expect("xor garbage tail");
-        let store = builder.build_store(noise_ptr, mixed).expect("store noise");
+        let store = builder
+            .build_store(ghost_ptr, mixed)
+            .expect("store ghost_state");
         let _ = store.set_volatile(true);
         // SAFETY: store 是刚由 builder 生成的存活 store 指令。
         unsafe {
@@ -650,10 +609,11 @@ impl ModulePass for BasicBlockSplitPass {
 
         // 确实需要切分时才链接谓词桩，并在修改函数前一次解析全部符号。
         let predicates_ready = (|| -> Result<Vec<FunctionValue<'_>>, String> {
-            let ir_text = bbs_predicates_ir()?;
-            link_ir_to_module(&inkwell_module, ir_text, true).map_err(|e| e.to_string())?;
-            let mut fns = Vec::with_capacity(BBS_PREDICATES.len());
-            for spec in BBS_PREDICATES {
+            let ir_text = predicates_ir()?;
+            link_ir_to_module(&inkwell_module, ir_text, LinkOptions::INTERNALIZE)
+                .map_err(|e| e.to_string())?;
+            let mut fns = Vec::with_capacity(PREDICATES.len());
+            for spec in PREDICATES {
                 match inkwell_module.get_function(spec.name) {
                     Some(f) => fns.push(f),
                     None => return Err(format!("谓词桩符号 {} 未在链接后的模块中找到", spec.name)),
@@ -669,7 +629,7 @@ impl ModulePass for BasicBlockSplitPass {
             }
         };
 
-        let noise_gv = get_or_create_noise_gv(&inkwell_module, ctx);
+        let ghost_state = get_or_create_ghost_state(&inkwell_module, ctx);
         let builder = ctx.create_builder();
         let suffix = format!("_{:x}", random::<u64>());
 
@@ -682,7 +642,7 @@ impl ModulePass for BasicBlockSplitPass {
                 ctx,
                 builder: &builder,
                 cfg,
-                noise_gv,
+                ghost_state,
                 pool: &planned.pool,
                 pred_fns: &pred_fns,
             };
