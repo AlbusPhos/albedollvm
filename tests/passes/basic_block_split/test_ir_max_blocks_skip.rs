@@ -65,11 +65,11 @@ fn target_func_rule_overrides_apply_per_function() {
 
         [[target_func.rules]]
         func = "loopy"
-        passes = { BasicBlockSplit = { max_total_blocks = 2 } }
+        passes = { basic_block_split = { max_total_blocks = 2 } }
 
         [[target_func.rules]]
         func = "long_straight"
-        passes = { BasicBlockSplit = { max_added_blocks = 0 } }
+        passes = { basic_block_split = { max_added_blocks = 0 } }
     "#;
 
     let (ir, _logs) = common::run_opt("basic_block_split", "bbs.ll", "bbs,verify", toml);

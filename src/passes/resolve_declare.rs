@@ -58,7 +58,9 @@ use crate::utils::ir_utils::{
 };
 use crate::*;
 
-const PASS_NAME: &str = "resolve_declare";
+const PASS_NAME: &str = "ResolveDeclare";
+/// `target_func` 规则键统一 snake_case；与日志展示用 [`PASS_NAME`] 解耦。
+const RULE_NAME: &str = "resolve_declare";
 const TAG: &str = PASS_NAME;
 
 /// 由 `stub_mem_builtins` 注入的 `compiler_builtins::mem` 符号。
@@ -964,7 +966,7 @@ fn pick_decl(
     }
 
     let sym = FuncSymbol::new_import(raw_name, import.target(), decl_scope);
-    let decision = CONFIG.target_func.decide_symbol(&sym, PASS_NAME);
+    let decision = CONFIG.target_func.decide_symbol(&sym, RULE_NAME);
     let (rule_level, explicit) = match decision {
         TargetDecision::Skip => {
             pdebug!(

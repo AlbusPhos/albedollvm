@@ -68,7 +68,7 @@ LLVM 主版本通过互斥 Cargo 特性选择（必须且只能启用一个）�
 
 > **CHANGELOG 原则**：所有用户可见的功能增删、配置改动与 Bug 修复必须写入 `[Unreleased]`；纯内部代码整理、CI 脚本或格式化调整可省略。
 
-`PASS_NAME` 与 `target_func` 规则中 `passes` 表的键逐字符精确匹配（TOML 键名 `passes`，别名 `pass`，值为 Pass 名到专有配置表的映射，如 `passes = { resolve_declare = { level = 3 } }`；空表或省略表示全部 Pass 通配）。现有 Pass 的 `PASS_NAME` 并不统一，接入前须对照 `src/utils/conf/target_func.rs` 与现有定义，并在 `PassRule` 枚举中注册对应专有配置结构以避免未知名被静默接受。
+各 Pass 的 `ModulePass::name()` 与日志标签统一使用 PascalCase（如 `ResolveDeclare`、`BasicBlockSplit`）；配置段、`-C passes` 长名与 `target_func` 规则中 `passes` 表的键统一使用 snake_case（如 `resolve_declare`、`basic_block_split`），并与日志展示名解耦。TOML 键名 `passes`（别名 `pass`）的值为 Pass 名到专有配置表的映射，如 `passes = { resolve_declare = { level = 3 } }`，空表或省略表示全部 Pass 通配。新接入 Pass 的规则键须为 snake_case，并须在 `PassRule` 枚举中注册对应专有配置结构，避免未知名被静默接受。
 
 ### 2.2 测试目录与硬性规则
 

@@ -53,14 +53,14 @@ pred_level = "fast"
 
 ## 与 `target_func` 的配合
 
-- 以 `PASS_NAME = "BasicBlockSplit"` 查询 `target_func`：`exclude` / 指定给其他 Pass → 跳过；显式启用 → `force = true`（不受 `other_pct` 限制，但 `mandatory_blocks` 的限制不再截断）；`Abstain` → 按 `other_pct` 抽样。
-- `target_func` 规则可在 `passes.BasicBlockSplit` 中按函数覆盖切分参数：
+- 以规则键 `basic_block_split` 查询 `target_func`（`ModulePass::name()` 与日志展示使用 `PASS_NAME = "BasicBlockSplit"`）：`exclude` / 指定给其他 Pass → 跳过；显式启用 → `force = true`（不受 `other_pct` 限制，但 `mandatory_blocks` 的限制不再截断）；`Abstain` → 按 `other_pct` 抽样。
+- `target_func` 规则可在 `passes.basic_block_split` 中按函数覆盖切分参数：
 
 ```toml
 [[target_func.rules]]
 func = "hot_function"
 passes = {
-    BasicBlockSplit = {
+    basic_block_split = {
         max_total_blocks = 64,
         min_block_insts = 8,
         min_segment_insts = 3,
@@ -79,12 +79,12 @@ passes = {
 [[target_func.rules]]
 func = "hot_function"
 
-[target_func.rules.passes.BasicBlockSplit]
+[target_func.rules.passes.basic_block_split]
 max_added_blocks = 12
 pred_level = "heavy"
 ```
 
-可覆盖字段：`max_total_blocks`、`min_block_insts`、`min_segment_insts`、`max_splits_per_block`、`max_added_blocks`、`bogus_min`、`bogus_max`、`pred_level`。未设置的字段以及空表 `BasicBlockSplit = {}` 都继承全局 `[basic_block_split]` 配置；`enabled`、`other_pct` 和 `mandatory_blocks` 仅属于全局配置，不能在规则内覆盖。
+可覆盖字段：`max_total_blocks`、`min_block_insts`、`min_segment_insts`、`max_splits_per_block`、`max_added_blocks`、`bogus_min`、`bogus_max`、`pred_level`。未设置的字段以及空表 `basic_block_split = {}` 都继承全局 `[basic_block_split]` 配置；`enabled`、`other_pct` 和 `mandatory_blocks` 仅属于全局配置，不能在规则内覆盖。
 - 只有第一条命中的启用规则生效；规则级配置只作用于该规则匹配到的函数，不会合并多条规则。
 - 只有实际需要切分时才会编译并链接不透明谓词桩；谓词桩由 `rs2ir` 在 Pass 运行期编译，需要匹配的 Rust 工具链与 `rust-src`。生成 / 链接失败会记录错误并放弃本次改写。
 - 示例中常用 `target_func` 仅指向自身 crate 并把 `other_pct`、`mandatory_blocks` 设为 `0`，避免把 `std` / `core` 依赖一起纳入切分。

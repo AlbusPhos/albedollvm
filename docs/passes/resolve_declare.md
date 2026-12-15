@@ -27,7 +27,7 @@ resolve_math_intrinsics = false
 
 1. 跳过空名、`llvm.*` / `_llvm_*` / `__llvm_*` 内部符号，以及延迟加载槽（`__imp_load_*` 等）。
 2. **系统库白名单入口闸门**：动态符号名必须位于目标平台（ELF / Mach-O / COFF）白名单中；32 位 COFF 允许用 `alt_name()`（如 `_foo@12`）回退匹配。未命中白名单的声明保持原导入，并计入拦截统计。该闸门在 `target_func` 规则与 `other_pct` 抽样之前执行，避免对大量非白名单 mangled 声明触发全模块 SlotTracker。
-3. 以 `PASS_NAME = "resolve_declare"` 查询 `target_func`：
+3. 以规则键 `resolve_declare` 查询 `target_func`（日志展示使用 `PASS_NAME = "ResolveDeclare"`）：
    - 命中 `exclude = true` 规则 → 跳过；
    - 命中启用规则 → 使用 `passes.resolve_declare.level`（未指定则回退 Pass 的 `other_level`）；可写内联表 `passes = { resolve_declare = { level = 3 } }`，也可在对应 `[[target_func.rules]]` 后写子表 `[target_func.rules.passes.resolve_declare]` + `level = 3`；
    - 命中仅指定给其他 Pass 的规则 → 本 Pass 跳过；

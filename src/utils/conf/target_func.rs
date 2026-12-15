@@ -28,7 +28,20 @@ use super::resolve_declare::ResolveDeclareRuleConfig;
 use crate::{pdebug, pwarn};
 
 const MAX_PATH_SEGMENTS: usize = 64;
-const SUPPORTED_PASS_NAMES: &[&str] = &["resolve_declare", "BasicBlockSplit"];
+const SUPPORTED_PASS_NAMES: &[&str] = &["resolve_declare", "basic_block_split"];
+
+/// 规则键（snake_case）到日志展示名（PascalCase）的映射。
+#[inline]
+fn pass_display_name(pass_name: &str) -> &str {
+    match pass_name {
+        "remove_leak" => "RemoveLeak",
+        "rust_remove_panic" => "RustRemovePanic",
+        "slice_obfuscation" => "SliceObfuscation",
+        "resolve_declare" => "ResolveDeclare",
+        "basic_block_split" => "BasicBlockSplit",
+        other => other,
+    }
+}
 
 /// 全局符号 Demangle 与路径切分缓存。
 static SYM_CACHE: LazyLock<DashMap<Box<str>, &'static ParsedSym, FxBuildHasher>> =
@@ -423,7 +436,7 @@ impl PassRule {
     pub fn pass_name(&self) -> &'static str {
         match self {
             Self::ResolveDeclare(_) => "resolve_declare",
-            Self::BasicBlockSplit(_) => "BasicBlockSplit",
+            Self::BasicBlockSplit(_) => "basic_block_split",
         }
     }
 
@@ -475,7 +488,7 @@ where
                     "resolve_declare" => {
                         PassRule::ResolveDeclare(map.next_value::<ResolveDeclareRuleConfig>()?)
                     }
-                    "BasicBlockSplit" => {
+                    "basic_block_split" => {
                         PassRule::BasicBlockSplit(map.next_value::<BasicBlockSplitRuleConfig>()?)
                     }
                     _ => {
@@ -620,6 +633,7 @@ impl TargetFuncConfig {
 
         let mut matched_include: Option<(usize, &TargetFuncRule)> = None;
         let mut assigned_other: Option<usize> = None;
+        let display_name = pass_display_name(pass_name);
 
         for (idx, rule) in self.rules.iter().enumerate() {
             let applies = rule.applies_to_pass(pass_name);
@@ -628,7 +642,7 @@ impl TargetFuncConfig {
                     pdebug!(
                         TAG,
                         "[{}] 函数 {} 命中排除规则 #{}，跳过。",
-                        pass_name,
+                        display_name,
                         raw,
                         idx
                     );
@@ -652,7 +666,7 @@ impl TargetFuncConfig {
             pdebug!(
                 TAG,
                 "[{}] 函数 {} 命中启用规则 #{}，执行。",
-                pass_name,
+                display_name,
                 raw,
                 idx
             );
@@ -665,7 +679,7 @@ impl TargetFuncConfig {
             pdebug!(
                 TAG,
                 "[{}] 函数 {} 已被规则 #{} 指定给其他 Pass，跳过本 Pass。",
-                pass_name,
+                display_name,
                 raw,
                 idx
             );
@@ -1616,7 +1630,7 @@ mod tests {
             r#"
             [[rules]]
             func = "tuned"
-            passes = { BasicBlockSplit = {
+            passes = { basic_block_split = {
                 max_total_blocks = 64,
                 min_block_insts = 8,
                 min_segment_insts = 3,
@@ -1629,7 +1643,7 @@ mod tests {
 
             [[rules]]
             func = "partial"
-            passes = { BasicBlockSplit = {
+            passes = { basic_block_split = {
                 max_added_blocks = 50,
                 pred_level = "mixed",
             } }
@@ -1638,7 +1652,7 @@ mod tests {
         .expect("BasicBlockSplit 规则配置应当成功解析");
 
         let base = BasicBlockSplitConfig::default();
-        let decision = cfg.decide("tuned", "BasicBlockSplit");
+        let decision = cfg.decide("tuned", "basic_block_split");
         let TargetDecision::Explicit {
             config: Some(PassRule::BasicBlockSplit(rule_cfg)),
         } = decision
@@ -1659,7 +1673,7 @@ mod tests {
         assert_eq!(resolved.other_pct, base.other_pct);
         assert_eq!(resolved.mandatory_blocks, base.mandatory_blocks);
 
-        let decision = cfg.decide("partial", "BasicBlockSplit");
+        let decision = cfg.decide("partial", "basic_block_split");
         let TargetDecision::Explicit {
             config: Some(PassRule::BasicBlockSplit(rule_cfg)),
         } = decision
@@ -1682,7 +1696,7 @@ mod tests {
             func = "multi"
             passes = {
                 resolve_declare = { level = 2 },
-                BasicBlockSplit = { pred_level = "medium" },
+                basic_block_split = { pred_level = "medium" },
             }
             "#,
         )
@@ -1701,7 +1715,7 @@ mod tests {
             ..BasicBlockSplitRuleConfig::default()
         });
         assert_eq!(
-            cfg.decide("multi", "BasicBlockSplit"),
+            cfg.decide("multi", "basic_block_split"),
             TargetDecision::Explicit {
                 config: Some(&bbs_rule)
             }
@@ -1727,11 +1741,11 @@ mod tests {
         )
         .expect("空 passes 表与 pass 别名应正常解析");
         assert_eq!(
-            cfg.decide("empty_map", "BasicBlockSplit"),
+            cfg.decide("empty_map", "basic_block_split"),
             TargetDecision::Explicit { config: None }
         );
         assert_eq!(
-            cfg.decide("other_symbol", "BasicBlockSplit"),
+            cfg.decide("other_symbol", "basic_block_split"),
             TargetDecision::Abstain
         );
         assert!(matches!(
@@ -1762,7 +1776,12 @@ mod tests {
             r#"
             [[rules]]
             func = "bad_field"
-            passes = { BasicBlockSplit = { other_pct = 100 } }
+            passes = { basic_block_split = { other_pct = 100 } }
+            "#,
+            r#"
+            [[rules]]
+            func = "old_key"
+            passes = { BasicBlockSplit = {} }
             "#,
         ] {
             assert!(
@@ -1780,7 +1799,7 @@ mod tests {
             func = "clamp"
             passes = {
                 resolve_declare = { level = 9 },
-                BasicBlockSplit = {
+                basic_block_split = {
                     min_segment_insts = 0,
                     max_splits_per_block = 0,
                     bogus_min = 0,
@@ -1790,7 +1809,7 @@ mod tests {
 
             [[rules]]
             func = "bogus_min"
-            passes = { BasicBlockSplit = { bogus_min = 5 } }
+            passes = { basic_block_split = { bogus_min = 5 } }
             "#,
         )
         .expect("规则配置应当成功解析");
@@ -1807,7 +1826,7 @@ mod tests {
 
         let bbs = clamp
             .passes
-            .get("BasicBlockSplit")
+            .get("basic_block_split")
             .and_then(PassRule::as_basic_block_split)
             .expect("存在 BasicBlockSplit 规则");
         assert_eq!(bbs.min_segment_insts, Some(1));
@@ -1817,7 +1836,7 @@ mod tests {
 
         let bbs = cfg.rules[1]
             .passes
-            .get("BasicBlockSplit")
+            .get("basic_block_split")
             .and_then(PassRule::as_basic_block_split)
             .expect("存在 BasicBlockSplit 规则");
         assert_eq!(bbs.bogus_min, Some(5));

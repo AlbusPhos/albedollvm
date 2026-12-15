@@ -22,6 +22,7 @@ fn run() {
     "#;
 
     let (ir, logs) = common::run_opt("resolve_declare", "resolve.ll", "rd,verify", toml);
+    assert!(logs.contains("ResolveDeclare"), "logs:\n{logs}");
     assert!(logs.contains("Pass 已在配置中禁用，跳过。"));
     assert!(ir.contains("declare ptr @malloc("));
     assert!(ir.contains("@environ = external global ptr"));

@@ -130,7 +130,7 @@ mod tests {
             [target_func.rules.passes.resolve_declare]
             level = 3
 
-            [target_func.rules.passes.BasicBlockSplit]
+            [target_func.rules.passes.basic_block_split]
             pred_level = "mixed"
 
             [[target_func.rules]]
@@ -139,7 +139,7 @@ mod tests {
             [target_func.rules.passes.resolve_declare]
             level = 1
 
-            [target_func.rules.passes.BasicBlockSplit]
+            [target_func.rules.passes.basic_block_split]
             max_added_blocks = 7
 
             [[target_func.rules]]
@@ -159,7 +159,7 @@ mod tests {
             Some(PassRule::ResolveDeclare(rule)) => assert_eq!(rule.level, Some(3)),
             other => panic!("第一条规则的 resolve_declare 归属错误: {other:?}"),
         }
-        match first.passes.get("BasicBlockSplit") {
+        match first.passes.get("basic_block_split") {
             Some(PassRule::BasicBlockSplit(rule)) => {
                 assert_eq!(rule.pred_level, Some(PredLevel::Mixed));
                 assert_eq!(rule.max_added_blocks, None);
@@ -173,7 +173,7 @@ mod tests {
             Some(PassRule::ResolveDeclare(rule)) => assert_eq!(rule.level, Some(1)),
             other => panic!("第二条规则的 resolve_declare 归属错误: {other:?}"),
         }
-        match second.passes.get("BasicBlockSplit") {
+        match second.passes.get("basic_block_split") {
             Some(PassRule::BasicBlockSplit(rule)) => {
                 assert_eq!(rule.pred_level, None);
                 assert_eq!(rule.max_added_blocks, Some(7));
@@ -187,7 +187,7 @@ mod tests {
             Some(PassRule::ResolveDeclare(rule)) => assert_eq!(rule.level, Some(2)),
             other => panic!("第三条规则的内联 passes 解析错误: {other:?}"),
         }
-        assert!(!inline.passes.contains_key("BasicBlockSplit"));
+        assert!(!inline.passes.contains_key("basic_block_split"));
     }
 
     #[test]
@@ -211,7 +211,7 @@ mod tests {
             func = "mixed"
             passes = { resolve_declare = {} }
 
-            [target_func.rules.passes.BasicBlockSplit]
+            [target_func.rules.passes.basic_block_split]
             pred_level = "heavy"
             "#,
         );

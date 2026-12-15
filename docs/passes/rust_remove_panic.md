@@ -27,7 +27,7 @@ exit_code = 101
 
 ## 限制与注意
 
-- 该 Pass 不接入 `target_func` 规则引擎，当前没有导出 `PASS_NAME` 常量。
+- 该 Pass 不接入 `target_func` 规则引擎；`ModulePass::name()` 与日志标签使用 `RustRemovePanic`。
 - 只处理直接调用点；通过函数指针的间接调用不在调用点替换范围内，但被清空函数体后的 panic 函数本身仍会终止程序。
 - 依赖 `catch_unwind` 的测试（`poj_cargo` 的 `panic-probes` feature）与本 Pass 语义冲突，压测时需使用 `--no-default-features` 关闭。
 - `exit` 模式会引入对 C 标准库 `exit` 的调用；零导入场景应选择 `trap` 模式。

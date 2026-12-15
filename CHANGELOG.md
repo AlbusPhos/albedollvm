@@ -14,15 +14,22 @@
 
 ### Changed
 
+- 统一 Pass 命名约定：`ModulePass::name()` 与日志标签使用 PascalCase
+  （`RemoveLeak`、`RustRemovePanic`、`SliceObfuscation`、`ResolveDeclare`、
+  `BasicBlockSplit`），配置段、`target_func` 规则键与 `-C passes` 长名统一使用
+  snake_case（`resolve_declare`、`basic_block_split` 等）。
 - **BREAKING**：`TargetFuncRule.passes` 由字符串/数组改为 `HashMap<String, PassRule>`，
-  语法为 `passes = { resolve_declare = { level = 3 } }`；顶层 `level` 字段移除，
+  规则中的 Pass 名统一为 snake_case（`resolve_declare`、`basic_block_split`，
+  日志展示用 `PASS_NAME` 保持原值），语法为
+  `passes = { resolve_declare = { level = 3 } }`；顶层 `level` 字段移除，
   `resolve_declare` 规则等级迁至 `passes.resolve_declare.level`。
-  旧 `pass = [...]` / `passes = [...]` 与顶层 `level` 不再接受，请同步更新配置文件。
+  旧 `pass = [...]` / `passes = [...]`、`BasicBlockSplit` 键与顶层 `level` 不再接受，
+  请同步更新配置文件。
 - **BREAKING**：统一 `target_func` 未命中时的配置命名：
   `[basic_block_split]` 的 `prob_pct` 重命名为 `other_pct`，
   `[resolve_declare]` 的 `level` 重命名为 `other_level`。旧配置键不再识别，
   请同步更新配置文件。
-- `BasicBlockSplit` 支持在 `target_func` 规则中通过 `passes.BasicBlockSplit`
+- `BasicBlockSplit` 支持在 `target_func` 规则中通过 `passes.basic_block_split`
   按函数覆盖 `max_total_blocks`、`min_block_insts`、`min_segment_insts`、
   `max_splits_per_block`、`max_added_blocks`、`bogus_min`、`bogus_max` 与
   `pred_level`；未设置字段继承全局 `[basic_block_split]` 配置。

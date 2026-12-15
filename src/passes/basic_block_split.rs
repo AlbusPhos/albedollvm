@@ -40,6 +40,8 @@ use crate::utils::ir_utils::{
 use crate::*;
 
 pub const PASS_NAME: &str = "BasicBlockSplit";
+/// `target_func` 规则键统一 snake_case；与日志展示用 [`PASS_NAME`] 解耦。
+const RULE_NAME: &str = "basic_block_split";
 /// ghost_state 全局量名。
 const GHOST_STATE_NAME: &str = "__llvm_ghost_state";
 
@@ -590,7 +592,7 @@ impl ModulePass for BasicBlockSplitPass {
             }
             let (force, effective_cfg) = match CONFIG
                 .target_func
-                .decide_symbol(&FuncSymbol::new(&func_name), PASS_NAME)
+                .decide_symbol(&FuncSymbol::new(&func_name), RULE_NAME)
             {
                 TargetDecision::Skip => continue,
                 TargetDecision::Explicit { config } => {

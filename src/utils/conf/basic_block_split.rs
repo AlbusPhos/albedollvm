@@ -28,7 +28,7 @@ pub enum PredLevel {
     Mixed,
 }
 
-/// `target_func` 规则中 `BasicBlockSplit` 的专有覆盖配置。
+/// `target_func` 规则中 `basic_block_split` 的专有覆盖配置。
 ///
 /// 未设置的字段回退到全局 `[basic_block_split]` 配置；`enabled`、`other_pct`
 /// 和 `mandatory_blocks` 只属于全局 Pass 配置。
@@ -77,7 +77,7 @@ impl BasicBlockSplitRuleConfig {
     }
 
     pub(super) fn finalize(&mut self, base: &BasicBlockSplitConfig, rule_index: usize) {
-        let context = format!("[[target_func.rules]] #{rule_index} passes.BasicBlockSplit");
+        let context = format!("[[target_func.rules]] #{rule_index} passes.basic_block_split");
         if let Some(v) = self.min_segment_insts
             && v == 0
         {

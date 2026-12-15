@@ -55,7 +55,7 @@ func = "mix64"
 path = ["demo"]
 passes = {
     resolve_declare = { level = 3 },
-    BasicBlockSplit = { pred_level = "mixed", max_added_blocks = 50 },
+    basic_block_split = { pred_level = "mixed", max_added_blocks = 50 },
 }
 exclude = false
 
@@ -84,7 +84,7 @@ exclude = false
 [target_func.rules.passes.resolve_declare]
 level = 3
 
-[target_func.rules.passes.BasicBlockSplit]
+[target_func.rules.passes.basic_block_split]
 pred_level = "mixed"
 ```
 
@@ -95,7 +95,7 @@ pred_level = "mixed"
 - 为便于阅读，建议把子表紧邻放在所属的 `[[target_func.rules]]` 之后、下一条 `[[target_func.rules]]` 之前。
 - 在第一条 `[[target_func.rules]]` 之前出现 `[target_func.rules.passes....]` 会导致 TOML 解析失败。
 - 同一条规则内不要同时使用内联 `passes = { ... }` 和 `[target_func.rules.passes....]` 子表：TOML 禁止向已定义的内联表追加子表，会解析失败；任选一种写法即可。
-- `exclude = true` 的规则仍会解析并校验其 `passes` 配置，但专有配置值不会生效（该规则只负责排除）；排除规则使用空表即可，例如 `passes = { BasicBlockSplit = {} }`。
+- `exclude = true` 的规则仍会解析并校验其 `passes` 配置，但专有配置值不会生效（该规则只负责排除）；排除规则使用空表即可，例如 `passes = { basic_block_split = {} }`。
 
 | 字段 | 类型 | 默认值 | 说明 |
 |---|---|---|---|
@@ -105,14 +105,14 @@ pred_level = "mixed"
 | `exclude` | `bool` | `false` | 排除规则；命中后优先于启用规则 |
 | `scope` | 字符串 | `"any"` | `any` / `import`（别名 `imports`、`external`）/ `definition`（别名 `declaration`、`def`、`defined`） |
 
-`passes` 的键与各 Pass 的 `PASS_NAME` **逐字符精确匹配**，当前仅支持以下键：
+`passes` 的键统一使用 snake_case（不再接受 `BasicBlockSplit` 等旧写法），与 `ModulePass::name()` / 日志展示用的 PascalCase `PASS_NAME` 解耦（例如规则键 `resolve_declare` 对应日志标签 `ResolveDeclare`，`basic_block_split` 对应 `BasicBlockSplit`）；当前仅支持以下键：
 
 | Pass 键 | 专有覆盖字段 |
 |---|---|
 | `resolve_declare` | `level: Option<u8>`：覆盖规则等级 `0..=3`，越界在 `finalize()` 中截断为 `3`；未设置时回退 `[resolve_declare].other_level` |
-| `BasicBlockSplit` | 见下方规则覆盖字段表；空表 `{}` 表示显式启用但完全继承 `[basic_block_split]` |
+| `basic_block_split` | 见下方规则覆盖字段表；空表 `{}` 表示显式启用但完全继承 `[basic_block_split]` |
 
-`BasicBlockSplit` 规则可覆盖字段（未设置字段继承全局 `[basic_block_split]`）：
+`basic_block_split` 规则可覆盖字段（未设置字段继承全局 `[basic_block_split]`）：
 
 | 字段 | 类型 | 说明 |
 |---|---|---|
@@ -125,11 +125,11 @@ pred_level = "mixed"
 | `bogus_max` | `Option<usize>` | 垃圾块最大数量；小于有效 `bogus_min` 时修正为 `bogus_min` |
 | `pred_level` | `Option<"fast" / "medium" / "heavy" / "mixed">` | 不透明谓词强度层级 |
 
-`[basic_block_split]` 的 `enabled`、`other_pct` 和 `mandatory_blocks` 是 Pass 级/未命中规则时的全局字段，不能写入 `BasicBlockSplit` 规则表。
+`[basic_block_split]` 的 `enabled`、`other_pct` 和 `mandatory_blocks` 是 Pass 级/未命中规则时的全局字段，不能写入 `basic_block_split` 规则表。
 
 匹配与决策语义：
 
-- `passes` 中的 Pass 名与各 Pass 的 `PASS_NAME` **逐字符精确匹配**；未知 Pass 键会在解析阶段报错；
+- `passes` 中的 Pass 名统一使用 snake_case 规则键；未知 Pass 键会在解析阶段报错；
 - `exclude = true` 的排除规则优先级高于启用规则；
 - 否则取第一条命中的启用规则；显式指定给其他 Pass 的符号会让当前 Pass 跳过；
 - 同一规则中可同时列出多个 Pass，各 Pass 只读取自己的专有配置；

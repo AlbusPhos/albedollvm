@@ -22,7 +22,7 @@ regex = '(sk-(?:live|test)-[0-9a-zA-Z]{16,64})'
 [[target_func.rules]]
 func = "mix64"
 path = ["demo"]
-passes = { resolve_declare = { level = 3 }, BasicBlockSplit = { pred_level = "mixed" } }
+passes = { resolve_declare = { level = 3 }, basic_block_split = { pred_level = "mixed" } }
 exclude = false            # 控制是排除还是启用
 
 [[target_func.rules]]
@@ -32,8 +32,8 @@ path = ["lib_unknown", "core"]
 [[target_func.rules]]
 func = "rpp64"
 path = ["lib_unknown", "core"]
-passes = { BasicBlockSplit = {} }
-exclude = true             # 在 core 中单独为 rpp64 排除 BasicBlockSplit
+passes = { basic_block_split = {} }
+exclude = true             # 在 core 中单独为 rpp64 排除 basic_block_split
 
 # target_func 维护显式选择/排除规则；passes 值可配置各 Pass 的专有覆盖（如 resolve_declare.level）。
 # 全局概率与默认参数仍在各 Pass 自己的配置段中设置。

@@ -32,7 +32,7 @@ fn run() {
 
         [[target_func.rules]]
         path = ["poj_cargo"]
-        passes = { BasicBlockSplit = {} }
+        passes = { basic_block_split = {} }
         exclude = false
     "#;
 

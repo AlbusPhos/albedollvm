@@ -33,7 +33,7 @@ fn run() {
 
         [[target_func.rules]]
         path = ["atest"]
-        passes = { BasicBlockSplit = {} }
+        passes = { basic_block_split = {} }
         exclude = false
     "#;
 

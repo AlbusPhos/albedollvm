@@ -260,11 +260,13 @@ fn gut_function<'ctx>(
     global.set_dll_storage_class(DLLStorageClass::Default);
 }
 
+const PASS_NAME: &str = "RustRemovePanic";
+
 pub struct RustRemovePanicPass;
 
 impl ModulePass for RustRemovePanicPass {
     fn name(&self) -> &str {
-        "RustRemovePanic"
+        PASS_NAME
     }
 
     fn run(&mut self, module: &mut ModuleRef<'_>) -> PreservedAnalyses {

@@ -37,7 +37,7 @@ fn run() {
 
         [[target_func.rules]]
         func = "long_straight"
-        passes = { BasicBlockSplit = {} }
+        passes = { basic_block_split = {} }
         exclude = true
     "#;
 

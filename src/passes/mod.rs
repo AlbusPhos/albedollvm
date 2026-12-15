@@ -13,3 +13,30 @@ pub mod remove_leak;
 pub mod resolve_declare;
 pub mod rust_remove_panic;
 pub mod slice_obfuscation;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use llvm_pass::ModulePass;
+
+    #[test]
+    fn module_pass_names_are_pascal_case() {
+        assert_eq!(ModulePass::name(&remove_leak::RemoveLeakPass), "RemoveLeak");
+        assert_eq!(
+            ModulePass::name(&rust_remove_panic::RustRemovePanicPass),
+            "RustRemovePanic"
+        );
+        assert_eq!(
+            ModulePass::name(&slice_obfuscation::SliceObfuscationPass),
+            "SliceObfuscation"
+        );
+        assert_eq!(
+            ModulePass::name(&resolve_declare::ResolveDeclarePass),
+            "ResolveDeclare"
+        );
+        assert_eq!(
+            ModulePass::name(&basic_block_split::BasicBlockSplitPass),
+            "BasicBlockSplit"
+        );
+    }
+}
