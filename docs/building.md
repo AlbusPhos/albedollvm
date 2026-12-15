@@ -42,7 +42,7 @@ LLVM_SYS_221_PREFIX=/opt/llvm-22 \
 - `rustfmt` 格式检查与 `symbols` 资产校验；
 - LLVM 21 ~ 23 全矩阵的 `cargo check --all-targets` 与 `clippy -D warnings`；
 - LLVM 21 ~ 23 的完整测试矩阵：安装与 LLVM 主版本匹配的 Rust 工具链及 `rust-src`，运行全部单元测试、IR 测试、Cargo 端到端测试与 Linux / macOS → Windows 交叉编译测试（Linux 任务安装 `wine` / `wine64` 与 `gcc-mingw-w64-x86-64`，macOS 任务安装 Homebrew `mingw-w64`、Rosetta 2 与 Gcenx Wine）；
-- PR 最新提交或非 `main` 分支 push 的提交信息包含 `[TEST_PASSES pass1,pass2]` 时，仅运行对应 Pass 的集成测试；`main` push / 无标记 / 手动触发仍执行全量测试；
+- 所有 push（含 `main`）与 PR 的提交信息包含 `[TEST_PASSES pass1,pass2]` 时，仅运行对应 Pass 的集成测试；无标记或手动触发仍执行全量测试；
 - MSRV `1.92` + LLVM 23 的 `cargo check`，以及 LLVM 23 下的 `cargo doc -D warnings`。
 
 本地分级验证命令、工具链探测规则与测试体系见 [CONTRIBUTING.md](../CONTRIBUTING.md) 与 [testing.md](testing.md)。

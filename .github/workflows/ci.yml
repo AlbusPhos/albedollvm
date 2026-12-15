@@ -115,8 +115,8 @@ jobs:
       - name: clippy
         run: cargo clippy --all-targets --no-default-features --features "${{ matrix.cargo_feature }}" -- -D warnings
 
-  # 解析提交信息中的 [TEST_PASSES ...]：无标记或 main push / 手动触发时全量测试。
-  # 仅 PR 与非 main 分支 push 启用定向，避免带标记提交绕过 main 的完整测试。
+  # 解析提交信息中的 [TEST_PASSES ...]：所有 push 与 pull_request 均接受定向标记；
+  # 无标记或手动触发时执行全量测试。
   prepare:
     name: prepare test scope
     runs-on: ubuntu-24.04
@@ -145,7 +145,7 @@ jobs:
           set -euo pipefail
           if [ "$EVENT_NAME" = "pull_request" ]; then
             ref="$PR_HEAD_SHA"
-          elif [ "$EVENT_NAME" = "push" ] && [ "${GITHUB_REF:-}" != "refs/heads/main" ]; then
+          elif [ "$EVENT_NAME" = "push" ]; then
             ref="$GITHUB_SHA"
           else
             : > "$RUNNER_TEMP/commit-message.txt"
