@@ -213,7 +213,7 @@ llvm23-link = ["llvm-pass/llvm23-link"]
 
 [dependencies]
 llvm-pass = { version = "0.4", default-features = false, features = ["inkwell"] }
-lib-unknown = { version = "0.7.0", features = ["default"]}
+lib-unknown = { version = "0.8.1", features = ["default"]}
 rustc-demangle = "0.1"
 regex = "1"
 log = "0.4"

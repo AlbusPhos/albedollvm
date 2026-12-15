@@ -106,7 +106,7 @@ core::slice::from_raw_parts(tmp_{idx}.as_ptr(), {len})) }},"
         r#"    ];
     let addr = 'resolve: loop {{
         for cstr in candidates {{
-            if let Some(addr) = unsafe {{ lib_unknown_sys::resolve::<*const ()>(cstr) }} {{
+            if let Some(addr) = unsafe {{ lib_unknown_sys::resolve::resolve::<*const ()>(cstr) }} {{
                 break 'resolve addr;
             }}
         }}

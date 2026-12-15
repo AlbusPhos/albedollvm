@@ -12,6 +12,12 @@
 
 ## [Unreleased]
 
+### Changed
+
+- 升级 `lib-unknown` 依赖链至 `0.8.1`：主项目 `lib-unknown` 由 `0.7.0` 更新，
+  `rs2ir` 临时工程同步升级 `lib-unknown-sys` 0.8.1 与 `obfstr2` 0.8.1；解析桩
+  改用 `lib_unknown_sys::resolve::resolve`。`lib-unknown-opaque` 已为最新的 0.8.1。
+
 ## [0.1.1-rc3] - 2026-12-15
 
 ### Added

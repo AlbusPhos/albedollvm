@@ -88,7 +88,8 @@ pub(crate) const PREDICATES: &[BbsPredicateSpec] = &[
     },
 ];
 
-/// 谓词桩临时工程额外依赖（facade 0.7 未发布该子 crate）。
+/// 谓词桩临时工程额外依赖：直接依赖 `lib-unknown-opaque`，避免为谓词桩引入
+/// `lib-unknown` facade 的默认特性。
 const PREDICATE_DEP: &str =
     r#"lib-unknown-opaque = { version = "0.8.1", default-features = false }"#;
 

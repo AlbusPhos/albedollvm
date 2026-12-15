@@ -14,9 +14,9 @@ use crate::utils::conf::rust_toolchain::{Allocator, RustToolchainConfig};
 
 // 直接依赖 lib-unknown-sys，避免 lib-unknown facade 的默认特性进入临时 crate。
 pub(super) const DEFAULT_DEP: &str = r#"
-obfstr2 = { version = "0.7", features = ["force_heap"] }
+obfstr2 = { version = "0.8.1", features = ["force_heap"] }
 obfstr = "0.4.6"
-lib-unknown-sys = { version = "0.7.2", default-features = false, features = ["sys-unix", "sys-win", "sys-auto-open", "sys-cache-64"] }
+lib-unknown-sys = { version = "0.8.1", default-features = false, features = ["sys-unix", "sys-win", "sys-auto-open", "sys-cache-64"] }
 "#;
 
 /// 生成分配器相关的依赖、`lib.rs` 头部与锁缓存标签。
