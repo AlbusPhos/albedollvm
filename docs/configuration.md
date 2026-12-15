@@ -23,6 +23,7 @@
 | `[slice_obfuscation]` | 常量数组混淆 | [passes/slice_obfuscation.md](passes/slice_obfuscation.md) |
 | `[resolve_declare]` | 零导入动态符号解析 | [passes/resolve_declare.md](passes/resolve_declare.md) |
 | `[basic_block_split]` | 基本块切分混淆 | [passes/basic_block_split.md](passes/basic_block_split.md) |
+| `[anti_disassembly]` | 反反汇编模板注入（仅 x86 / x86_64） | [passes/anti_disassembly.md](passes/anti_disassembly.md) |
 
 ### `[rust_toolchain]`
 
@@ -105,12 +106,13 @@ pred_level = "mixed"
 | `exclude` | `bool` | `false` | 排除规则；命中后优先于启用规则 |
 | `scope` | 字符串 | `"any"` | `any` / `import`（别名 `imports`、`external`）/ `definition`（别名 `declaration`、`def`、`defined`） |
 
-`passes` 的键统一使用 snake_case（不再接受 `BasicBlockSplit` 等旧写法），与 `ModulePass::name()` / 日志展示用的 PascalCase `PASS_NAME` 解耦（例如规则键 `resolve_declare` 对应日志标签 `ResolveDeclare`，`basic_block_split` 对应 `BasicBlockSplit`）；当前仅支持以下键：
+`passes` 的键统一使用 snake_case（不再接受 `BasicBlockSplit` 等旧写法），与 `ModulePass::name()` / 日志展示用的 PascalCase `PASS_NAME` 解耦（例如规则键 `resolve_declare` 对应日志标签 `ResolveDeclare`，`basic_block_split` 对应 `BasicBlockSplit`，`anti_disassembly` 对应 `AntiDisassembly`）；当前仅支持以下键：
 
 | Pass 键 | 专有覆盖字段 |
 |---|---|
 | `resolve_declare` | `level: Option<u8>`：覆盖规则等级 `0..=3`，越界在 `finalize()` 中截断为 `3`；未设置时回退 `[resolve_declare].other_level` |
 | `basic_block_split` | 见下方规则覆盖字段表；空表 `{}` 表示显式启用但完全继承 `[basic_block_split]` |
+| `anti_disassembly` | `max_sites_per_function`、`block_pct`、`count`、`garbage`（均为可选覆盖；未设置继承 `[anti_disassembly]`，详见 [anti_disassembly.md](passes/anti_disassembly.md)） |
 
 `basic_block_split` 规则可覆盖字段（未设置字段继承全局 `[basic_block_split]`）：
 

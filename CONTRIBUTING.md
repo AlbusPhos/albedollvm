@@ -35,7 +35,7 @@ LLVM 主版本通过互斥 Cargo 特性选择（必须且只能启用一个）�
 | L3 | `OLLVM_TEST_TOOLCHAIN=<钉版> cargo test --no-default-features --features llvm<XX> --locked` | 匹配工具链 + `rust-src` |
 
 - CI 在 push / PR 到 `main` 时执行 `fmt`、`symbols`、LLVM 21~23 的 `check` + `clippy`、完整测试矩阵、MSRV（`1.92.0` + `llvm23`）与 `docs`。
-- PR 最新提交或非 `main` 分支 push 的提交信息包含 `[TEST_PASSES pass1,pass2]` 时，`test` 矩阵只运行对应 Pass 的集成测试（目录名或短名 `rl`/`rp`/`so`/`rd`/`bbs`）；定向模式不运行 `--lib` 与 `tests/toolchain_rules.rs`。本地预览：`cargo xtask ci-test-plan --message "[TEST_PASSES <pass>]"`。
+- PR 最新提交或非 `main` 分支 push 的提交信息包含 `[TEST_PASSES pass1,pass2]` 时，`test` 矩阵只运行对应 Pass 的集成测试（目录名或短名 `rl`/`rp`/`so`/`rd`/`bbs`/`ad`）；定向模式不运行 `--lib` 与 `tests/toolchain_rules.rs`。本地预览：`cargo xtask ci-test-plan --message "[TEST_PASSES <pass>]"`。
 - 测试调试：`cargo test --test <name> -- --nocapture`；`OLLVM_TEST_TARGET=<triple>` 覆盖目标三元组；插件日志级别由 harness 控制（IR 为 DEBUG，Cargo e2e 为 INFO）。
 
 ## 2. 新增 Pass 与测试落点
@@ -199,7 +199,7 @@ feat(conf)!: rename slice_obfuscation legacy threshold field
 - **严禁手工编辑 `*.symbols`**；日常只执行离线校验 `cargo xtask symbols check`（格式硬约束：纯 ASCII、字典序严格递增、无重复、无空行、统一 LF、末尾单换行，由 `build.rs` 与 xtask 双重校验）。
 - 刷新符号表使用 `cargo xtask symbols fetch` 并指向干净的发行版 rootfs / SDK，严禁直接扫描宿主开发机系统目录（避免混入第三方库符号）。
 - 修改 `deny-exact.txt` 或 `deny-prefixes.txt` 须在 PR 说明符号来源（这些符号由链接单元、CRT 启动代码或动态加载器提供，运行期无法通过外部库动态解析）。
-- `.github/workflows/symbols.yml` 每月自动执行上游抓取并提交更新 PR；push 触发时仅当 commit message 含 `[update-symbols]` 才执行抓取。宿主工程试跑示例：`RUSTFLAGS="-Z llvm-plugins=/path/to/libalbedollvm.so -C passes=rl,rp,so,rd,bbs" OLLVM_CONFIG=/path/to/ollvm.toml cargo +nightly build --release`。
+- `.github/workflows/symbols.yml` 每月自动执行上游抓取并提交更新 PR；push 触发时仅当 commit message 含 `[update-symbols]` 才执行抓取。宿主工程试跑示例：`RUSTFLAGS="-Z llvm-plugins=/path/to/libalbedollvm.so -C passes=rl,rp,so,rd,bbs,ad" OLLVM_CONFIG=/path/to/ollvm.toml cargo +nightly build --release`。
 
 ### 6.2 Issue 报告所需信息
 

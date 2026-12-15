@@ -1,0 +1,53 @@
+// SPDX-License-Identifier: MPL-2.0
+//
+// Copyright (c) 2026 AlbusPhos <owo.zzz@proton.me>
+//
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+// tests/passes/anti_disassembly/test_ir_target_skip.rs
+
+#[path = "../../common/mod.rs"]
+mod common;
+
+fn func_region<'a>(ir: &'a str, name: &str) -> &'a str {
+    let marker = format!("define i32 @{name}(");
+    let start = ir
+        .find(&marker)
+        .unwrap_or_else(|| panic!("IR 中找不到函数 {name}:\n{ir}"));
+    let rest = &ir[start..];
+    let end = rest[1..].find("\ndefine ").map_or(rest.len(), |i| i + 1);
+    &rest[..end]
+}
+
+#[test]
+fn run() {
+    let toml = r#"
+        [rust_toolchain]
+        toolchain = "__TEST_TOOLCHAIN__"
+
+        [anti_disassembly]
+        enabled = true
+        other_pct = 100
+        max_sites_per_function = 1
+        block_pct = 100
+
+        [[target_func.rules]]
+        func = "excluded_fn"
+        passes = { anti_disassembly = {} }
+        exclude = true
+    "#;
+
+    let (ir, _logs) = common::run_opt("anti_disassembly", "anti.ll", "ad,verify", toml);
+    let excluded = func_region(&ir, "excluded_fn");
+    assert!(
+        !excluded.contains("asm sideeffect"),
+        "排除函数不应注入:\n{excluded}"
+    );
+    let target = func_region(&ir, "target_fn");
+    assert!(
+        target.contains("asm sideeffect"),
+        "未排除函数应正常注入:\n{target}"
+    );
+}

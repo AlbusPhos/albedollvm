@@ -23,12 +23,13 @@ use serde::{Deserialize, Deserializer};
 use symbolic_demangle::Demangle;
 
 use super::TAG;
+use super::anti_disassembly::AntiDisassemblyRuleConfig;
 use super::basic_block_split::{BasicBlockSplitConfig, BasicBlockSplitRuleConfig};
 use super::resolve_declare::ResolveDeclareRuleConfig;
 use crate::{pdebug, pwarn};
 
 const MAX_PATH_SEGMENTS: usize = 64;
-const SUPPORTED_PASS_NAMES: &[&str] = &["resolve_declare", "basic_block_split"];
+const SUPPORTED_PASS_NAMES: &[&str] = &["resolve_declare", "basic_block_split", "anti_disassembly"];
 
 /// 规则键（snake_case）到日志展示名（PascalCase）的映射。
 #[inline]
@@ -39,6 +40,7 @@ fn pass_display_name(pass_name: &str) -> &str {
         "slice_obfuscation" => "SliceObfuscation",
         "resolve_declare" => "ResolveDeclare",
         "basic_block_split" => "BasicBlockSplit",
+        "anti_disassembly" => "AntiDisassembly",
         other => other,
     }
 }
@@ -429,6 +431,7 @@ pub struct TargetFuncConfig {
 pub enum PassRule {
     ResolveDeclare(ResolveDeclareRuleConfig),
     BasicBlockSplit(BasicBlockSplitRuleConfig),
+    AntiDisassembly(AntiDisassemblyRuleConfig),
 }
 
 impl PassRule {
@@ -437,6 +440,7 @@ impl PassRule {
         match self {
             Self::ResolveDeclare(_) => "resolve_declare",
             Self::BasicBlockSplit(_) => "basic_block_split",
+            Self::AntiDisassembly(_) => "anti_disassembly",
         }
     }
 
@@ -444,15 +448,23 @@ impl PassRule {
     pub fn as_resolve_declare(&self) -> Option<&ResolveDeclareRuleConfig> {
         match self {
             Self::ResolveDeclare(cfg) => Some(cfg),
-            Self::BasicBlockSplit(_) => None,
+            Self::BasicBlockSplit(_) | Self::AntiDisassembly(_) => None,
         }
     }
 
     #[inline]
     pub fn as_basic_block_split(&self) -> Option<&BasicBlockSplitRuleConfig> {
         match self {
-            Self::ResolveDeclare(_) => None,
             Self::BasicBlockSplit(cfg) => Some(cfg),
+            Self::ResolveDeclare(_) | Self::AntiDisassembly(_) => None,
+        }
+    }
+
+    #[inline]
+    pub fn as_anti_disassembly(&self) -> Option<&AntiDisassemblyRuleConfig> {
+        match self {
+            Self::AntiDisassembly(cfg) => Some(cfg),
+            Self::ResolveDeclare(_) | Self::BasicBlockSplit(_) => None,
         }
     }
 
@@ -460,6 +472,7 @@ impl PassRule {
         match self {
             Self::ResolveDeclare(cfg) => cfg.finalize(rule_index),
             Self::BasicBlockSplit(cfg) => cfg.finalize(bbs_cfg, rule_index),
+            Self::AntiDisassembly(cfg) => cfg.finalize(rule_index),
         }
     }
 }
@@ -490,6 +503,9 @@ where
                     }
                     "basic_block_split" => {
                         PassRule::BasicBlockSplit(map.next_value::<BasicBlockSplitRuleConfig>()?)
+                    }
+                    "anti_disassembly" => {
+                        PassRule::AntiDisassembly(map.next_value::<AntiDisassemblyRuleConfig>()?)
                     }
                     _ => {
                         return Err(de::Error::unknown_field(&key, SUPPORTED_PASS_NAMES));
@@ -1257,6 +1273,7 @@ impl ParsedSym {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::conf::anti_disassembly::AntiDisassemblyConfig;
     use crate::utils::conf::basic_block_split::PredLevel;
 
     fn rule(path: &[&str], func: Option<&str>) -> TargetFuncRule {
@@ -1783,12 +1800,65 @@ mod tests {
             func = "old_key"
             passes = { BasicBlockSplit = {} }
             "#,
+            r#"
+            [[rules]]
+            func = "bad_anti_field"
+            passes = { anti_disassembly = { enabled = true } }
+            "#,
         ] {
             assert!(
                 toml::from_str::<TargetFuncConfig>(raw).is_err(),
                 "应拒绝非法配置:\n{raw}"
             );
         }
+    }
+
+    #[test]
+    fn test_anti_disassembly_rule_config_and_finalize() {
+        let mut cfg: TargetFuncConfig = toml::from_str(
+            r#"
+            [[rules]]
+            func = "tuned_anti"
+            passes = { anti_disassembly = {
+                max_sites_per_function = 2,
+                block_pct = 150,
+                count = 99,
+                garbage = 0,
+            } }
+
+            [[rules]]
+            func = "wildcard_anti"
+            "#,
+        )
+        .expect("anti_disassembly 规则配置应当成功解析");
+
+        let base = AntiDisassemblyConfig::default();
+        let decision = cfg.decide("tuned_anti", "anti_disassembly");
+        let TargetDecision::Explicit {
+            config: Some(PassRule::AntiDisassembly(rule_cfg)),
+        } = decision
+        else {
+            panic!("tuned_anti 应命中 anti_disassembly 规则: {decision:?}");
+        };
+        let resolved = rule_cfg.resolve(&base);
+        assert_eq!(resolved.max_sites_per_function, 2);
+        assert_eq!(resolved.block_pct, 150);
+        assert_eq!(resolved.count, 99);
+        assert_eq!(resolved.garbage, 0);
+
+        cfg.finalize(&BasicBlockSplitConfig::default());
+        let rule_cfg = cfg.rules[0]
+            .passes
+            .get("anti_disassembly")
+            .and_then(PassRule::as_anti_disassembly)
+            .expect("存在 anti_disassembly 规则");
+        assert_eq!(rule_cfg.max_sites_per_function, Some(2));
+        assert_eq!(rule_cfg.block_pct, Some(100));
+        assert_eq!(rule_cfg.count, Some(8));
+        assert_eq!(rule_cfg.garbage, Some(1));
+
+        let decision = cfg.decide("wildcard_anti", "anti_disassembly");
+        assert_eq!(decision, TargetDecision::Explicit { config: None });
     }
 
     #[test]

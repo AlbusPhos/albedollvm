@@ -1,0 +1,42 @@
+// SPDX-License-Identifier: MPL-2.0
+//
+// Copyright (c) 2026 AlbusPhos <owo.zzz@proton.me>
+//
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+// tests/passes/anti_disassembly/test_cargo_stress.rs
+
+#[path = "../../common/mod.rs"]
+mod common;
+
+#[test]
+fn run() {
+    let toml = r#"
+        [rust_toolchain]
+        toolchain = "__TEST_TOOLCHAIN__"
+        allocator = "talc"
+
+        [anti_disassembly]
+        enabled = true
+        other_pct = 0
+        max_sites_per_function = 1
+        block_pct = 100
+        count = 1
+        garbage = 4
+
+        [[target_func.rules]]
+        path = ["poj_cargo"]
+        passes = { anti_disassembly = {} }
+        exclude = false
+    "#;
+
+    let bin_path = common::build_stress_sample(common::StressOptions {
+        suite_tag: "ad",
+        passes: "ad",
+        custom_toml: Some(toml),
+        ..Default::default()
+    });
+    common::run_stress_sample(&bin_path);
+}

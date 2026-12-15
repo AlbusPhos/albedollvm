@@ -14,10 +14,17 @@
 
 ### Added
 
+- 新增 `AntiDisassembly`（`ad`）Pass：通过 `rs2ir` 编译
+  `anti_disassembly!` 模板函数，并借助 `llvm-pass 0.4.1` 原生
+  `AlwaysInlinerPass` 与 `GlobalDCEPass` 在目标函数中注入反反汇编内联汇编；
+  仅支持 x86 / x86_64，接入 `target_func` 规则键 `anti_disassembly` 与规则级
+  覆盖配置。
 - 新增 [赞助说明](docs/sponsorship.md) 与 GitHub Sponsor 入口，支持 USDT（TRON TRC-20 / BNB Smart Chain BEP-20）。
 
 ### Changed
 
+- 升级 `llvm-pass` 依赖至 `0.4.1`，使用其新增原生 `AlwaysInlinerPass`、
+  `VerifierPass` 与 `FunctionRef` 属性/链接性辅助接口。
 - 统一 Pass 命名约定：`ModulePass::name()` 与日志标签使用 PascalCase
   （`RemoveLeak`、`RustRemovePanic`、`SliceObfuscation`、`ResolveDeclare`、
   `BasicBlockSplit`），配置段、`target_func` 规则键与 `-C passes` 长名统一使用

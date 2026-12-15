@@ -193,6 +193,40 @@ path = "tests/passes/basic_block_split/test_cargo_cross_linux_x86_64-pc-windows-
 name = "basic_block_split_cargo_cross_macos_x86_64_pc_windows_gnu"
 path = "tests/passes/basic_block_split/test_cargo_cross_macos_x86_64-pc-windows-gnu.rs"
 
+# ---- anti_disassembly ----
+
+[[test]]
+name = "anti_disassembly_ir_disabled"
+path = "tests/passes/anti_disassembly/test_ir_disabled.rs"
+
+[[test]]
+name = "anti_disassembly_ir_inject"
+path = "tests/passes/anti_disassembly/test_ir_inject.rs"
+
+[[test]]
+name = "anti_disassembly_ir_target_skip"
+path = "tests/passes/anti_disassembly/test_ir_target_skip.rs"
+
+[[test]]
+name = "anti_disassembly_ir_unsupported_arch"
+path = "tests/passes/anti_disassembly/test_ir_unsupported_arch.rs"
+
+[[test]]
+name = "anti_disassembly_cargo_e2e"
+path = "tests/passes/anti_disassembly/test_cargo_e2e.rs"
+
+[[test]]
+name = "anti_disassembly_cargo_stress"
+path = "tests/passes/anti_disassembly/test_cargo_stress.rs"
+
+[[test]]
+name = "anti_disassembly_cargo_cross_linux_x86_64_pc_windows_gnu"
+path = "tests/passes/anti_disassembly/test_cargo_cross_linux_x86_64-pc-windows-gnu.rs"
+
+[[test]]
+name = "anti_disassembly_cargo_cross_macos_x86_64_pc_windows_gnu"
+path = "tests/passes/anti_disassembly/test_cargo_cross_macos_x86_64-pc-windows-gnu.rs"
+
 # ---- test harness ----
 
 [[test]]
@@ -212,7 +246,7 @@ llvm23-link = ["llvm-pass/llvm23-link"]
 
 
 [dependencies]
-llvm-pass = { version = "0.4", default-features = false, features = ["inkwell"] }
+llvm-pass = { version = "0.4.1", default-features = false, features = ["inkwell"] }
 lib-unknown = { version = "0.8.1", features = ["default"]}
 rustc-demangle = "0.1"
 regex = "1"

@@ -28,4 +28,7 @@ pub(crate) use rewrite::{
 
 pub(crate) use rs2ir::{mem_builtins_ir, to_ir};
 
-pub(crate) use stubs::{BbsPredicateTier, PREDICATES, predicates_ir, resolve_sym_multi, slice2fn};
+pub(crate) use stubs::{
+    BbsPredicateTier, PREDICATES, anti_disassembly_markers_ir, predicates_ir, resolve_sym_multi,
+    slice2fn,
+};

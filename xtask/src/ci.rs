@@ -31,6 +31,7 @@ const PASS_ALIASES: &[(&str, &str)] = &[
     ("so", "slice_obfuscation"),
     ("rd", "resolve_declare"),
     ("bbs", "basic_block_split"),
+    ("ad", "anti_disassembly"),
 ];
 
 #[derive(Debug, Args)]
@@ -570,6 +571,7 @@ mod tests {
             "slice_obfuscation",
             "resolve_declare",
             "basic_block_split",
+            "anti_disassembly",
         ] {
             let pass_targets = targets
                 .get(pass)

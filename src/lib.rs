@@ -14,7 +14,8 @@ mod passes;
 mod utils;
 
 use crate::passes::{
-    basic_block_split, remove_leak, resolve_declare, rust_remove_panic, slice_obfuscation,
+    anti_disassembly, basic_block_split, remove_leak, resolve_declare, rust_remove_panic,
+    slice_obfuscation,
 };
 use llvm_pass::*;
 
@@ -43,6 +44,12 @@ export_llvm_plugin! {
             }
             "basic_block_split" | "bbs" => {
                 mpm.add_pass(basic_block_split::BasicBlockSplitPass);
+                true
+            }
+            "anti_disassembly" | "ad" => {
+                mpm.add_pass(anti_disassembly::AntiDisassemblyPass);
+                mpm.add_always_inliner();
+                mpm.add_global_dce();
                 true
             }
             _ => false,

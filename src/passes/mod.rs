@@ -8,6 +8,7 @@
 
 // src/passes/mod.rs
 
+pub mod anti_disassembly;
 pub mod basic_block_split;
 pub mod remove_leak;
 pub mod resolve_declare;
@@ -21,6 +22,10 @@ mod tests {
 
     #[test]
     fn module_pass_names_are_pascal_case() {
+        assert_eq!(
+            ModulePass::name(&anti_disassembly::AntiDisassemblyPass),
+            "AntiDisassembly"
+        );
         assert_eq!(ModulePass::name(&remove_leak::RemoveLeakPass), "RemoveLeak");
         assert_eq!(
             ModulePass::name(&rust_remove_panic::RustRemovePanicPass),

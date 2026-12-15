@@ -37,7 +37,7 @@ Cargo 目标名统一为 `<pass>_<layer>_<scenario>`；场景配置就近内联�
 - `test_cargo_cross_linux_x86_64-pc-windows-gnu.rs`（Cargo 目标名 `<pass>_cargo_cross_linux_x86_64_pc_windows_gnu`）：`#![cfg(target_os = "linux")]` 门控；构建 PE 后由 harness 自动通过 `wine` / `wine64` 运行，验证效果与运行期正确性。
 - `test_cargo_cross_macos_x86_64-pc-windows-gnu.rs`（Cargo 目标名 `<pass>_cargo_cross_macos_x86_64_pc_windows_gnu`）：`#![cfg(target_os = "macos")]` 门控；构建 PE 后同样由 harness 调用 Wine 运行，并保留 PE 静态效果断言。
 - harness 为非 Windows 宿主上的 `.exe` 自动选择 Wine；测试配置中的 `[rust_toolchain] target` 与构建 target 保持一致。
-- 各 Pass 验证内容与对应 `test_cargo_e2e.rs` 对齐：`remove_leak` / `slice_obfuscation` 检查 PE 中明文擦除与运行期解密，`rust_remove_panic` 检查 Wine 下的异常终止与无 panic 文本，`resolve_declare` 检查 PE 导入表差分与运行期 ABI 自检，`basic_block_split` 检查谓词桩链接与完整语义自检。
+- 各 Pass 验证内容与对应 `test_cargo_e2e.rs` 对齐：`remove_leak` / `slice_obfuscation` 检查 PE 中明文擦除与运行期解密，`rust_remove_panic` 检查 Wine 下的异常终止与无 panic 文本，`resolve_declare` 检查 PE 导入表差分与运行期 ABI 自检，`basic_block_split` 检查谓词桩链接与完整语义自检，`anti_disassembly` 检查 x86 / x86_64 模板注入后的运行期语义。
 - 跨目标运行时，测试 harness 会向 `rs2ir` 注入与本次构建一致的 `OLLVM_TEST_TARGET`；若目标工具链未安装对应目标标准库，`rs2ir` 会自动回退到 `-Z build-std`（`allocator = "std"` 时含 `std`），仅需 `rust-src`。
 - 本机依赖：
   - Linux：Wine 与 MinGW-w64 交叉链接器，例如 Debian / Ubuntu：
@@ -51,7 +51,7 @@ Cargo 目标名统一为 `<pass>_<layer>_<scenario>`；场景配置就近内联�
 
 ## 工具链自动探测与 LLVM 版本
 
-> 项目支持范围为 LLVM 21 ~ 23。`resolve_declare` / `slice_obfuscation` 的测试会调用 `rs2ir`，其临时工程依赖要求 Rust 1.92+；LLVM 21 ~ 23 都有满足条件的匹配工具链，因此三版均可运行完整测试。`slice_obfuscation` 压测按 `module` 规则混淆样例自身的全部常量数组，避免 `other_pct = 100` 全量抽样在大依赖（如 `gimli`）上触发数分钟的单次 IR 合成。
+> 项目支持范围为 LLVM 21 ~ 23。`resolve_declare` / `slice_obfuscation` / `anti_disassembly` 的测试会调用 `rs2ir`，其临时工程依赖要求 Rust 1.92+；LLVM 21 ~ 23 都有满足条件的匹配工具链，因此三版均可运行完整测试。`slice_obfuscation` 压测按 `module` 规则混淆样例自身的全部常量数组，避免 `other_pct = 100` 全量抽样在大依赖（如 `gimli`）上触发数分钟的单次 IR 合成。
 
 工具链自动探测优先使用 `OLLVM_TEST_TOOLCHAIN`（会校验 LLVM 主版本）；未设置时通过 `rustup toolchain list` 枚举本机工具链，按 `tests/common/toolchain.rs` 的 LLVM ↔ Rust 规则表排序，再用 `rustc -vV` 实测裁决。匹配 LLVM 但缺少 `rust-src` 时，纯 IR 测试仍可运行；Cargo 端到端测试会在启动前给出 `rustup component add rust-src` 的安装提示。
 

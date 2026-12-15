@@ -8,6 +8,7 @@
 
 // src/utils/conf.rs
 
+pub mod anti_disassembly;
 pub mod basic_block_split;
 pub mod default_rules;
 pub mod remove_leak;
@@ -42,6 +43,7 @@ pub struct OllvmConfig {
     pub slice_obfuscation: slice_obfuscation::SliceObfuscationConfig,
     pub resolve_declare: resolve_declare::ResolveDeclareConfig,
     pub basic_block_split: basic_block_split::BasicBlockSplitConfig,
+    pub anti_disassembly: anti_disassembly::AntiDisassemblyConfig,
 }
 
 impl OllvmConfig {
@@ -52,6 +54,7 @@ impl OllvmConfig {
         cfg.slice_obfuscation.finalize();
         cfg.resolve_declare.finalize();
         cfg.basic_block_split.finalize();
+        cfg.anti_disassembly.finalize();
         let bbs_cfg = &cfg.basic_block_split;
         cfg.target_func.finalize(bbs_cfg);
         cfg
