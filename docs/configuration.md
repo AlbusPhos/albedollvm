@@ -25,6 +25,7 @@
 | `[basic_block_split]` | 基本块切分混淆 | [passes/basic_block_split.md](passes/basic_block_split.md) |
 | `[control_flow_flattening]` | PRNG 控制流平坦化 | [passes/control_flow_flattening.md](passes/control_flow_flattening.md) |
 | `[anti_disassembly]` | 反反汇编模板注入（仅 x86 / x86_64） | [passes/anti_disassembly.md](passes/anti_disassembly.md) |
+| `[instruction_substitute]` | MBA 指令替换与常量分裂 | [passes/instruction_substitute.md](passes/instruction_substitute.md) |
 
 ### `[rust_toolchain]`
 
@@ -115,6 +116,7 @@ pred_level = "mixed"
 | `basic_block_split` | 见下方规则覆盖字段表；空表 `{}` 表示显式启用但完全继承 `[basic_block_split]` |
 | `control_flow_flattening` | `max_flatten_blocks`、`max_native_switch_cases`、`max_fix_stack_iters`、`decoy_cases`、`splitmix64_weight`、`xoshiro_weight`、`cwg_weight`（均为可选覆盖；未设置继承 `[control_flow_flattening]`，详见 [control_flow_flattening.md](passes/control_flow_flattening.md)） |
 | `anti_disassembly` | `max_sites_per_function`、`block_pct`、`count`、`garbage`（均为可选覆盖；未设置继承 `[anti_disassembly]`，详见 [anti_disassembly.md](passes/anti_disassembly.md)） |
+| `instruction_substitute` | `max_total_insts`、`inst_pct`、`const_pct`、`min_bitwidth` 与 10 个 MBA 变体权重（均为可选覆盖；未设置继承 `[instruction_substitute]`，详见 [instruction_substitute.md](passes/instruction_substitute.md)） |
 
 `basic_block_split` 规则可覆盖字段（未设置字段继承全局 `[basic_block_split]`）：
 
@@ -129,7 +131,7 @@ pred_level = "mixed"
 | `bogus_max` | `Option<usize>` | 垃圾块最大数量；小于有效 `bogus_min` 时修正为 `bogus_min` |
 | `pred_level` | `Option<"fast" / "medium" / "heavy" / "mixed">` | 不透明谓词强度层级 |
 
-`[basic_block_split]` 的 `enabled`、`other_pct` 和 `mandatory_blocks` 是 Pass 级/未命中规则时的全局字段，不能写入 `basic_block_split` 规则表；同理，`[control_flow_flattening]` 的 `enabled`、`other_pct` 也不能写入其规则表。
+`[basic_block_split]` 的 `enabled`、`other_pct` 和 `mandatory_blocks` 是 Pass 级/未命中规则时的全局字段，不能写入 `basic_block_split` 规则表；同理，`[control_flow_flattening]` 与 `[instruction_substitute]` 的 `enabled`、`other_pct` 也不能写入各自规则表。
 
 匹配与决策语义：
 

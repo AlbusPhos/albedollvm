@@ -38,6 +38,7 @@ Albedollvm 是一个以 `cdylib` 形式构建的 LLVM 树外 Pass 插件，通�
 | [`BasicBlockSplit`](docs/passes/basic_block_split.md)（`bbs`） | 将长基本块切分并以不透明谓词守卫，注入垃圾块破坏直块线性结构 |
 | [`ControlFlowFlattening`](docs/passes/control_flow_flattening.md)（`cff`） | 将函数改写为 PRNG 状态机分发器，函数外 helper 推进栈上 PRNG 状态 |
 | [`AntiDisassembly`](docs/passes/anti_disassembly.md)（`ad`） | 通过 `anti_disassembly!` 模板注入反反汇编内联汇编（仅 x86 / x86_64） |
+| [`InstructionSubstitute`](docs/passes/instruction_substitute.md)（`is`） | 整数二元运算 / `eq`/`ne` 的 MBA 等价替换与 `ConstantInt` 常量分裂 |
 
 ## 快速开始
 

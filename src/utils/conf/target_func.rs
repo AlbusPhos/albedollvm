@@ -28,6 +28,7 @@ use super::basic_block_split::{BasicBlockSplitConfig, BasicBlockSplitRuleConfig}
 use super::control_flow_flattening::{
     ControlFlowFlatteningConfig, ControlFlowFlatteningRuleConfig,
 };
+use super::instruction_substitute::InstructionSubstituteRuleConfig;
 use super::resolve_declare::ResolveDeclareRuleConfig;
 use crate::{pdebug, pwarn};
 
@@ -37,6 +38,7 @@ const SUPPORTED_PASS_NAMES: &[&str] = &[
     "basic_block_split",
     "control_flow_flattening",
     "anti_disassembly",
+    "instruction_substitute",
 ];
 
 /// 规则键（snake_case）到日志展示名（PascalCase）的映射。
@@ -50,6 +52,7 @@ fn pass_display_name(pass_name: &str) -> &str {
         "basic_block_split" => "BasicBlockSplit",
         "control_flow_flattening" => "ControlFlowFlattening",
         "anti_disassembly" => "AntiDisassembly",
+        "instruction_substitute" => "InstructionSubstitute",
         other => other,
     }
 }
@@ -442,6 +445,7 @@ pub enum PassRule {
     BasicBlockSplit(BasicBlockSplitRuleConfig),
     ControlFlowFlattening(ControlFlowFlatteningRuleConfig),
     AntiDisassembly(AntiDisassemblyRuleConfig),
+    InstructionSubstitute(InstructionSubstituteRuleConfig),
 }
 
 impl PassRule {
@@ -452,6 +456,7 @@ impl PassRule {
             Self::BasicBlockSplit(_) => "basic_block_split",
             Self::ControlFlowFlattening(_) => "control_flow_flattening",
             Self::AntiDisassembly(_) => "anti_disassembly",
+            Self::InstructionSubstitute(_) => "instruction_substitute",
         }
     }
 
@@ -461,7 +466,8 @@ impl PassRule {
             Self::ResolveDeclare(cfg) => Some(cfg),
             Self::BasicBlockSplit(_)
             | Self::ControlFlowFlattening(_)
-            | Self::AntiDisassembly(_) => None,
+            | Self::AntiDisassembly(_)
+            | Self::InstructionSubstitute(_) => None,
         }
     }
 
@@ -469,9 +475,10 @@ impl PassRule {
     pub fn as_basic_block_split(&self) -> Option<&BasicBlockSplitRuleConfig> {
         match self {
             Self::BasicBlockSplit(cfg) => Some(cfg),
-            Self::ResolveDeclare(_) | Self::ControlFlowFlattening(_) | Self::AntiDisassembly(_) => {
-                None
-            }
+            Self::ResolveDeclare(_)
+            | Self::ControlFlowFlattening(_)
+            | Self::AntiDisassembly(_)
+            | Self::InstructionSubstitute(_) => None,
         }
     }
 
@@ -479,7 +486,10 @@ impl PassRule {
     pub fn as_control_flow_flattening(&self) -> Option<&ControlFlowFlatteningRuleConfig> {
         match self {
             Self::ControlFlowFlattening(cfg) => Some(cfg),
-            Self::ResolveDeclare(_) | Self::BasicBlockSplit(_) | Self::AntiDisassembly(_) => None,
+            Self::ResolveDeclare(_)
+            | Self::BasicBlockSplit(_)
+            | Self::AntiDisassembly(_)
+            | Self::InstructionSubstitute(_) => None,
         }
     }
 
@@ -487,9 +497,21 @@ impl PassRule {
     pub fn as_anti_disassembly(&self) -> Option<&AntiDisassemblyRuleConfig> {
         match self {
             Self::AntiDisassembly(cfg) => Some(cfg),
-            Self::ResolveDeclare(_) | Self::BasicBlockSplit(_) | Self::ControlFlowFlattening(_) => {
-                None
-            }
+            Self::ResolveDeclare(_)
+            | Self::BasicBlockSplit(_)
+            | Self::ControlFlowFlattening(_)
+            | Self::InstructionSubstitute(_) => None,
+        }
+    }
+
+    #[inline]
+    pub fn as_instruction_substitute(&self) -> Option<&InstructionSubstituteRuleConfig> {
+        match self {
+            Self::InstructionSubstitute(cfg) => Some(cfg),
+            Self::ResolveDeclare(_)
+            | Self::BasicBlockSplit(_)
+            | Self::ControlFlowFlattening(_)
+            | Self::AntiDisassembly(_) => None,
         }
     }
 
@@ -504,6 +526,7 @@ impl PassRule {
             Self::BasicBlockSplit(cfg) => cfg.finalize(bbs_cfg, rule_index),
             Self::ControlFlowFlattening(cfg) => cfg.finalize(rule_index),
             Self::AntiDisassembly(cfg) => cfg.finalize(rule_index),
+            Self::InstructionSubstitute(cfg) => cfg.finalize(rule_index),
         }
     }
 }
@@ -541,6 +564,9 @@ where
                     "anti_disassembly" => {
                         PassRule::AntiDisassembly(map.next_value::<AntiDisassemblyRuleConfig>()?)
                     }
+                    "instruction_substitute" => PassRule::InstructionSubstitute(
+                        map.next_value::<InstructionSubstituteRuleConfig>()?,
+                    ),
                     _ => {
                         return Err(de::Error::unknown_field(&key, SUPPORTED_PASS_NAMES));
                     }
@@ -1843,6 +1869,11 @@ mod tests {
             func = "bad_anti_field"
             passes = { anti_disassembly = { enabled = true } }
             "#,
+            r#"
+            [[rules]]
+            func = "bad_is_field"
+            passes = { instruction_substitute = { enabled = true } }
+            "#,
         ] {
             assert!(
                 toml::from_str::<TargetFuncConfig>(raw).is_err(),
@@ -1899,6 +1930,61 @@ mod tests {
         assert_eq!(rule_cfg.garbage, Some(1));
 
         let decision = cfg.decide("wildcard_anti", "anti_disassembly");
+        assert_eq!(decision, TargetDecision::Explicit { config: None });
+    }
+
+    #[test]
+    fn test_instruction_substitute_rule_config_and_finalize() {
+        let mut cfg: TargetFuncConfig = toml::from_str(
+            r#"
+            [[rules]]
+            func = "tuned_is"
+            passes = { instruction_substitute = {
+                max_total_insts = 0,
+                inst_pct = 150,
+                const_pct = 120,
+                min_bitwidth = 1,
+                sub_vianeg_weight = 7,
+            } }
+
+            [[rules]]
+            func = "wildcard_is"
+            "#,
+        )
+        .expect("instruction_substitute 规则配置应当成功解析");
+
+        let base =
+            crate::utils::conf::instruction_substitute::InstructionSubstituteConfig::default();
+        let decision = cfg.decide("tuned_is", "instruction_substitute");
+        let TargetDecision::Explicit {
+            config: Some(PassRule::InstructionSubstitute(rule_cfg)),
+        } = decision
+        else {
+            panic!("tuned_is 应命中 instruction_substitute 规则: {decision:?}");
+        };
+        let resolved = rule_cfg.resolve(&base);
+        assert_eq!(resolved.max_total_insts, 0);
+        assert_eq!(resolved.inst_pct, 150);
+        assert_eq!(resolved.const_pct, 120);
+        assert_eq!(resolved.min_bitwidth, 1);
+        assert_eq!(resolved.sub_vianeg_weight, 7);
+
+        cfg.finalize(
+            &BasicBlockSplitConfig::default(),
+            &ControlFlowFlatteningConfig::default(),
+        );
+        let rule_cfg = cfg.rules[0]
+            .passes
+            .get("instruction_substitute")
+            .and_then(PassRule::as_instruction_substitute)
+            .expect("存在 instruction_substitute 规则");
+        assert_eq!(rule_cfg.max_total_insts, Some(1));
+        assert_eq!(rule_cfg.inst_pct, Some(100));
+        assert_eq!(rule_cfg.const_pct, Some(100));
+        assert_eq!(rule_cfg.min_bitwidth, Some(2));
+        assert_eq!(rule_cfg.sub_vianeg_weight, Some(7));
+
+        let decision = cfg.decide("wildcard_is", "instruction_substitute");
         assert_eq!(decision, TargetDecision::Explicit { config: None });
     }
 

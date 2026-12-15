@@ -35,7 +35,7 @@ LLVM 主版本通过互斥 Cargo 特性选择（必须且只能启用一个）�
 | L3 | `OLLVM_TEST_TOOLCHAIN=<钉版> cargo test --no-default-features --features llvm<XX> --locked` | 匹配工具链 + `rust-src` |
 
 - CI 在 push / PR 到 `main` 时执行 `fmt`、`symbols`、LLVM 21~23 的 `check` + `clippy`、完整测试矩阵、MSRV（`1.92.0` + `llvm23`）与 `docs`。
-- 所有 push（含 `main`）与 PR 的提交信息包含 `[TEST_PASSES pass1,pass2]` 时，`test` 矩阵只运行对应 Pass 的集成测试（目录名或短名 `rl`/`rp`/`so`/`rd`/`bbs`/`cff`/`ad`）；无标记或手动触发仍运行全量测试，定向模式不运行 `--lib` 与 `tests/toolchain_rules.rs`。本地预览：`cargo xtask ci-test-plan --message "[TEST_PASSES <pass>]"`。
+- 所有 push（含 `main`）与 PR 的提交信息包含 `[TEST_PASSES pass1,pass2]` 时，`test` 矩阵只运行对应 Pass 的集成测试（目录名或短名 `rl`/`rp`/`so`/`rd`/`bbs`/`cff`/`ad`/`is`）；无标记或手动触发仍运行全量测试，定向模式不运行 `--lib` 与 `tests/toolchain_rules.rs`。本地预览：`cargo xtask ci-test-plan --message "[TEST_PASSES <pass>]"`。
 - 测试调试：`cargo test --test <name> -- --nocapture`；`OLLVM_TEST_TARGET=<triple>` 覆盖目标三元组；插件日志级别由 harness 控制（IR 为 DEBUG，Cargo e2e 为 INFO）。
 
 ## 2. 新增 Pass 与测试落点

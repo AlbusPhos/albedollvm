@@ -14,6 +14,22 @@
 
 ### Added
 
+- 新增 `InstructionSubstitute`（`is`）Pass：移植旧 C++ `instruction_substitute`
+  的 MBA 指令替换与常量分裂能力，并改为 TOML 配置与函数级共享噪音对。
+  - 参数面与默认值保持源实现语义（`max_total_insts = 20000`、`inst_pct = 60`、
+    `const_pct = 35`、`min_bitwidth = 8`、`other_pct = 32` 与 10 个变体权重），
+    配置段为 `[instruction_substitute]`；
+  - 二元 `add/sub/xor/and/or` 与 `icmp eq/ne` 按权重随机替换为等价 MBA 表达式；
+    `ConstantInt` 操作数通过模块级 `__is_noise_pool` 全局量的两次 `volatile`
+    load 分裂为 `C ^ N1 ^ N2` / `C + N1 - N2`，每个函数只在入口块加载一次
+    共享噪音对并按目标位宽截断复用；
+  - 接入 `target_func` 规则键 `instruction_substitute` 与规则级覆盖配置，
+    不再使用旧 `__OLLVM_PASS_OBFUSCATE_FORCE__` 强制标记（改由显式规则强制）；
+  - 保留源实现的安全门控（switch/alloca/EH/GEP 结构体索引/内联汇编/musttail/
+    operand bundle/callee/intrinsic/immarg），并补充 naked 函数、不可达块与
+    非可插入 EH pad 跳过；仅存在常量分裂目标时才懒创建噪音池；
+  - 补齐 IR 级、配置单测、Cargo e2e、`poj_cargo` 压测与 Linux / macOS →
+    Windows 交叉编译测试矩阵。
 - 新增 `ControlFlowFlattening`（`cff`）Pass：移植旧 C++ PRNG 控制流平坦化思想（不迁移 XorDelta），
   通过 `rs2ir` 编译 `lib-unknown-rand` 的 `SplitMix64` / `Xoshiro256PlusPlus` / `Cwg64`
   `init`/`peek`/`consume` helper，函数入口在栈上分配不透明 PRNG 状态槽并通过指针调用 helper 推进状态；

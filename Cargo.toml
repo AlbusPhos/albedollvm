@@ -265,6 +265,44 @@ path = "tests/passes/control_flow_flattening/test_cargo_cross_linux_x86_64-pc-wi
 name = "control_flow_flattening_cargo_cross_macos_x86_64_pc_windows_gnu"
 path = "tests/passes/control_flow_flattening/test_cargo_cross_macos_x86_64-pc-windows-gnu.rs"
 
+# ---- instruction_substitute ----
+
+[[test]]
+name = "instruction_substitute_ir_substitute"
+path = "tests/passes/instruction_substitute/test_ir_substitute.rs"
+
+[[test]]
+name = "instruction_substitute_ir_disabled"
+path = "tests/passes/instruction_substitute/test_ir_disabled.rs"
+
+[[test]]
+name = "instruction_substitute_ir_target_skip"
+path = "tests/passes/instruction_substitute/test_ir_target_skip.rs"
+
+[[test]]
+name = "instruction_substitute_ir_edge_forms"
+path = "tests/passes/instruction_substitute/test_ir_edge_forms.rs"
+
+[[test]]
+name = "instruction_substitute_ir_max_insts"
+path = "tests/passes/instruction_substitute/test_ir_max_insts.rs"
+
+[[test]]
+name = "instruction_substitute_cargo_e2e"
+path = "tests/passes/instruction_substitute/test_cargo_e2e.rs"
+
+[[test]]
+name = "instruction_substitute_cargo_stress"
+path = "tests/passes/instruction_substitute/test_cargo_stress.rs"
+
+[[test]]
+name = "instruction_substitute_cargo_cross_linux_x86_64_pc_windows_gnu"
+path = "tests/passes/instruction_substitute/test_cargo_cross_linux_x86_64-pc-windows-gnu.rs"
+
+[[test]]
+name = "instruction_substitute_cargo_cross_macos_x86_64_pc_windows_gnu"
+path = "tests/passes/instruction_substitute/test_cargo_cross_macos_x86_64-pc-windows-gnu.rs"
+
 # ---- test harness ----
 
 [[test]]

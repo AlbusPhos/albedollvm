@@ -88,3 +88,21 @@ max_sites_per_function = 1 # 单函数最多注入的模板数量
 block_pct = 100            # 候选基本块被选为注入点的概率 (%)
 count = 1                  # anti_disassembly!(count = ...)
 garbage = 8                # anti_disassembly!(garbage = ...)
+
+[instruction_substitute]
+enabled = true
+other_pct = 32             # 未命中 target_func 规则时的函数抽样概率 (%)
+max_total_insts = 20000    # 单函数指令总数上限，超过则整函数跳过
+inst_pct = 60              # 候选二元/比较指令被替换的概率 (%)
+const_pct = 35             # 候选常量操作数被分裂的概率 (%)
+min_bitwidth = 8           # 参与替换的最小整数位宽（下限 2）
+add_xorand_weight = 50     # Add: (A^B) + ((A&B)<<1)
+add_orand_weight = 50      # Add: (A|B) + (A&B)
+sub_xorandnot_weight = 50  # Sub: (A^B) - ((~A&B)<<1)
+sub_vianeg_weight = 40     # Sub: A + (-B) 再走 AddXorAnd
+xor_orsuband_weight = 50   # Xor: (A|B) - (A&B)
+xor_addsuband_weight = 50  # Xor: (A+B) - ((A&B)<<1)
+and_orsubxor_weight = 50   # And: (A|B) - (A^B)
+and_demorgan_weight = 50   # And: ~(~A | ~B)
+or_andaddxor_weight = 50   # Or: (A&B) + (A^B)
+or_demorgan_weight = 50    # Or: ~(~A & ~B)

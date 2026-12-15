@@ -12,6 +12,7 @@ pub mod anti_disassembly;
 pub mod basic_block_split;
 pub mod control_flow_flattening;
 pub mod default_rules;
+pub mod instruction_substitute;
 pub mod remove_leak;
 pub mod resolve_declare;
 pub mod rust_remove_panic;
@@ -46,6 +47,7 @@ pub struct OllvmConfig {
     pub basic_block_split: basic_block_split::BasicBlockSplitConfig,
     pub control_flow_flattening: control_flow_flattening::ControlFlowFlatteningConfig,
     pub anti_disassembly: anti_disassembly::AntiDisassemblyConfig,
+    pub instruction_substitute: instruction_substitute::InstructionSubstituteConfig,
 }
 
 impl OllvmConfig {
@@ -58,6 +60,7 @@ impl OllvmConfig {
         cfg.basic_block_split.finalize();
         cfg.control_flow_flattening.finalize();
         cfg.anti_disassembly.finalize();
+        cfg.instruction_substitute.finalize();
         let bbs_cfg = &cfg.basic_block_split;
         let cff_cfg = &cfg.control_flow_flattening;
         cfg.target_func.finalize(bbs_cfg, cff_cfg);
