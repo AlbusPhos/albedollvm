@@ -45,14 +45,9 @@ static PANIC_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
         .expect("built-in RemovePanic regex")
 });
 
-#[inline]
-fn might_be_panic_symbol(raw_name: &str) -> bool {
-    raw_name.contains("panic") || raw_name.contains("unwind") || raw_name.contains("_failed")
-}
-
 fn is_panic_related(function: FunctionValue<'_>, demangle_buf: &mut String) -> bool {
     let name = function.get_name().to_string_lossy();
-    if !might_be_panic_symbol(&name) {
+    if !name.contains("panic") && !name.contains("unwind") && !name.contains("_failed") {
         return false;
     }
     let candidate = match try_demangle(&name) {
@@ -64,11 +59,6 @@ fn is_panic_related(function: FunctionValue<'_>, demangle_buf: &mut String) -> b
         Err(_) => name.as_ref(),
     };
     PANIC_PATTERN.is_match(candidate)
-}
-
-#[inline]
-fn enum_attr(ctx: ContextRef<'_>, name: &str) -> Attribute {
-    ctx.create_enum_attribute(Attribute::get_named_enum_kind_id(name), 0)
 }
 
 #[derive(Clone, Copy)]
@@ -107,12 +97,17 @@ impl<'ctx> Terminator<'ctx> {
             None => module.add_function(fn_name, callee_ty, None),
         };
 
-        let noreturn_attr = enum_attr(ctx, "noreturn");
-        let nounwind_attr = enum_attr(ctx, "nounwind");
-        let cold_attr = enum_attr(ctx, "cold");
+        let noreturn_attr =
+            ctx.create_enum_attribute(Attribute::get_named_enum_kind_id("noreturn"), 0);
         callee_fn.add_attribute(AttributeLoc::Function, noreturn_attr);
-        callee_fn.add_attribute(AttributeLoc::Function, nounwind_attr);
-        callee_fn.add_attribute(AttributeLoc::Function, cold_attr);
+        callee_fn.add_attribute(
+            AttributeLoc::Function,
+            ctx.create_enum_attribute(Attribute::get_named_enum_kind_id("nounwind"), 0),
+        );
+        callee_fn.add_attribute(
+            AttributeLoc::Function,
+            ctx.create_enum_attribute(Attribute::get_named_enum_kind_id("cold"), 0),
+        );
 
         let has_expected_ty = callee_fn.get_type() == callee_ty;
         // SAFETY: `callee_fn` 是当前模块中的 GlobalValue，直接获取其所属 Module 的 LLVMContextRef
@@ -130,26 +125,21 @@ impl<'ctx> Terminator<'ctx> {
         }
     }
 
-    /// 零分配获取参数切片（Exit 模式返回长度 1 切片，Trap 模式返回空切片）
-    #[inline]
-    fn basic_args(&self) -> &[BasicValueEnum<'ctx>] {
-        match &self.exit_arg {
+    fn build_terminate_call_before(&self, original: InstructionValue<'ctx>) -> CallSiteValue<'ctx> {
+        let args: &[BasicValueEnum<'ctx>] = match &self.exit_arg {
             Some(arg) => slice::from_ref(arg),
             None => &[],
-        }
-    }
-
-    fn build_terminate_call_before(&self, original: InstructionValue<'ctx>) -> CallSiteValue<'ctx> {
+        };
         if self.has_expected_ty
             && matches!(
                 original.get_opcode(),
                 InstructionOpcode::Call | InstructionOpcode::Invoke
             )
         {
-            // SAFETY: `original` 是块内合法的 Call/Invoke 指令
-            unsafe { original.build_call_preserving_bundles(self.callee_fn, self.basic_args(), "") }
+            // SAFETY: `original` 是块内合法的 Call/Invoke 指令。
+            unsafe { original.build_call_preserving_bundles(self.callee_fn, args, "") }
         } else {
-            // SAFETY: 显式指定函数类型以兼容签名不一致的已有函数声明以及 `CallBr`
+            // SAFETY: 显式指定函数类型以兼容签名不一致的已有声明与 CallBr。
             unsafe { self.build_call_with_explicit_type(original) }
         }
     }
@@ -246,15 +236,6 @@ fn find_direct_call_site(target: FunctionValue) -> Option<InstructionValue> {
     None
 }
 
-#[inline]
-fn neutralize_call_site<'ctx>(terminator: &Terminator<'ctx>, instruction: InstructionValue<'ctx>) {
-    let term_call = terminator.build_terminate_call_before(instruction);
-    term_call.add_attribute(AttributeLoc::Function, terminator.noreturn_attr);
-    unsafe {
-        instruction.change_to_unreachable();
-    }
-}
-
 fn gut_function<'ctx>(
     terminator: &Terminator<'ctx>,
     builder: &Builder<'ctx>,
@@ -322,7 +303,6 @@ impl ModulePass for RustRemovePanicPass {
         let terminator = Terminator::new(m, ctx);
         let builder = ctx.create_builder();
 
-        // 第一阶段：先统一掏空所有目标函数的函数体
         let mut gutted_funcs = 0usize;
         for &function in &targets {
             if !function.as_global_value().is_declaration() {
@@ -331,11 +311,15 @@ impl ModulePass for RustRemovePanicPass {
             }
         }
 
-        // 第二阶段：阻断剩余所有来自业务代码的直接调用点
         let mut replaced_calls = 0usize;
         for &function in &targets {
             while let Some(instruction) = find_direct_call_site(function) {
-                neutralize_call_site(&terminator, instruction);
+                let term_call = terminator.build_terminate_call_before(instruction);
+                term_call.add_attribute(AttributeLoc::Function, terminator.noreturn_attr);
+                // SAFETY: instruction 是扫描到的存活 Call/Invoke/CallBr 指令。
+                unsafe {
+                    instruction.change_to_unreachable();
+                }
                 replaced_calls += 1;
             }
         }

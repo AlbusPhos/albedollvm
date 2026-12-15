@@ -18,11 +18,8 @@ use walkdir::WalkDir;
 
 use super::util::{add_macho_name, normalize_macho};
 
-/// 从 macOS SDK 的 `.tbd` 文件收集导出符号。
-///
-/// 默认只扫描 resolver 的 `sys-auto-open` 目录：`usr/lib`、`usr/lib/system`
-/// （以及 SDK 中可能存在的 Cryptexes / Apple lib 目录）。`include_frameworks`
-/// 为 true 时额外扫描 Frameworks，用于显式放宽范围。
+/// 从 macOS SDK 的 `.tbd` 收集导出符号；默认仅扫 resolver auto-open 目录，
+/// `include_frameworks` 为 true 时额外扫描 Frameworks。
 pub(crate) fn collect_tbd_dir(root: &Path, include_frameworks: bool) -> Result<BTreeSet<String>> {
     let mut symbols = BTreeSet::new();
     for entry in WalkDir::new(root).follow_links(false) {
@@ -87,9 +84,7 @@ fn in_resolver_scope(root: &Path, path: &Path, include_frameworks: bool) -> bool
             || parent.starts_with("System/Library/PrivateFrameworks/"))
 }
 
-/// `.tbd` 是 YAML，但符号列表格式稳定；只扫描 `exports:` 块中的
-/// `symbols` / `weak-def-symbols`，跳过 `thread-local-symbols`
-/// （resolver 拒绝 TLS）、`objc-classes`、`objc-ivars` 等。
+/// 只收集 `exports:` 下的 `symbols` / `weak-def-symbols`，跳过 TLS 与 objc 条目。
 pub(crate) fn collect_tbd_text(text: &str, symbols: &mut BTreeSet<String>) {
     let mut in_exports = false;
     let mut symbol_key_indent = None;

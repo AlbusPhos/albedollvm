@@ -57,10 +57,7 @@ pub(crate) fn is_coff_symbol(name: &str) -> bool {
     is_c_ident(base)
 }
 
-/// 是否为系统 C ABI 名称：拒绝 Itanium C++ mangling（`_Z...` / `__Z...`）。
-///
-/// 与 `resolve_declare` 的“Mangled 声明保持原导入”策略一致；其余名字
-/// （包括合法的 `_Rename` 等 C 标识符）保持原样。
+/// 是否为系统 C ABI 名称（拒绝 Itanium C++ mangling）。
 pub(crate) fn is_c_abi_name(name: &str) -> bool {
     is_c_ident(name) && !name.starts_with("_Z") && !name.starts_with("__Z")
 }

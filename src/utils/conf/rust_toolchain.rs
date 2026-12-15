@@ -16,30 +16,25 @@ use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// 严格匹配合法的 Rust 工具链版本/通道名称（不含 target 后缀）：
-/// - 通道：`stable`、`beta`、`nightly` 及日期版本 `nightly-2026-04-02`
-/// - 版本：`1.98`、`1.98.0`
+/// 合法工具链名：`stable`/`beta`/`nightly[-YYYY-MM-DD]` 或 `1.98[.0]`。
 static TOOLCHAIN_REGEX: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(?:(?:stable|beta|nightly)(?:-\d{4}-\d{2}-\d{2})?|\d+\.\d+(?:\.\d+)?)$")
         .expect("内置 TOOLCHAIN_REGEX 正则编译失败")
 });
 
-/// 严格匹配合法的 Rust / LLVM Target Triple（2~4 段，如 `x86_64-unknown-linux-gnu`、`wasm32-wasip1`）
+/// 合法 Target Triple（2~4 段，如 `x86_64-unknown-linux-gnu`）。
 static TARGET_REGEX: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^[a-zA-Z][a-zA-Z0-9_]*-[a-zA-Z][a-zA-Z0-9_]*(?:-[a-zA-Z][a-zA-Z0-9_.]*){0,2}$")
         .expect("内置 TARGET_REGEX 正则编译失败")
 });
 
-/// 匹配 POSIX 与 Windows 绝对路径中的单个路径段
+/// POSIX / Windows 绝对路径中的单个路径段。
 static TARGET_DIR_SEGMENT_REGEX: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^[a-zA-Z0-9_.][a-zA-Z0-9_.\-]*$")
         .expect("内置 TARGET_DIR_SEGMENT_REGEX 正则编译失败")
 });
 
 /// `[rust_toolchain]` 顶层配置。
-///
-/// `rs2ir` 使用的工具链、目标与构建目录；字段默认值与约束见各字段注释，
-/// 完整示例见 `ollvm.toml` 与 README。
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct RustToolchainConfig {
@@ -70,11 +65,11 @@ pub enum Allocator {
 impl Default for RustToolchainConfig {
     fn default() -> Self {
         Self {
-            toolchain: default_toolchain(),
+            toolchain: "stable".to_owned(),
             target: None,
             target_dir: default_target_dir(),
             allocator: Allocator::default(),
-            talc_heap_size: default_talc_heap_size(),
+            talc_heap_size: Self::DEFAULT_TALC_HEAP_SIZE,
         }
     }
 }
@@ -90,9 +85,9 @@ impl RustToolchainConfig {
     pub(super) fn finalize(&mut self) {
         let trimmed_tc = self.toolchain.trim().trim_start_matches('+');
         if trimmed_tc.is_empty() {
-            self.toolchain = default_toolchain();
+            self.toolchain = "stable".to_owned();
         } else if !Self::is_valid_toolchain(trimmed_tc) {
-            let fallback = default_toolchain();
+            let fallback = "stable".to_owned();
             pwarn!(
                 TAG,
                 "[rust_toolchain] toolchain = '{}' 未通过版本正则校验（请勿混入 target 后缀），已回退为 '{}'。",
@@ -145,7 +140,7 @@ impl RustToolchainConfig {
         }
 
         if !Self::is_valid_talc_heap_size(self.talc_heap_size) {
-            let fallback = default_talc_heap_size();
+            let fallback = Self::DEFAULT_TALC_HEAP_SIZE;
             pwarn!(
                 TAG,
                 "[rust_toolchain] talc_heap_size = {} 超出安全范围（{} ~ {} 字节），已回退为 {}。",
@@ -186,12 +181,6 @@ impl RustToolchainConfig {
     #[inline]
     pub fn talc_heap_size(&self) -> usize {
         self.talc_heap_size
-    }
-
-    /// 判断当前分配器配置是否为 `no_std` 模式（即 `"talc"` 或 `"libc"`）
-    #[inline]
-    pub fn is_no_std(&self) -> bool {
-        matches!(self.allocator, Allocator::Libc | Allocator::Talc)
     }
 
     /// 获取供 `cargo +<toolchain>` 或 `rustc +<toolchain>` 使用的参数
@@ -240,26 +229,13 @@ impl RustToolchainConfig {
     }
 }
 
-fn default_toolchain() -> String {
-    "stable".to_owned()
-}
-
 fn default_target_dir() -> String {
     let day = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| elapsed.as_secs() / 86_400)
         .unwrap_or(0);
-    let (year, month, day) = civil_date_from_unix_days(day);
-    std::env::temp_dir()
-        .join("albedollvm")
-        .join(format!("target_{year:04}_{month:02}_{day:02}"))
-        .to_string_lossy()
-        .into_owned()
-}
-
-/// 将 Unix 天数转换为公历日期（Howard Hinnant 算法）
-fn civil_date_from_unix_days(days: u64) -> (i32, u32, u32) {
-    let z = i64::try_from(days).unwrap_or(i64::MAX) + 719_468;
+    // Howard Hinnant 的 Unix 天数转公历算法。
+    let z = i64::try_from(day).unwrap_or(i64::MAX) + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let doe = (z - era * 146_097) as u64;
     let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
@@ -269,14 +245,16 @@ fn civil_date_from_unix_days(days: u64) -> (i32, u32, u32) {
     let day = doy - (153 * mp + 2) / 5 + 1;
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = if month <= 2 { y + 1 } else { y };
-    (year as i32, month as u32, day as u32)
+    std::env::temp_dir()
+        .join("albedollvm")
+        .join(format!("target_{year:04}_{month:02}_{day:02}"))
+        .to_string_lossy()
+        .into_owned()
 }
 
-/// 去除绝对路径末尾的一个平台分隔符；根路径本身保持不变
+/// 去除绝对路径末尾的一个平台分隔符；根路径本身保持不变。
 fn normalize_absolute_target_dir(path: &str) -> Option<String> {
-    if !is_absolute_target_dir(path) {
-        return None;
-    }
+    absolute_target_dir_segments(path)?;
     let separator = if path.contains('\\') && !path.contains('/') {
         '\\'
     } else {
@@ -299,11 +277,7 @@ fn normalize_absolute_target_dir(path: &str) -> Option<String> {
     }
 }
 
-fn is_absolute_target_dir(path: &str) -> bool {
-    absolute_target_dir_segments(path).is_some()
-}
-
-/// 返回绝对路径的普通路径段；无法识别为受支持的绝对路径时返回 `None`
+/// 返回绝对路径的普通路径段；无法识别为受支持的绝对路径时返回 `None`。
 fn absolute_target_dir_segments(path: &str) -> Option<Vec<&str>> {
     if path.starts_with('/') && !path.contains('\\') {
         return Some(path.split('/').skip(1).collect());
@@ -343,10 +317,6 @@ fn absolute_target_dir_segments(path: &str) -> Option<Vec<&str>> {
         return None;
     }
     Some(segments.collect())
-}
-
-fn default_talc_heap_size() -> usize {
-    RustToolchainConfig::DEFAULT_TALC_HEAP_SIZE
 }
 
 #[cfg(test)]

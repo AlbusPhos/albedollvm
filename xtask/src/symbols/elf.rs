@@ -18,11 +18,7 @@ use walkdir::WalkDir;
 
 use super::util::is_c_abi_name;
 
-/// 与 `lib-unknown-sys` 的 `sys-auto-open` 扫描目录保持一致。
-///
-/// 只扫描这些目录的**顶层** `.so` 文件，不递归；这与运行时
-/// `scan_dir` 的行为一致。Android 分区目录通常不存在于 CI 主机，
-/// 由 `--ndk-dir` 补充 bionic 导出。
+/// 与 `lib-unknown-sys` 的 `sys-auto-open` 扫描目录一致，只扫顶层 `.so`。
 const RESOLVER_DIRS: &[&str] = &[
     "/lib",
     "/lib32",
@@ -81,9 +77,7 @@ pub(crate) fn collect_system_root(root: &Path) -> Result<BTreeSet<String>> {
     Ok(collect_elf_paths(paths))
 }
 
-/// 扫描额外的系统库目录（例如 musl 工具链目录）。
-///
-/// 候选规则与 resolver 的 `sys-auto-open` 一致：只接受 `.so` / `.so.*`。
+/// 扫描额外的系统库目录（如 musl），只接受 `.so` / `.so.*`。
 pub(crate) fn collect_extra_dir(dir: &Path) -> Result<BTreeSet<String>> {
     if !dir.is_dir() {
         anyhow::bail!("额外库目录不存在: {}", dir.display());
@@ -175,10 +169,7 @@ fn collect_elf_file(path: &Path, symbols: &mut BTreeSet<String>) {
     }
 }
 
-/// 复刻 `lib-unknown-sys::unix::resolve::lookup::finalize` 的接受条件。
-///
-/// 白名单必须是 resolver 成功域的子集：TLS、地址 0、hidden/internal
-/// 可见性、非 GLOBAL/WEAK/GNU_UNIQUE binding 都不能进入。
+/// 对齐 `lib-unknown-sys` 的 `finalize` 条件：排除 TLS、地址 0、受限可见性与非法 binding。
 fn resolver_can_resolve(symbol: &object::Symbol<'_, '_>) -> bool {
     if symbol.is_undefined() || symbol.is_local() || symbol.is_common() {
         return false;

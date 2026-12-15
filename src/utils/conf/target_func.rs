@@ -8,7 +8,7 @@
 
 // src/utils/conf/func.rs
 
-// 用于 llvm 树外插件的函数名匹配与 Pass 目标函数选择决策
+// 函数名匹配与 Pass 目标选择决策。
 
 use std::cell::OnceCell;
 use std::sync::LazyLock;
@@ -24,7 +24,7 @@ use crate::{pdebug, pwarn};
 
 const MAX_PATH_SEGMENTS: usize = 64;
 
-/// 全局符号 Demangle 与路径切分缓存
+/// 全局符号 Demangle 与路径切分缓存。
 static SYM_CACHE: LazyLock<DashMap<Box<str>, &'static ParsedSym, FxBuildHasher>> =
     LazyLock::new(|| DashMap::with_capacity_and_hasher(256, FxBuildHasher));
 
@@ -76,30 +76,21 @@ impl SymAbi {
     }
 }
 
-/// 目标模块的符号编码 / 平台格式。
-///
-/// 同一逻辑符号在不同对象格式中的拼写不同，例如 Mach-O 的 `_malloc`、
-/// COFF x86 的 `_foo@12`、ELF 的 `foo@@GLIBC_2.2.5`。动态解析前必须按照
-/// 目标平台把声明名归一化成 `dlsym` / `GetProcAddress` 可查询的名称。
+/// 目标平台符号格式；动态解析前需归一化为 `dlsym` / `GetProcAddress` 名称。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SymbolTarget {
-    /// 未知平台：仅做与平台无关的前后缀剥离
     #[default]
     Unknown,
-    /// ELF / ELF64（Linux、Android、*BSD 等）
     Elf,
-    /// Mach-O（macOS、iOS、Darwin 等）
     MachO,
-    /// 32 位 COFF（MSVC / MinGW 的 i386 目标，存在 `_foo` / `_foo@12` 修饰）
+    /// 32 位 COFF（存在 `_foo` / `_foo@12` 修饰）。
     CoffX86,
-    /// 非 x86 COFF（MSVC / MinGW 的 x64、ARM64 等，C 符号通常无前导 `_`）
     Coff,
-    /// WebAssembly
     Wasm,
 }
 
 impl SymbolTarget {
-    /// 从 LLVM 模块三元组推断目标格式（大小写不敏感，容忍空三元组）
+    /// 从 LLVM 模块三元组推断目标格式。
     #[must_use]
     pub fn from_triple(triple: &str) -> Self {
         let lower = triple.to_ascii_lowercase();
@@ -135,54 +126,36 @@ impl SymbolTarget {
     }
 }
 
-/// 外部符号在对象文件中的表现形式
+/// 外部符号的表现形式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ImportForm {
-    /// 普通外部函数 / 数据声明（IR 中直接出现真实符号名）
     #[default]
     Plain,
-    /// Windows DLL 导入指针槽：`__imp_foo` / `_imp_foo`
+    /// DLL 导入指针槽：`__imp_foo` / `_imp_foo`。
     ImportPointer,
-    /// Windows 延迟加载导入槽：`__imp_load_foo` / `_imp_load_foo`
+    /// 延迟加载槽：`__imp_load_foo` / `_imp_load_foo`。
     DelayLoad,
 }
 
-/// 外部声明的语义分类（供规则按“导入 / 定义”筛选）
+/// 外部声明的语义分类。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DeclKind {
-    /// 未提供声明上下文（旧调用点默认值，规则按“定义/任意”处理）
     #[default]
     Unspecified,
-    /// 当前模块内已有定义的函数 / 全局变量
     Definition,
-    /// 普通外部函数 / 全局变量声明
     Import,
-    /// `__imp_*` 形式的 DLL 导入指针槽
     ImportSlot,
-    /// `__imp_load_*` 形式的延迟加载指针槽
     DelayImport,
 }
 
-impl DeclKind {
-    /// 是否为外部导入声明
-    #[inline]
-    #[must_use]
-    pub const fn is_import(self) -> bool {
-        matches!(self, Self::Import | Self::ImportSlot | Self::DelayImport)
-    }
-}
-
-/// 规则作用域：限定只匹配导入声明、只匹配定义，或两者都匹配
+/// 规则作用域。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DeclScope {
-    /// 不区分导入 / 定义
     #[default]
     Any,
-    /// 只匹配外部导入声明
     #[serde(alias = "imports", alias = "external")]
     Import,
-    /// 只匹配当前模块内的定义
     #[serde(alias = "declaration", alias = "def", alias = "defined")]
     Definition,
 }
@@ -191,27 +164,30 @@ impl DeclScope {
     #[inline]
     #[must_use]
     pub const fn accepts(self, kind: DeclKind) -> bool {
+        let is_import = matches!(
+            kind,
+            DeclKind::Import | DeclKind::ImportSlot | DeclKind::DelayImport
+        );
         match self {
             Self::Any => true,
-            Self::Import => kind.is_import(),
-            // `Unspecified` 来自旧调用点，按定义侧处理以保持向后兼容
-            Self::Definition => !kind.is_import(),
+            Self::Import => is_import,
+            // `Unspecified` 按定义侧处理以兼容旧调用点。
+            Self::Definition => !is_import,
         }
     }
 }
 
-/// 从 LLVM 原始符号名中剥离出的前后缀信息
+/// 从 LLVM 原始符号名剥离出的前后缀信息。
 #[derive(Debug, Clone, Copy)]
 struct AffixInfo<'a> {
-    /// 完成 `@` 版本尾缀与 `.llvm.*` 等优化后缀剥离后的名称（用于 Demangle 与规则匹配）
+    /// 剥离版本尾缀与优化后缀后的名称。
     base: &'a str,
-    /// 仅剥离 `\x01`、`__imp_*` 等导入前后缀，保留 ABI 修饰（用于多候选名回退）
+    /// 仅剥离导入前后缀、保留 ABI 修饰的名称。
     imp_stripped: &'a str,
-    /// 导入槽形态
     form: ImportForm,
 }
 
-/// 外部导入符号的平台归一化结果，可直接用于生成动态解析桩。
+/// 外部导入符号的平台归一化结果。
 #[derive(Debug, Clone, Copy)]
 pub struct ImportSymbol<'a> {
     raw: &'a str,
@@ -223,7 +199,6 @@ pub struct ImportSymbol<'a> {
 }
 
 impl<'a> ImportSymbol<'a> {
-    /// 解析 LLVM 声明名并按照 `target` 生成动态查询名。
     #[must_use]
     pub fn new(raw_name: &'a str, target: SymbolTarget) -> Self {
         let info = Self::parse_affixes(raw_name);
@@ -238,67 +213,50 @@ impl<'a> ImportSymbol<'a> {
         }
     }
 
-    /// 原始 LLVM 声明名（含 `\x01` / `__imp_` 等）
     #[inline]
     #[must_use]
     pub const fn raw_name(&self) -> &'a str {
         self.raw
     }
 
-    /// 剥离平台无关前后缀后的名称（仍保留 ABI 修饰）
-    #[inline]
-    #[must_use]
-    pub const fn base_name(&self) -> &'a str {
-        self.base
-    }
-
-    /// 目标平台动态查询名（`dlsym` / `GetProcAddress` 直接使用）
+    /// 目标平台动态查询名。
     #[inline]
     #[must_use]
     pub const fn lookup_name(&self) -> &'a str {
         self.lookup
     }
 
-    /// 保留 ABI 修饰的备选查询名；与 `lookup_name` 相同时返回 `None`
+    /// 保留 ABI 修饰的备选查询名；与 `lookup_name` 相同则返回 `None`。
     #[inline]
     #[must_use]
     pub fn alt_name(&self) -> Option<&'a str> {
         (!self.alt.is_empty() && self.alt != self.lookup).then_some(self.alt)
     }
 
-    /// 导入槽形态
     #[inline]
     #[must_use]
     pub const fn form(&self) -> ImportForm {
         self.form
     }
 
-    /// 目标平台
     #[inline]
     #[must_use]
     pub const fn target(&self) -> SymbolTarget {
         self.target
     }
 
-    /// 是否为 DLL 导入指针槽（`__imp_*`）
     #[inline]
     #[must_use]
     pub const fn is_import_slot(&self) -> bool {
         matches!(self.form, ImportForm::ImportPointer)
     }
 
-    /// 是否为延迟加载槽（`__imp_load_*`）
     #[inline]
     #[must_use]
     pub const fn is_delay_load(&self) -> bool {
         matches!(self.form, ImportForm::DelayLoad)
     }
 
-    /// 是否为 Itanium / Rust / MSVC / Swift 等 Mangled 符号。
-    ///
-    /// `resolve_declare` 只解析系统库导出，Mangled 符号通常来自同一链接单元内
-    /// 的其他 CGU / 静态库，直接动态解析会破坏静态链接语义；它们不会命中
-    /// 「系统库白名单」，因此最终一定被白名单闸门拦截。
     #[inline]
     #[must_use]
     pub fn is_mangled(&self) -> bool {
@@ -312,11 +270,7 @@ impl<'a> ImportSymbol<'a> {
             || name.starts_with('?')
     }
 
-    /// 动态解析候选名。
-    ///
-    /// ELF 符号版本回退和 Mach-O 隐式前导 `_` 由 `lib-unknown-sys 0.7.2` 的
-    /// `resolve` 内部处理，因此这里只在 32 位 COFF 上保留 ABI 修饰回退名，
-    /// 其余目标使用单一平台归一化名，减少解析桩体积与无效查询。
+    /// 动态解析候选名；仅 32 位 COFF 保留 ABI 修饰回退名。
     pub fn candidates(&self) -> impl Iterator<Item = &'a str> {
         let alt = if self.target == SymbolTarget::CoffX86 {
             self.alt_name()
@@ -328,14 +282,13 @@ impl<'a> ImportSymbol<'a> {
             .flatten()
     }
 
-    /// 目标平台名称归一化
+    /// 目标平台名称归一化。
     fn platform_lookup(base: &'a str, target: SymbolTarget) -> &'a str {
         if base.is_empty() {
             return base;
         }
         match target {
-            // Mach-O 的对象文件符号通常带一个前导 `_`，dlsym 使用去掉该前缀的逻辑名。
-            // 例：`_malloc` -> `malloc`，`__Z3foov` -> `_Z3foov`（Itanium），`_$s...` -> `$s...`（Swift）。
+            // Mach-O 对象符号常带前导 `_`，dlsym 使用去前缀的逻辑名。
             SymbolTarget::MachO => base
                 .strip_prefix('_')
                 .filter(|rest| !rest.is_empty())
@@ -349,7 +302,7 @@ impl<'a> ImportSymbol<'a> {
         }
     }
 
-    /// 剥离 `\x01`、导入指针前缀、版本尾缀与 LLVM 优化后缀
+    /// 剥离 `\x01`、导入前缀、版本尾缀与 LLVM 优化后缀。
     fn parse_affixes(raw: &str) -> AffixInfo<'_> {
         let mut s = raw.strip_prefix('\x01').unwrap_or(raw);
         let mut form = ImportForm::Plain;
@@ -368,7 +321,6 @@ impl<'a> ImportSymbol<'a> {
             s = rest;
         }
 
-        // 保留 ABI 修饰的中间态：用于生成 `_foo@12` 等回退候选名。
         let imp_stripped = s;
 
         if !s.as_bytes().starts_with(b"?") {
@@ -379,8 +331,7 @@ impl<'a> ImportSymbol<'a> {
             }
         }
 
-        // 剥离 LLVM 优化器 / 链接器附加的 `.llvm.*` / `.cold` / `.part.*` 等后缀。
-        // 对 Mangled 体系需保留 `$` 之后最后一个 `.` 分隔的合法符号片段。
+        // 剥离 `.llvm.*` / `.cold` / `.part.*` 等优化后缀；Mangled 名保留 `$` 后的合法片段。
         let bytes = s.as_bytes();
         let Some(first_dot) = memchr(b'.', bytes) else {
             return AffixInfo {
@@ -445,26 +396,24 @@ impl<'a> ImportSymbol<'a> {
     }
 }
 
-/// `[target_func]` 顶层配置
+/// `[target_func]` 顶层配置。
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct TargetFuncConfig {
-    /// 显式函数匹配规则列表：`[[target_func.rules]]` / `[[target_func.rule]]`
     #[serde(default)]
     #[serde(alias = "rule")]
     pub rules: Vec<TargetFuncRule>,
 }
 
-/// 单个符号的规则决策结果
+/// 符号规则决策结果。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TargetDecision {
-    /// 明确排除
     Skip,
-    /// 未命中任何启用 / 排除规则，交由调用方使用自己的 Pass 专属配置
-    /// （例如 `resolve_declare.other_pct`）
+    /// 未命中规则，交由 Pass 专属配置抽样。
     Abstain,
-    /// 命中显式启用规则：调用方可以将其视为“用户已确认目标”
-    Explicit { level: Option<u8> },
+    Explicit {
+        level: Option<u8>,
+    },
 }
 
 impl TargetFuncConfig {
@@ -554,10 +503,7 @@ impl TargetFuncConfig {
         )
     }
 
-    /// 判断是否存在“明确列出 `pass_name`”的启用规则命中。
-    ///
-    /// `passes` 为空的规则是跨 Pass 通配规则，不应被要求高置信度的 Pass
-    /// （如 `resolve_declare`）当作“用户已确认目标”来绕过 ABI 安全过滤。
+    /// 是否存在显式列出 `pass_name` 的启用规则命中（空 `passes` 通配规则不算）。
     pub fn has_dedicated_include(&self, sym: &FuncSymbol<'_>, pass_name: &str) -> bool {
         self.rules.iter().any(|rule| {
             !rule.exclude
@@ -566,11 +512,7 @@ impl TargetFuncConfig {
         })
     }
 
-    /// 核心规则决策：排除规则优先；否则第一个命中的启用规则生效。
-    ///
-    /// 未命中任何规则时返回 [`TargetDecision::Abstain`]，由各 Pass 使用自己的
-    /// 专属配置（如 `resolve_declare.other_pct` / `slice_obfuscation.other_pct`）
-    /// 决定是否按概率启用；`target_func` 本层不再维护任何单 Pass 概率配置。
+    /// 排除规则优先，否则取首个命中的启用规则；未命中返回 [`TargetDecision::Abstain`]。
     pub fn decide_symbol(&self, sym: &FuncSymbol<'_>, pass_name: &str) -> TargetDecision {
         let raw = sym.raw_name();
         if raw.is_empty() || pass_name.is_empty() {
@@ -628,49 +570,41 @@ impl TargetFuncConfig {
     }
 }
 
-/// 函数匹配规则：`[[target_func.rules]]`
+/// 函数匹配规则：`[[target_func.rules]]`。
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct TargetFuncRule {
-    /// 可选：目标函数名（单一标识符，如 `"begin_panic"` 或 `"closure"`）
-    /// 若不填，则默认匹配 `path` 下的所有函数
+    /// 目标函数名；不填则匹配 `path` 下所有函数。
     pub func: Option<String>,
-    /// 可选：模块/命名空间/类型路径序列（必须是已预先拆分的独立标识符列表）
-    /// 例如: `["std", "panicking"]` 或 `["my_crate", "crypto"]` 或 `["github_com", "org", "pkg"]`
+    /// 模块/命名空间/类型路径段列表。
     #[serde(default, deserialize_with = "deserialize_string_or_vec")]
     pub path: Vec<String>,
-    /// 可选：对该函数应用的 Pass 列表；为空表示应用全部 Pass
+    /// 生效 Pass；为空表示全部 Pass。
     #[serde(
         default,
         alias = "pass",
         deserialize_with = "deserialize_string_or_vec"
     )]
     pub passes: Vec<String>,
-    /// 控制是排除 (`true`) 还是启用 (`false`，默认)
     pub exclude: bool,
-    /// 限定声明作用域：`any`（默认）/ `import`（仅外部导入声明）/ `definition`（仅模块内定义）
     #[serde(default)]
     pub scope: DeclScope,
-    /// 可选：命中此规则时使用的混淆等级（由支持分级的 Pass 读取）
     #[serde(default)]
     pub level: Option<u8>,
 }
 
 impl TargetFuncRule {
-    /// 判断该规则是否对指定的 `pass_name` 生效
     #[inline]
     pub fn applies_to_pass(&self, pass_name: &str) -> bool {
         self.passes.is_empty() || self.passes.iter().any(|p| p == pass_name)
     }
 
-    /// 判断规则是否为空（既未指定有效 `func`，也未指定有效 `path`）
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.func.as_ref().is_none_or(|f| f.is_empty())
             && Self::path_segments(&self.path).next().is_none()
     }
 
-    /// 直接迭代预先切分好的路径段，过滤语法关键字与空段
     #[inline]
     fn path_segments(path: &[String]) -> impl DoubleEndedIterator<Item = &str> {
         path.iter()
@@ -678,7 +612,6 @@ impl TargetFuncRule {
             .filter(|s| !s.is_empty() && !ParsedSym::is_ignored_keyword(s))
     }
 
-    /// 单规则快速匹配入口（仅判断符号是否匹配 `func` 与 `path`，不考虑 `exclude` 与 `pass`）
     #[inline]
     pub fn matches(&self, raw_name: &str) -> bool {
         if self.is_empty() || raw_name.is_empty() {
@@ -688,19 +621,18 @@ impl TargetFuncRule {
         self.matches_symbol(&sym)
     }
 
-    /// 多规则场景下的高效匹配入口
     #[inline]
     pub fn matches_symbol(&self, sym: &FuncSymbol<'_>) -> bool {
         if self.is_empty()
             || !self.scope.accepts(sym.decl_kind())
-            || !self.may_match_raw(sym.cleaned_raw(), sym.abi)
+            || !self.may_match_raw(sym.cleaned_raw, sym.abi)
         {
             return false;
         }
         self.matches_parsed(sym.parsed())
     }
 
-    /// 批量规则匹配辅助函数：只要命中 `rules` 中的任意一条即返回 `true`
+    /// 命中 `rules` 中任意一条即返回 `true`。
     #[inline]
     pub fn matches_any(rules: &[Self], raw_name: &str) -> bool {
         if rules.is_empty() || raw_name.is_empty() {
@@ -710,12 +642,7 @@ impl TargetFuncRule {
         rules.iter().any(|rule| rule.matches_symbol(&sym))
     }
 
-    /// 【第一阶段：未解修饰状态机预筛】单趟游标扫描 + 标识符左边界校验
-    ///
-    /// - 正向编码体系（Rust `_R`/`_ZN`、C++ Itanium `_Z`、Swift `_$s`、Go、C）：
-    ///   按 `path[0] -> path[1] -> ... -> func` 顺序单向推进游标。
-    /// - 逆向编码体系（C++ MSVC `?func@inner@outer@@`）：
-    ///   按 `func -> path.rev()` 顺序单向推进游标。
+    /// 未解修饰预筛：正向 ABI 按 `path -> func`，MSVC 逆向按 `func -> path.rev()` 推进游标。
     #[inline]
     fn may_match_raw(&self, raw_name: &str, abi: SymAbi) -> bool {
         if raw_name.is_empty() {
@@ -764,7 +691,7 @@ impl TargetFuncRule {
         true
     }
 
-    /// 在 `raw_name[cursor..]` 中寻找下一个满足 Mangled 边界特征的标识符并推进游标
+    /// 在 `raw_name[cursor..]` 中寻找满足边界条件的标识符并推进游标。
     #[inline]
     fn advance_raw_token<'a>(
         raw_name: &str,
@@ -773,35 +700,29 @@ impl TargetFuncRule {
         token: &'a str,
         abi: SymAbi,
     ) -> bool {
-        // C++ 析构函数 `~Foo` 在 Mangled 名中体现为类名 `Foo` + `D0`/`D1`/`D2`
         let clean_token = token.strip_prefix('~').unwrap_or(token);
         if clean_token.is_empty() {
             return true;
         }
-        // 相邻同名段（如 C++ 构造/析构 `Foo::Foo` / `Foo::~Foo` 或 `foo::foo`）在 Mangled 中常合并或用 `0`/`C1` 表示
         if clean_token == *prev_token {
             return true;
         }
         *prev_token = clean_token;
 
-        // 闭包标记在 Rust Legacy 中含 `"closure"`，在 Rust v0 中编码为 `"NC"`
         if ParsedSym::is_closure_marker(clean_token) {
             let raw_bytes = raw_name.as_bytes();
             return memmem::find(raw_bytes, b"closure").is_some()
                 || memmem::find(raw_bytes, b"NC").is_some();
         }
-        // 非纯 ASCII 标识符（如 `operator<<` 或 Punycode）直接放行交由 Demangle 处理
         if !clean_token.bytes().all(ParsedSym::is_ident_byte) {
             return true;
         }
-        // C++ Itanium ABI 会将 `std`、`string` 等压缩为 2 字节 `St`、`Ss` 等含 `S` 的前缀
-        // 必须优先校验且不推进 cursor，防止误匹配到符号末尾函数参数中的同名子串导致 cursor 越界
+        // Itanium 标准库替换名（`St`/`Ss` 等）不推进 cursor，避免误匹配函数参数。
         if abi == SymAbi::Itanium && Self::is_itanium_std_substitution(clean_token) {
             let raw_bytes = raw_name.as_bytes();
             return memchr(b'S', raw_bytes).is_some()
                 || memmem::find(raw_bytes, clean_token.as_bytes()).is_some();
         }
-        // Swift ABI 会将标准库模块 `Swift` / `ObjectiveC` 压缩为 `s` / `So`
         if abi == SymAbi::Swift && (clean_token == "Swift" || clean_token == "ObjectiveC") {
             return true;
         }
@@ -810,7 +731,7 @@ impl TargetFuncRule {
             return true;
         }
 
-        // Swift 驼峰子词替换（Word Substitution，如 `MyModule.MyClass` 中 `My` 被替换为 `0A`）兜底
+        // Swift 驼峰子词替换兜底。
         if abi == SymAbi::Swift
             && clean_token.bytes().skip(1).any(|b| b.is_ascii_uppercase())
             && raw_name[*cursor..].bytes().any(|b| b.is_ascii_uppercase())
@@ -818,8 +739,7 @@ impl TargetFuncRule {
             return true;
         }
 
-        // 回溯引用兜底：若从当前 cursor 往后找不到，但该标识符在 cursor 之前已出现过，
-        // 则可能是 MSVC 索引替换(`0..9`)、Rust v0(`B_`) 或 Itanium(`S_`) 压缩了重复段，放行由阶段二精筛
+        // 回溯引用兜底（MSVC 索引替换 / Rust v0 / Itanium 压缩重复段）。
         let mut dummy = 0;
         *cursor > 0 && Self::find_token_from(&raw_name[..*cursor], 0, clean_token, &mut dummy)
     }
@@ -868,7 +788,7 @@ impl TargetFuncRule {
         )
     }
 
-    /// 【第二阶段：Demangle 后精确验证】基于 `name_only()` 解修饰结果的跳词子序列匹配
+    /// Demangle 后按路径子序列精确验证。
     fn matches_parsed(&self, parsed: &ParsedSym) -> bool {
         let total = parsed.seg_count();
         if total == 0 {
@@ -898,7 +818,7 @@ impl TargetFuncRule {
         self.match_path_subsequence(parsed, path_len)
     }
 
-    /// 有序子序列（跳词）匹配：要求 `self.path` 中的每个段按顺序命中 `parsed` 的路径段，前后及中间允许间隔其他段
+    /// 要求 `path` 段按顺序命中 `parsed` 路径段（允许跳词）。
     #[inline]
     fn match_path_subsequence(&self, parsed: &ParsedSym, path_seg_len: usize) -> bool {
         let mut cursor = 0usize;
@@ -928,7 +848,7 @@ impl TargetFuncRule {
     }
 }
 
-/// 函数的惰性解析上下文
+/// 函数的惰性解析上下文。
 #[derive(Clone)]
 pub struct FuncSymbol<'a> {
     original_raw: &'a str,
@@ -940,11 +860,10 @@ pub struct FuncSymbol<'a> {
 }
 
 impl<'a> FuncSymbol<'a> {
-    /// 创建不区分声明来源的普通符号上下文（兼容旧的 Pass 调用点）
     #[inline]
     pub fn new(raw_name: &'a str) -> Self {
         let import = ImportSymbol::new(raw_name, SymbolTarget::Unknown);
-        let cleaned_raw = import.base_name();
+        let cleaned_raw = import.base;
         Self {
             original_raw: raw_name,
             cleaned_raw,
@@ -955,7 +874,7 @@ impl<'a> FuncSymbol<'a> {
         }
     }
 
-    /// 创建外部导入声明上下文：规则匹配与 Demangle 使用目标平台归一化后的逻辑符号名
+    /// 外部导入声明上下文，规则匹配使用平台归一化后的名称。
     #[inline]
     pub fn new_import(raw_name: &'a str, target: SymbolTarget, decl: DeclKind) -> Self {
         let import = ImportSymbol::new(raw_name, target);
@@ -970,43 +889,38 @@ impl<'a> FuncSymbol<'a> {
         }
     }
 
-    /// 规则匹配与日志使用的逻辑符号名
     #[inline]
     pub const fn raw_name(&self) -> &'a str {
         self.cleaned_raw
     }
 
-    /// 原始 LLVM 声明名
     #[inline]
     pub const fn original_raw_name(&self) -> &'a str {
         self.original_raw
     }
 
-    /// 声明分类
     #[inline]
     pub const fn decl_kind(&self) -> DeclKind {
         self.decl
     }
 
-    /// 平台归一化后的导入信息
     #[inline]
     pub const fn import_symbol(&self) -> ImportSymbol<'a> {
         self.import
     }
 
     #[inline]
-    const fn cleaned_raw(&self) -> &'a str {
-        self.cleaned_raw
-    }
-
-    #[inline]
     fn parsed(&self) -> &'static ParsedSym {
-        self.parsed
-            .get_or_init(|| ParsedSym::get_or_parse(self.cleaned_raw))
+        self.parsed.get_or_init(|| {
+            if let Some(sym) = SYM_CACHE.get(self.cleaned_raw) {
+                return *sym;
+            }
+            ParsedSym::parse_and_cache(self.cleaned_raw)
+        })
     }
 }
 
-/// 驻留于全局缓存中的路径段解析结果
+/// 驻留于全局缓存中的路径段解析结果。
 struct ParsedSym {
     demangled: Box<str>,
     segments: Box<[(u16, u16)]>,
@@ -1024,7 +938,6 @@ impl ParsedSym {
         s == "closure" || s == "{{closure}}" || (s.starts_with("{closure") && s.ends_with('}'))
     }
 
-    /// 过滤 `<&mut Type as Trait>` 等复合类型语法中的非路径关键字
     #[inline]
     fn is_ignored_keyword(s: &str) -> bool {
         matches!(s, "as" | "mut" | "const" | "dyn")
@@ -1041,16 +954,6 @@ impl ParsedSym {
         &self.demangled[start as usize..end as usize]
     }
 
-    /// 全局缓存查询快路径
-    #[inline]
-    fn get_or_parse(cleaned_raw: &str) -> &'static Self {
-        if let Some(sym) = SYM_CACHE.get(cleaned_raw) {
-            return *sym;
-        }
-        Self::parse_and_cache(cleaned_raw)
-    }
-
-    /// 缓存未命中慢路径：在锁外完成 Demangle 与分词，仅在首次插入时驻留内存
     #[cold]
     #[inline(never)]
     fn parse_and_cache(cleaned_raw: &str) -> &'static Self {
@@ -1076,7 +979,6 @@ impl ParsedSym {
         }
     }
 
-    /// 剥离 LLVM 优化器或链接器附加的前后缀
     pub(crate) fn strip_compiler_affixes(s: &str) -> &str {
         ImportSymbol::parse_affixes(s).base
     }
@@ -1095,7 +997,6 @@ impl ParsedSym {
         while i < len {
             let b = bytes[i];
 
-            // 识别独立的 Rust 闭包段（`::{{closure}}` 或 `::{closure#0}`）与其它花括号块（如 `::{constant#0}`）
             if b == b'{' {
                 let start = i;
                 i = Self::skip_balanced(bytes, i, b'{', b'}');
@@ -1111,7 +1012,6 @@ impl ParsedSym {
                 continue;
             }
 
-            // 跳过 C++ 匿名命名空间 `(anonymous namespace)` 与 Rust Turbofish `::<...>`
             if b == b'(' && bytes[i..].starts_with(b"(anonymous namespace)") {
                 i += "(anonymous namespace)".len();
                 continue;
@@ -1121,7 +1021,7 @@ impl ParsedSym {
                 continue;
             }
 
-            // 其它非标识符字符（且非 C++ 析构函数 `~`）一律作为分隔符跳过
+            // 非标识符字符（C++ 析构 `~` 除外）作为分隔符跳过。
             if !Self::is_ident_byte(b)
                 && !(b == b'~' && i + 1 < len && Self::is_ident_byte(bytes[i + 1]))
             {
@@ -1129,7 +1029,6 @@ impl ParsedSym {
                 continue;
             }
 
-            // 扫描单个完整标识符（特殊保护 C++ `operator<<` / `operator()` 等运算符名）
             let start = i;
             if bytes[i..].starts_with(b"operator")
                 && (i + 8 < len && !Self::is_ident_byte(bytes[i + 8]))
@@ -1145,7 +1044,7 @@ impl ParsedSym {
             }
             let end = i;
 
-            // 记录有效路径段（若闭包内部继续嵌套了具名函数/静态变量，则重置 `has_closure_suffix`）
+            // 闭包内嵌套具名符号时重置 has_closure_suffix。
             let token = &full[start..end];
             if !Self::is_ignored_keyword(token) {
                 has_closure_suffix = false;
@@ -1155,7 +1054,7 @@ impl ParsedSym {
                 }
             }
 
-            // 紧贴在标识符之后的 `<...>`、`[...]`、`(...)`、`{...}` 视为类型/函数泛型或 `{{vtable.shim}}` 整体跳过
+            // 跳过紧贴标识符的泛型/参数/块结构。
             while i < len {
                 match bytes[i] {
                     b'<' => i = Self::skip_balanced(bytes, i, b'<', b'>'),
@@ -1170,7 +1069,6 @@ impl ParsedSym {
         (seg_count, has_closure_suffix)
     }
 
-    /// 扫描并越过 C++ `operator` 后的符号部分
     #[inline]
     fn consume_cpp_operator(bytes: &[u8], mut i: usize) -> usize {
         let len = bytes.len();
@@ -1180,7 +1078,6 @@ impl ParsedSym {
         if i >= len {
             return i;
         }
-        // 处理 `operator()` 与 `operator[]`（避免后续模板 `<T>` 被误吞）
         if i + 1 < len
             && ((bytes[i] == b'(' && bytes[i + 1] == b')')
                 || (bytes[i] == b'[' && bytes[i + 1] == b']'))
@@ -1193,7 +1090,6 @@ impl ParsedSym {
                 b':' if i + 1 < len && bytes[i + 1] == b':' => break,
                 b'(' | b' ' => break,
                 b'<' => {
-                    // 仅当 `<` 位于运算符首字符时，才属于 `operator<` / `<<` / `<=` / `<<=` / `<=>`
                     if i == op_start {
                         i += 1;
                         if i < len {
@@ -1218,7 +1114,7 @@ impl ParsedSym {
         i
     }
 
-    /// 使用 `memchr2` SIMD 跳跃配平括号，直接越过括号内部的大段标识符字符
+    /// 用 `memchr2` 配平并越过括号区域。
     #[inline]
     fn skip_balanced(bytes: &[u8], mut i: usize, open: u8, close: u8) -> usize {
         let len = bytes.len();
@@ -1228,7 +1124,7 @@ impl ParsedSym {
             if bytes[i] == open {
                 depth += 1;
             } else {
-                // 忽略函数指针类型 `<fn() -> Ret>` 中的 `->`
+                // 忽略 `<fn() -> Ret>` 中的 `->`。
                 if close == b'>' && i > 0 && bytes[i - 1] == b'-' {
                     i += 1;
                     continue;

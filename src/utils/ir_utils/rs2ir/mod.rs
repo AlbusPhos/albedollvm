@@ -13,7 +13,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{LazyLock, Mutex};
 
 use lib_unknown::rand::core::random;
 
@@ -25,16 +25,15 @@ use crate::{pdebug, pwarn};
 
 const TAG: &str = "RS2IR";
 static C: AtomicUsize = AtomicUsize::new(0);
-/// 原生 `compiler_builtins::mem` IR 在同一进程内只编译一次。
-static MEM_BUILTINS_IR: OnceLock<Result<String, String>> = OnceLock::new();
-/// `basic_block_split` 不透明谓词桩 IR 在同一进程内只编译一次。
-static BBS_PREDICATES_IR: OnceLock<Result<String, String>> = OnceLock::new();
-/// 保护共享 `target_cache` 目录，防止并发 `cargo` 扫描与清理线程发生文件系统竞态
+/// 原生 `compiler_builtins::mem` IR；进程内只编译一次。
+static MEM_BUILTINS_IR: LazyLock<Result<String, String>> = LazyLock::new(compile_mem_builtins_ir);
+/// `basic_block_split` 不透明谓词桩 IR；进程内只编译一次。
+static BBS_PREDICATES_IR: LazyLock<Result<String, String>> =
+    LazyLock::new(compile_bbs_predicates_ir);
+/// 串行化共享 `target_cache` 的编译与清理。
 static TARGET_CACHE_LOCK: Mutex<()> = Mutex::new(());
 
-// 解析桩只使用 `lib-unknown-sys` 的 `resolve`，直接依赖可避免 `lib-unknown`
-// facade 的默认特性（rand / crypto / types 等）进入临时 crate。auto-open 与
-// 64 槽缓存保持解析桩的运行时语义。
+// 直接依赖 lib-unknown-sys，避免 lib-unknown facade 的默认特性进入临时 crate。
 const DEFAULT_DEP: &str = r#"
 obfstr2 = { version = "0.7", features = ["force_heap"] }
 obfstr = "0.4.6"
@@ -42,11 +41,6 @@ lib-unknown-sys = { version = "0.7.2", default-features = false, features = ["sy
 "#;
 
 /// 临时 IR 工程的实际编译 target。
-///
-/// `OLLVM_TEST_TARGET` 优先于配置中的 `target`：CI 在非 Linux 主机上
-/// 跑同一套单测时，仓库根 `ollvm.toml` 固定的
-/// `x86_64-unknown-linux-gnu` 在 Windows/macOS 上没有对应 std，
-/// 会让全部 rs2ir 单测因 `can't find crate for core` 失败。
 fn effective_target(tc_cfg: &RustToolchainConfig) -> Option<String> {
     if let Ok(value) = std::env::var("OLLVM_TEST_TARGET") {
         let trimmed = value.trim();
@@ -57,7 +51,7 @@ fn effective_target(tc_cfg: &RustToolchainConfig) -> Option<String> {
     tc_cfg.target().map(ToOwned::to_owned)
 }
 
-/// 根据工具链配置生成对应的 `Cargo.toml` 依赖项、`src/lib.rs` 头部代码及锁缓存标识
+/// 生成分配器相关的依赖、`lib.rs` 头部与锁缓存标签。
 fn build_allocator_parts(tc_cfg: &RustToolchainConfig) -> (String, String, &'static str) {
     match tc_cfg.allocator() {
         Allocator::Talc => {
@@ -171,15 +165,6 @@ impl ObfElement for u128 {
     }
 }
 
-/// 将任意支持位宽的切片统一格式化为 `obfstr::obfbytes!` 所需的小端 `&[u8]` 字面量
-fn to_le_byte_literal<T: ObfElement>(items: &[T]) -> String {
-    let mut bytes = Vec::with_capacity(items.len() * 16);
-    for item in items {
-        item.append_le_bytes(&mut bytes);
-    }
-    to_array_literal(&bytes)
-}
-
 /// 将任意支持位宽的切片统一格式化为 `[0x..,0x..]` 数组字面量
 pub fn to_array_literal<T: std::fmt::LowerHex>(items: &[T]) -> String {
     let mut lit = String::with_capacity(items.len() * 6 + 2);
@@ -194,12 +179,11 @@ pub fn to_array_literal<T: std::fmt::LowerHex>(items: &[T]) -> String {
     lit
 }
 
-/// 通用多态数组混淆函数生成器
+/// 生成多态数组解密函数。
 ///
-/// - `level == 0`: 使用传统 `obfstr::obfbytes!`；宽元素先转为小端字节，解密后再恢复为目标类型。
-/// - `level == 1..=3`: 使用对应档位的 `obfstr2` 宽元素宏。
-/// - `lazy == true`: 生成 `extern "C" fn() -> *const T`，内部通过 `OnceLock` 缓存堆容器指针。
-/// - `lazy == false`: 生成 `extern "C" fn(out_buf: *mut T, buf_len: usize) -> i32`，`buf_len` 为元素个数。
+/// `level == 0` 使用 `obfstr::obfbytes!`，`1..=3` 使用 `obfstr2` 宽元素宏。
+/// `lazy == true` 返回 `fn() -> *const T`（`obfstr2::lazy::OnceLock` 堆驻留）；
+/// `lazy == false` 返回 `fn(out_buf: *mut T, buf_len: usize) -> i32`。
 pub fn slice2fn<T: ObfElement>(items: &[T], level: u8, lazy: bool) -> (String, String, bool) {
     let c = C.fetch_add(1, Ordering::Relaxed);
     let tag = T::SYMBOL_TAG;
@@ -209,7 +193,11 @@ pub fn slice2fn<T: ObfElement>(items: &[T], level: u8, lazy: bool) -> (String, S
     let mut code = String::with_capacity(720 + items.len() * 8);
 
     if level == 0 {
-        let byte_lit = to_le_byte_literal(items);
+        let mut bytes = Vec::with_capacity(items.len() * 16);
+        for item in items {
+            item.append_le_bytes(&mut bytes);
+        }
+        let byte_lit = to_array_literal(&bytes);
         if lazy {
             let aligned = format!("__Obfstr0Aligned_{func}");
             let _ = write!(
@@ -309,12 +297,7 @@ pub unsafe extern "C" fn {func}(out_buf: *mut {ty}, buf_len: usize) -> i32 {{
     (code, func, lazy)
 }
 
-/// 生成支持多候选名回退的动态符号解析桩函数源码。
-///
-/// 同一个声明的动态查询名可能存在多种 ABI 拼写（目前仅 32 位 COFF 会保留
-/// `_foo@12` 回退）。解析桩按候选顺序调用 `lib-unknown-sys` 的 `resolve`：
-/// 它先查已加载模块，未命中时再按 `sys-auto-open` 策略扫描系统库目录；
-/// 所有成功结果由库内部的 LRU 缓存保存。
+/// 生成支持多候选名回退的动态符号解析桩源码（候选顺序依次尝试）。
 pub fn resolve_sym_multi<S: AsRef<str>>(syms: &[S], level: u8) -> (String, String) {
     let mut candidates: Vec<Vec<u8>> = Vec::with_capacity(syms.len());
     for sym in syms {
@@ -410,16 +393,10 @@ core::slice::from_raw_parts(tmp_{idx}.as_ptr(), {len})) }},"
     (code, resolver_fn)
 }
 
-/// 编译工具链 `rust-src` 中 **原生** 的 `compiler_builtins::mem` 实现为 LLVM IR。
-///
-/// 返回的 IR 包含 `memcpy` / `memmove` / `memset` / `memcmp` / `bcmp` / `strlen`
-/// 的 `define weak` 定义。把它链接进宿主模块后，解析桩自身以及后端合法化产生的
-/// mem/str 调用都会绑定到这些本地 weak 定义，无需 `-Z build-std-features`。
-///
-/// 该函数直接复制当前工具链的 compiler-builtins 源码，避免手写 `rep movsb` 等
-/// 平台汇编；要求 nightly（`linkage` / `core_intrinsics`）与 `rust-src`。
+/// 将工具链 `rust-src` 中原生的 `compiler_builtins::mem` 实现编译为 weak 定义 IR。
+/// 需要 nightly 与 `rust-src`。
 pub fn mem_builtins_ir() -> Result<String, String> {
-    MEM_BUILTINS_IR.get_or_init(compile_mem_builtins_ir).clone()
+    MEM_BUILTINS_IR.clone()
 }
 
 /// `basic_block_split` 不透明谓词桩的强度层级（与 `lib-unknown-opaque` 的三层模块对应）
@@ -433,10 +410,7 @@ pub enum BbsPredicateTier {
     Heavy,
 }
 
-/// 一条不透明谓词桩的规格：导出符号名、层级与 `lib-unknown-opaque` 内的计算函数路径。
-///
-/// 单一事实源：Pass 按 [`BBS_PREDICATES`] 的 `name` 在链接后的模块中查找函数，
-/// 并按 `tier` 做强度分层抽样；IR 生成直接由本表拼装，避免两处名单漂移。
+/// 一条不透明谓词桩的规格。
 #[derive(Debug, Clone, Copy)]
 pub struct BbsPredicateSpec {
     /// 链接进目标模块后的外部符号名（`extern "C"` 导出）
@@ -447,11 +421,8 @@ pub struct BbsPredicateSpec {
     pub calc_fn: &'static str,
 }
 
-/// 全部不透明谓词桩规格（顺序即层级分组：fast ×4、medium ×4、heavy ×2）。
-///
-/// 直调 `calc::*` 而非 `opaque_true!` 系列宏：宏的 `poly_branch!` 按展开文本
-/// 种子在编译期随机只保留一个分支，同文本的多处展开会选同一谓词，多样性不足；
-/// 直引十个计算函数可让 Pass 按边在层级内均匀抽样。
+/// 全部不透明谓词桩规格（fast ×4、medium ×4、heavy ×2）。
+/// 直调 `calc::*` 以避免 `opaque_true!` 宏按文本种子固定选择同一谓词。
 pub const BBS_PREDICATES: &[BbsPredicateSpec] = &[
     BbsPredicateSpec {
         name: "_llvm_bbs_pred_mba_identity",
@@ -505,28 +476,20 @@ pub const BBS_PREDICATES: &[BbsPredicateSpec] = &[
     },
 ];
 
-/// 谓词桩临时工程的额外依赖（直引 `lib-unknown-opaque` 子 crate：
-/// 当前锁定的 facade `lib-unknown 0.7` 未单独发布该子 crate，只有 0.8.x）。
+/// 谓词桩临时工程额外依赖（facade 0.7 未发布该子 crate）。
 const BBS_PREDICATE_DEP: &str =
     r#"lib-unknown-opaque = { version = "0.8.1", default-features = false }"#;
 
-/// 生成（进程内只编译一次）`basic_block_split` 的不透明谓词桩 LLVM IR，
-/// 含 [`BBS_PREDICATES`] 中全部导出符号。
+/// 生成 `basic_block_split` 的不透明谓词桩 LLVM IR（进程内缓存）。
 pub fn bbs_predicates_ir() -> Result<String, String> {
-    BBS_PREDICATES_IR
-        .get_or_init(compile_bbs_predicates_ir)
-        .clone()
+    BBS_PREDICATES_IR.clone()
 }
 
 fn compile_bbs_predicates_ir() -> Result<String, String> {
     let mut fn_codes: Vec<String> = Vec::with_capacity(BBS_PREDICATES.len());
     for spec in BBS_PREDICATES {
-        // verify 解码掩码令牌；同一二进制内 mask/verify 共用同一生成的 SEED/NONCE，
-        // 令牌必然校验通过，unwrap_or(false) 仅为防御性兜底。
-        // #[inline(never)] 使导出函数带 noinline 属性，避免链接后被目标端
-        // 优化器内联并连同谓词体一起折叠。
         fn_codes.push(format!(
-            r#"#[inline(never)]
+            r#"#[inline(always)]
 #[unsafe(no_mangle)]
 pub extern "C" fn {name}(x: u64) -> bool {{
     lib_unknown_opaque::verify({calc_fn}(x, false)).map(|(b, _)| b).unwrap_or(false)
@@ -582,8 +545,7 @@ fn compile_mem_builtins_ir() -> Result<String, String> {
     let ll_path = poj.join("out.ll");
     let shared_target_dir = build_dir.join("target_cache");
 
-    // 每个 CGU 都是独立的 rustc 进程，进程内 OnceLock 无法跨进程复用；
-    // 用 target_cache 下的 `.ll` 文件做跨进程磁盘缓存。
+    // 每个 CGU 是独立 rustc 进程，用 `.ll` 文件做跨进程磁盘缓存。
     let cache_tag = format!(
         "{}_{}",
         tc_cfg
@@ -598,8 +560,7 @@ fn compile_mem_builtins_ir() -> Result<String, String> {
             .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
             .collect::<String>()
     );
-    // v2：compiler-builtins 新版用 `unmangled-names` 控制 C 符号导出，
-    // 旧缓存可能是空模块，升级前缀以强制重新生成。
+    // v2：compiler-builtins 改用 `unmangled-names` 后旧缓存可能为空。
     let cache_path = shared_target_dir.join(format!("mem_builtins_v2_{cache_tag}.ll"));
     if let Ok(cached) = fs::read_to_string(&cache_path)
         && !cached.trim().is_empty()
@@ -751,8 +712,7 @@ fn panic(_: &PanicInfo) -> ! {
             tc_cfg.toolchain()
         ));
     }
-    // ThinLTO 的 summary writer 不接受匿名函数（例如 `@0`）。原生 mem 实现里的
-    // `compare_bytes` 闭包可能被 codegen 成数字名，这里统一改成可导出的名字。
+    // ThinLTO summary writer 不接受数字匿名函数名（如 `@0`）。
     let anon = regex::Regex::new(r"@(\d+)\b")
         .map_err(|err| format!("构造 mem-builtins 匿名符号正则失败: {err}"))?;
     let ir = anon
@@ -768,15 +728,13 @@ fn panic(_: &PanicInfo) -> ! {
     Ok(ir)
 }
 
-/// 将传入的 Rust 函数源码数组组装为编译单元，并按配置的分配器策略编译为优化后的 LLVM IR
+/// 将 Rust 函数源码数组按配置的分配器策略编译为 LLVM IR。
 pub fn to_ir<S: AsRef<str>>(fns: &[S]) -> Result<String, String> {
     compile_ir_unit(fns, "")
 }
 
-/// 同 [`to_ir`]，但在临时工程依赖中追加 `extra_deps`（TOML 片段）。
-///
-/// 额外依赖不得污染共享的 `Cargo.lock.{alloc_tag}.cache`：存在额外依赖时
-/// 追加 `-x` 后缀到缓存标签，使两类单元的锁缓存互不复用。
+/// 同 [`to_ir`]，但追加 `extra_deps`（TOML 片段）。
+/// 额外依赖使用独立的 `Cargo.lock` 缓存标签，避免污染共享锁缓存。
 fn compile_ir_unit<S: AsRef<str>>(fns: &[S], extra_deps: &str) -> Result<String, String> {
     if fns.is_empty() {
         let msg = "待编译的 Rust 函数列表不能为空".to_string();
@@ -814,7 +772,6 @@ fn compile_ir_unit<S: AsRef<str>>(fns: &[S], extra_deps: &str) -> Result<String,
         msg
     })?;
 
-    // 结合 PID、原子序号与随机数，确保跨进程与多线程下的绝对唯一性
     let unit = format!("ir_unit_{pid}_{c}_{}", random::<usize>());
     let poj = build_dir.join(&unit);
     let src_dir = poj.join("src");
@@ -829,7 +786,6 @@ fn compile_ir_unit<S: AsRef<str>>(fns: &[S], extra_deps: &str) -> Result<String,
         return Err(msg);
     }
 
-    // 外层 RAII 守卫：在函数退出时无锁清理线程私有的临时工程目录 poj
     let _poj_cleanup = PojCleanupGuard { poj_dir: &poj };
 
     let cargo_toml = format!(
@@ -856,7 +812,6 @@ incremental = false
         return Err(msg);
     }
 
-    // 组装完整的 src/lib.rs 源码
     let total_fn_len: usize = fns.iter().map(|f| f.as_ref().len() + 1).sum();
     let mut code = String::with_capacity(lib_header.len() + total_fn_len);
     code.push_str(&lib_header);
@@ -870,14 +825,12 @@ incremental = false
         return Err(msg);
     }
 
-    // 确定本次编译产物所在的 release 目录
     let effective_target = effective_target(tc_cfg);
     let release_dir = match effective_target.as_deref() {
         Some(triple) => shared_target_dir.join(triple).join("release"),
         None => shared_target_dir.join("release"),
     };
 
-    // 组装命令: cargo +<toolchain> rustc --release [--target <triple>] -- --emit=llvm-ir=<ll_path>
     let mut cmd = Command::new("cargo");
     cmd.arg(tc_cfg.plus_arg())
         .arg("rustc")
@@ -887,7 +840,6 @@ incremental = false
     if let Some(triple) = effective_target.as_deref() {
         cmd.arg("--target").arg(triple);
     }
-    // 显式指定 .ll 输出路径（输出在私有的 poj 目录下），不受不同版本 Cargo 的布局影响
     cmd.arg("--")
         .arg(format!("--emit=llvm-ir={}", ll_path.display()));
     cmd.current_dir(&poj)
@@ -901,19 +853,15 @@ incremental = false
         .env_remove("RUSTC_WORKSPACE_WRAPPER")
         .env_remove("CARGO_MAKEFLAGS");
 
-    // 临界区：串行化访问 shared_target_dir，保证编译、Cargo.lock 缓存读写与产物清理互不踩踏
     {
         let _lock = TARGET_CACHE_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-
-        // 内层 RAII 守卫：在离开此作用域（释放 _lock 锁）前，立即清理 shared_target_dir 下本次生成的单元产物
         let _target_cleanup = TargetCleanupGuard {
             release_dir: &release_dir,
             unit_prefix: &unit,
         };
 
-        // 若存在已缓存的 Cargo.lock，直接复刻以避免重复解析依赖图
         let poj_lock = poj.join("Cargo.lock");
         if lock_cache_path.is_file() {
             let _ = fs::copy(&lock_cache_path, &poj_lock);
@@ -943,7 +891,6 @@ incremental = false
             return Err(msg);
         }
 
-        // 编译成功后，若对应分配器的全局 Cargo.lock 缓存尚不存在，则通过同目录原子重命名写入缓存
         if !lock_cache_path.exists() && poj_lock.is_file() {
             let tmp_lock = shared_target_dir.join(format!("Cargo.lock.{alloc_tag}.tmp.{unit}"));
             if fs::copy(&poj_lock, &tmp_lock).is_ok() {
@@ -951,10 +898,9 @@ incremental = false
                 let _ = fs::remove_file(&tmp_lock);
             }
         }
-        // 此处 _target_cleanup 先于 _lock 析构，在持锁状态下安全清理 release_dir 中的本单元产物
+        // _target_cleanup 先于 _lock 析构，保证持锁清理产物。
     }
 
-    // 锁外并行读取私有目录下的 .ll 文件
     match fs::read_to_string(&ll_path) {
         Ok(ir) => {
             pdebug!(
@@ -973,7 +919,6 @@ incremental = false
     }
 }
 
-/// 严格校验文件名是否属于当前编译单元的产物（前缀后必须为结尾、`'-'` 或 `'.'`）
 #[inline]
 fn is_unit_artifact(file_name: &str, prefix: &str) -> bool {
     file_name
@@ -981,7 +926,7 @@ fn is_unit_artifact(file_name: &str, prefix: &str) -> bool {
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('-') || rest.starts_with('.'))
 }
 
-/// 负责在 `to_ir` 结束时清理线程私有的临时源码目录（包含 src/、Cargo.toml 及 out.ll）
+/// 退出时清理线程私有的临时源码目录。
 struct PojCleanupGuard<'a> {
     poj_dir: &'a Path,
 }
@@ -992,7 +937,7 @@ impl Drop for PojCleanupGuard<'_> {
     }
 }
 
-/// 负责在持有 `TARGET_CACHE_LOCK` 期间清理 `target_cache` 下与当前单元相关的编译产物
+/// 持锁期间清理 `target_cache` 中当前单元的产物。
 struct TargetCleanupGuard<'a> {
     release_dir: &'a Path,
     unit_prefix: &'a str,

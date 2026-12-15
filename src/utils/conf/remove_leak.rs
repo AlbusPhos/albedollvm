@@ -24,18 +24,15 @@ const fn default_min_len() -> usize {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct RemoveLeakConfig {
-    /// 是否启用 RemoveLeak Pass
     pub enabled: bool,
-    /// 是否启用内置规则 (HomeDir, RustcLibrary, SrcPath, RustPanicAndBacktrace, TokioRuntimeFingerprint)
+    /// 是否启用内置规则（HomeDir / RustcLibrary / SrcPath / RustPanicAndBacktrace / TokioRuntimeFingerprint）。
     pub enable_builtins: bool,
-    /// 最终生效的规则列表（finalize 后包含：内置规则 + TOML 自定义规则）
+    /// 生效规则列表（finalize 后为内置规则 + 自定义规则）。
     #[serde(alias = "rule")]
     pub rules: Vec<LeakRuleConfig>,
 
-    /// finalize 阶段计算的全局最小匹配长度（用于 Level 0 快筛）
     #[serde(skip)]
     global_min_len: usize,
-    /// finalize 阶段计算的全局最大匹配长度（用于 Level 0 快筛）
     #[serde(skip)]
     global_max_len: usize,
 }
@@ -65,7 +62,7 @@ impl RemoveLeakConfig {
             let mut merged = Self::builtin_rules();
             merged.reserve(custom_rules.len());
 
-            // 如果用户在 TOML 中定义了与内置规则同名的规则，允许覆盖内置规则
+            // 同名自定义规则覆盖内置规则。
             merged.retain(|builtin| !custom_rules.iter().any(|c| c.name == builtin.name));
             merged.extend(custom_rules);
 
@@ -96,7 +93,7 @@ impl RemoveLeakConfig {
             .unwrap_or(0);
     }
 
-    /// Level 0 全局长度快筛：判断候选字节串是否落在任一规则的长度区间内
+    /// 全局长度快筛。
     #[inline]
     pub fn might_match_any(&self, bytes: &[u8]) -> bool {
         let len = bytes.len();
@@ -109,8 +106,11 @@ impl RemoveLeakConfig {
 
         let mut builtins = Vec::with_capacity(5);
 
-        // HomeDir: /home/zwls/Documents/Project/Rust/code-auth/sdk
-        if let Some(home_dir) = user_home_dir() {
+        let home_dir = env::var_os("HOME")
+            .or_else(|| env::var_os("USERPROFILE"))
+            .map(|value| value.to_string_lossy().into_owned())
+            .filter(|home| home.len() > 1);
+        if let Some(home_dir) = home_dir {
             let regex = format!("({}[a-zA-Z0-9_./\\-]{{0,250}})", regex::escape(&home_dir));
             let min_len = home_dir.len();
             builtins.push(LeakRuleConfig::new(
@@ -124,16 +124,14 @@ impl RemoveLeakConfig {
             pwarn!(TAG, "无法获取有效用户主目录，跳过内置 HomeDir 规则。");
         }
 
-        // RustcLibrary: /rustc/3659db0d3e2cd634c766fcda79ed118eca31a3fd/library/std/src/...
         builtins.push(LeakRuleConfig::new(
             "RustcLibrary",
-            56, // "/rustc/" (7) + 40位hash (40) + "/library/" (9)
+            56, // "/rustc/" (7) + hash (40) + "/library/" (9)
             Some(BUILTIN_LEAK_MAX_LEN),
             vec!["/rustc/".to_owned()],
             r"(/rustc/[0-9a-f]{40}/library/[a-zA-Z0-9_./\-]{0,200})",
         ));
 
-        // SrcPath: src/main.rs, src/lib.rs, src/utils/helper.rs
         builtins.push(LeakRuleConfig::new(
             "SrcPath",
             7, // "src/.rs"
@@ -142,7 +140,6 @@ impl RemoveLeakConfig {
             r"(src[/\\][a-zA-Z0-9_./\\\-]{0,200}\.rs)",
         ));
 
-        // RustPanicAndBacktrace: 清理 std/core 残留的 panic、assert 与 backtrace 提示信息
         builtins.push(LeakRuleConfig::new(
             "RustPanicAndBacktrace",
             11,
@@ -163,7 +160,6 @@ impl RemoveLeakConfig {
             r"(panicked at|RUST_BACKTRACE(?:=1|=full)?|RUST_MIN_STACK|stack backtrace:|__rust_(?:begin|end)_short_backtrace|fatal runtime error:[a-zA-Z0-9_ ,:()'`.!\-]{0,120}|internal error: entered unreachable code[a-zA-Z0-9_ ,:()'`.!\-]{0,80}|assertion failed:[a-zA-Z0-9_ ,:()'`.!=<>+\-&|]{0,100}|called `(?:Option|Result)::unwrap\(\)` on an? `(?:None|Err)` value|punycode\{\}|\.llvm\.)",
         ));
 
-        // TokioRuntimeFingerprint: 隐藏 Tokio 工作线程名称、环境变量与内部错误提示
         builtins.push(LeakRuleConfig::new(
             "TokioRuntimeFingerprint",
             10,
@@ -182,26 +178,22 @@ impl RemoveLeakConfig {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct LeakRuleConfig {
-    /// 规则名称（用于日志追踪，若与内置规则同名可覆盖内置规则）
+    /// 规则名（与内置规则同名可覆盖内置规则）。
     #[serde(default)]
     pub name: String,
-    /// 目标字符串的最小字节长度（默认 1）
     #[serde(default = "default_min_len")]
     pub min_len: usize,
-    /// 目标字符串的最大字节长度（不填则默认无上限）
+    /// 不填则无上限。
     #[serde(default)]
     pub max_len: Option<usize>,
-    /// 预筛子串列表：非空时，目标字符串必须包含其中【至少一个】子串才进入正则匹配
+    /// 非空时需至少包含其中一个子串才进入正则匹配。
     #[serde(default)]
     pub substrings: Vec<String>,
-    /// 完整正则表达式
     #[serde(default)]
     pub regex: String,
 
-    /// finalize 阶段预构建的 SIMD 字节子串搜索器集合
     #[serde(skip)]
     compiled_substrings: Vec<Finder<'static>>,
-    /// finalize 阶段预编译的字节正则表达式
     #[serde(skip)]
     compiled_regex: Option<BytesRegex>,
 }
@@ -226,7 +218,6 @@ impl LeakRuleConfig {
     }
 
     fn finalize_rule(&mut self) -> bool {
-        // 1. 校验长度区间
         if self.min_len == 0 {
             self.min_len = 1;
         }
@@ -243,7 +234,6 @@ impl LeakRuleConfig {
             return false;
         }
 
-        // 2. 预构建 SIMD 子串搜索器 (memchr::memmem::Finder)
         self.compiled_substrings.clear();
         for s in &self.substrings {
             if !s.is_empty() {
@@ -252,7 +242,7 @@ impl LeakRuleConfig {
             }
         }
 
-        // 利用最短预筛子串长度自动收紧 min_len 下界
+        // 用最短子串收紧 min_len。
         if let Some(shortest_sub) = self
             .compiled_substrings
             .iter()
@@ -274,7 +264,6 @@ impl LeakRuleConfig {
             self.min_len = self.min_len.max(shortest_sub);
         }
 
-        // 3. 预编译字节正则表达式
         if self.regex.is_empty() {
             pwarn!(
                 TAG,
@@ -302,7 +291,7 @@ impl LeakRuleConfig {
         }
     }
 
-    /// 规则长度区间校验 + SIMD 字节子串预筛
+    /// 长度区间 + 子串预筛。
     #[inline]
     pub fn might_match(&self, bytes: &[u8]) -> bool {
         let len = bytes.len();
@@ -317,20 +306,11 @@ impl LeakRuleConfig {
             .any(|finder| finder.find(bytes).is_some())
     }
 
-    /// 从 `start` 偏移处开始搜索下一个正则匹配项
+    /// 从 `start` 偏移处搜索下一个正则匹配。
     #[inline]
     pub fn find_at<'a>(&self, bytes: &'a [u8], start: usize) -> Option<BytesMatch<'a>> {
         self.compiled_regex.as_ref()?.find_at(bytes, start)
     }
-}
-
-fn user_home_dir() -> Option<String> {
-    let value = env::var_os("HOME").or_else(|| env::var_os("USERPROFILE"))?;
-    let home = value.to_string_lossy();
-    if home.len() <= 1 {
-        return None;
-    }
-    Some(home.into_owned())
 }
 
 #[cfg(test)]

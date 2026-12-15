@@ -18,12 +18,48 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{LazyLock, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-static PLUGIN_DYLIB_PATH: OnceLock<PathBuf> = OnceLock::new();
+static PLUGIN_DYLIB_PATH: LazyLock<PathBuf> = LazyLock::new(|| {
+    let root = manifest_dir();
+    let target_dir = root.join(format!("target/test-plugin-llvm{LLVM_VERSION_MAJOR}"));
+
+    let llvm_feature = format!("llvm{LLVM_VERSION_MAJOR}");
+    let status = Command::new(env!("CARGO"))
+        .args([
+            "build",
+            "--release",
+            "--lib",
+            "--no-default-features",
+            "--features",
+            &llvm_feature,
+        ])
+        .arg("--manifest-path")
+        .arg(root.join("Cargo.toml"))
+        .arg("--target-dir")
+        .arg(&target_dir)
+        .status()
+        .expect("Failed to invoke cargo to build albedollvm");
+    assert!(status.success(), "Failed to build albedollvm plugin");
+
+    let dylib_name = format!(
+        "{}albedollvm.{}",
+        env::consts::DLL_PREFIX,
+        env::consts::DLL_EXTENSION
+    );
+    let dylib_path = target_dir.join("release").join(dylib_name);
+    assert!(
+        dylib_path.exists(),
+        "Plugin dylib not found at {:?}",
+        dylib_path
+    );
+    dylib_path
+});
 static TEMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
+static TARGET_DIR_LOCKS: LazyLock<Mutex<HashMap<PathBuf, &'static Mutex<()>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 pub fn manifest_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -44,23 +80,17 @@ pub fn cargo_demo(pass: &str) -> PathBuf {
     pass_dir(pass).join("demo_cargo")
 }
 
-/// 各 Pass 共用的独立压测样例工程目录（`tests/samples/poj_cargo`）。
-///
-/// 该工程不属于任何 Pass：它覆盖控制流、并发、TLS、FFI / C++ 桥接、内联汇编、
-/// SIMD、unwind、正则与压缩、本地 HTTP 服务等真实负载，由各 Pass 分别挂载自己
-/// 编译并运行，用于验证 Pass 不破坏程序语义。Pass 自身的效果验证放在
-/// `tests/passes/<pass>/` 下各自的 demo 工程中。
+/// 各 Pass 共用的独立压测样例工程（`tests/samples/poj_cargo`）。
 pub fn stress_sample() -> PathBuf {
     manifest_dir().join("tests/samples/poj_cargo")
 }
 
-/// 压测样例的 package 名（同时是二进制名）。
 pub const STRESS_SAMPLE_PACKAGE: &str = "poj_cargo";
 
-/// 压测样例使用的 Cargo profile（`opt-level = 3` + fat LTO + 单 CGU + unwind）。
+/// 压测样例 profile：`opt-level = 3` + fat LTO + 单 CGU + unwind。
 pub const STRESS_SAMPLE_PROFILE: &str = "gate";
 
-/// 压测样例单次运行的超时；样例内部对每个检查项另有 15 秒超时。
+/// 压测样例单次运行超时。
 pub const STRESS_SAMPLE_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// 某个 Pass 的 `-nostartfiles` Cargo 端到端 demo 工程目录。
@@ -82,17 +112,13 @@ pub fn default_target() -> &'static str {
     }
 }
 
-/// 测试 TOML 中用于占位的工具链名；运行时替换为与当前 LLVM 主版本匹配的
-/// Rust 工具链（见 [`test_toolchain`]）。
+/// 测试 TOML 中的工具链占位符。
 pub const TEST_TOOLCHAIN_PLACEHOLDER: &str = "__TEST_TOOLCHAIN__";
 
 pub mod toolchain;
 pub use toolchain::{test_toolchain, test_toolchain_for_build_std};
 
-/// 将测试 TOML 中的工具链占位符替换为当前匹配的 Rust 工具链。
-///
-/// 仅在实际出现占位符时才探测工具链，避免不需要 `rs2ir` 的纯 IR 测试
-/// 因本机缺少某个 LLVM 版本的 Rust 工具链而失败。
+/// 仅在出现占位符时探测工具链，避免纯 IR 测试依赖本机工具链。
 fn expand_test_toml(content: &str) -> String {
     if content.contains(TEST_TOOLCHAIN_PLACEHOLDER) {
         content.replace(TEST_TOOLCHAIN_PLACEHOLDER, test_toolchain())
@@ -101,43 +127,9 @@ fn expand_test_toml(content: &str) -> String {
     }
 }
 
-/// 编译 albedollvm 插件（整个测试生命周期仅编译一次）
+/// 获取插件 dylib；整个测试生命周期只构建一次。
 pub fn get_plugin_dylib() -> &'static Path {
-    PLUGIN_DYLIB_PATH.get_or_init(|| {
-        let root = manifest_dir();
-        let target_dir = root.join(format!("target/test-plugin-llvm{LLVM_VERSION_MAJOR}"));
-
-        let llvm_feature = format!("llvm{LLVM_VERSION_MAJOR}");
-        let status = Command::new(env!("CARGO"))
-            .args([
-                "build",
-                "--release",
-                "--lib",
-                "--no-default-features",
-                "--features",
-                &llvm_feature,
-            ])
-            .arg("--manifest-path")
-            .arg(root.join("Cargo.toml"))
-            .arg("--target-dir")
-            .arg(&target_dir)
-            .status()
-            .expect("Failed to invoke cargo to build albedollvm");
-        assert!(status.success(), "Failed to build albedollvm plugin");
-
-        let dylib_name = format!(
-            "{}albedollvm.{}",
-            env::consts::DLL_PREFIX,
-            env::consts::DLL_EXTENSION
-        );
-        let dylib_path = target_dir.join("release").join(dylib_name);
-        assert!(
-            dylib_path.exists(),
-            "Plugin dylib not found at {:?}",
-            dylib_path
-        );
-        dylib_path
-    })
+    &PLUGIN_DYLIB_PATH
 }
 
 fn temp_file(prefix: &str, ext: &str) -> PathBuf {
@@ -285,29 +277,8 @@ pub fn build_demo_atest_with(opts: CargoBuildOptions<'_>) -> PathBuf {
     build_cargo_project(opts)
 }
 
-/// 进程内按 target 目录分桶的构建锁。
-///
-/// Cargo 自身会对 target 目录加文件锁，但插件更新时的 `remove_dir_all` 发生在
-/// Cargo 锁之外；若同一 `target_dir` 被并发构建，清理可能删除另一线程正在写入
-/// 的产物。这里按目录串行化整个「清理 + 构建」流程。
-///
-/// 该锁仅覆盖当前测试进程；跨进程并发（如 nextest）仍依赖 Cargo 自身的目录锁。
-fn target_dir_build_lock(target_dir: &Path) -> &'static Mutex<()> {
-    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, &'static Mutex<()>>>> = OnceLock::new();
-    let mut locks = LOCKS
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    locks.entry(target_dir.to_path_buf()).or_insert_with(|| {
-        let lock: &'static Mutex<()> = Box::leak(Box::new(Mutex::new(())));
-        lock
-    })
-}
-
-/// 使用匹配的 Rust 工具链 + `-Z build-std` 编译任意测试工程，返回产物二进制路径。
-///
-/// 每个配置使用独立的 `target/test-<package>-llvm<major>-<suite_tag>` 目录，并用
-/// 插件 mtime 戳记判断缓存是否有效：插件更新后整体重建，否则仅清理被测工程自身。
+/// 使用匹配的工具链 + `-Z build-std` 编译任意测试工程，返回产物二进制路径。
+/// 插件更新会使对应 target 目录整体重建。
 pub fn build_cargo_project(opts: CargoBuildOptions<'_>) -> PathBuf {
     let CargoBuildOptions {
         project_dir,
@@ -333,8 +304,16 @@ pub fn build_cargo_project(opts: CargoBuildOptions<'_>) -> PathBuf {
         "target/test-{package}-llvm{LLVM_VERSION_MAJOR}-{suite_tag}"
     ));
 
-    // 同一 target 目录的清理与构建必须串行，避免 remove_dir_all 与并发构建互相破坏。
-    let _target_lock = target_dir_build_lock(&target_dir)
+    // remove_dir_all 在 Cargo 文件锁之外，需按 target 目录串行化清理与构建。
+    let dir_lock = {
+        let mut locks = TARGET_DIR_LOCKS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *locks
+            .entry(target_dir.clone())
+            .or_insert_with(|| Box::leak(Box::new(Mutex::new(()))))
+    };
+    let _target_lock = dir_lock
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
 

@@ -19,7 +19,7 @@ pub mod target_func;
 
 use std::env;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::LazyLock;
 
 use crate::{pdebug, pinfo, pwarn};
@@ -29,7 +29,7 @@ const TAG: &str = "OLLVM_CONFIG";
 const CONFIG_PATH_ENV: &str = "OLLVM_CONFIG";
 const DEFAULT_CONFIG_FILE: &str = "ollvm.toml";
 
-/// 全局唯一配置实例，整个编译期仅读取、合并和解析一次
+/// 全局唯一配置实例，编译期仅加载一次。
 pub static CONFIG: LazyLock<OllvmConfig> = LazyLock::new(OllvmConfig::load);
 
 #[derive(Debug, Default, Deserialize)]
@@ -57,7 +57,10 @@ impl OllvmConfig {
     }
 
     fn load_raw() -> Self {
-        let (path, is_explicit) = Self::resolve_path();
+        let (path, is_explicit) = env::var_os(CONFIG_PATH_ENV)
+            .filter(|path| !path.is_empty())
+            .map(|path| (PathBuf::from(path), true))
+            .unwrap_or_else(|| (PathBuf::from(DEFAULT_CONFIG_FILE), false));
 
         if !path.exists() {
             if is_explicit {
@@ -101,15 +104,5 @@ impl OllvmConfig {
                 Self::default()
             }
         }
-    }
-
-    /// 返回 (配置文件路径, 是否由环境变量显式指定)
-    fn resolve_path() -> (PathBuf, bool) {
-        if let Some(env_path) = env::var_os(CONFIG_PATH_ENV)
-            && !env_path.is_empty()
-        {
-            return (PathBuf::from(env_path), true);
-        }
-        (Path::new(DEFAULT_CONFIG_FILE).to_path_buf(), false)
     }
 }

@@ -8,9 +8,7 @@
 
 // src/utils/ir_utils/rewrite/mod.rs
 
-//! 各 Pass 共用的 LLVM IR 改写基础工具：
-//! Use 遍历与操作数替换、`ConstantExpr` 展开、PHI 前驱可插桩点判定，
-//! 以及 MSVC WinEH funclet pad 映射与带 `"funclet"` operand bundle 的调用构建。
+//! 共用 IR 改写原语：Use 遍历、`ConstantExpr` 展开、PHI 前驱、WinEH funclet 调用。
 
 use std::ffi::{CStr, c_char, c_uint};
 
@@ -32,13 +30,13 @@ use llvm_pass::llvm_sys::prelude::{
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
-/// ConstantExpr 展开的最大递归深度
+/// ConstantExpr 展开最大递归深度。
 pub(crate) const MAX_CONST_EXPR_DEPTH: usize = 8;
 
-/// 按函数缓存的 MSVC WinEH funclet pad 映射（基本块 -> 所属 catchpad / cleanuppad）
+/// 按函数缓存的 WinEH funclet pad 映射。
 pub(crate) type FuncletCache = FxHashMap<LLVMValueRef, FxHashMap<LLVMBasicBlockRef, LLVMValueRef>>;
 
-/// 安全遍历 `LLVMValueRef` 的所有 User（允许在回调中就地修改操作数）
+/// 遍历 `LLVMValueRef` 的所有 User（允许回调中修改操作数）。
 pub(crate) unsafe fn for_each_user<F>(val: LLVMValueRef, mut f: F)
 where
     F: FnMut(LLVMValueRef),
@@ -56,7 +54,7 @@ where
     }
 }
 
-/// 判断指令是否属于不允许在其前方插入普通计算/调用的 EH 指令
+/// 是否属于前方不可插入普通计算/调用的 EH 指令。
 #[inline]
 pub(crate) fn is_non_insertable_eh_opcode(opcode: LLVMOpcode) -> bool {
     matches!(
@@ -68,7 +66,7 @@ pub(crate) fn is_non_insertable_eh_opcode(opcode: LLVMOpcode) -> bool {
     )
 }
 
-/// 获取 PHI 节点前驱基本块的可插桩终结符（排除空块与 `catchswitch`）
+/// 获取 PHI 前驱块的可插桩终结符（排除空块与 `catchswitch`）。
 #[inline]
 pub(crate) unsafe fn get_phi_incoming_terminator(
     phi_inst: LLVMValueRef,
@@ -89,7 +87,7 @@ pub(crate) unsafe fn get_phi_incoming_terminator(
     }
 }
 
-/// 将指令中等于 `old_val` 的操作数全部替换为 `new_val`，返回替换次数
+/// 将指令中等于 `old_val` 的操作数替换为 `new_val`，返回替换次数。
 #[inline]
 pub(crate) unsafe fn replace_instruction_operand(
     inst: LLVMValueRef,
@@ -110,7 +108,7 @@ pub(crate) unsafe fn replace_instruction_operand(
     replaced
 }
 
-/// 检查常量表达式是否直接或间接引用了目标声明 / 全局常量
+/// 常量表达式是否直接或间接引用目标。
 pub(crate) unsafe fn const_expr_uses_target(
     expr: LLVMValueRef,
     target: LLVMValueRef,
@@ -137,7 +135,7 @@ pub(crate) unsafe fn const_expr_uses_target(
     }
 }
 
-/// 在指定 builder 位置将依赖目标的 ConstantExpr 展开为等价的普通 LLVM 指令
+/// 在 builder 位置将依赖目标的 ConstantExpr 展开为普通指令。
 pub(crate) unsafe fn materialize_const_expr(
     raw_builder: LLVMBuilderRef,
     expr: LLVMValueRef,
@@ -212,13 +210,8 @@ pub(crate) unsafe fn materialize_const_expr(
     }
 }
 
-/// 使用运行期叶子重建常量表达式树。
-///
-/// 与 [`materialize_const_expr`] 的关键区别：目标叶子被替换为 `leaf`（通常是一条
-/// 运行期指令，例如动态解析调用），因此 `ConstantFolder` 不会把整棵树重新折叠成
-/// 常量表达式。若直接以目标声明为叶子物化，`getelementptr` / `bitcast` /
-/// `ptrtoint` 等操作会因操作数全为常量而被 IRBuilder 折叠，导致后续对叶子的
-/// 操作数替换实际没有发生。
+/// 用运行期 `leaf` 替换目标叶子并重建常量表达式树。
+/// 不能直接以目标声明物化：全常量操作数会被 IRBuilder 折叠回 ConstantExpr。
 pub(crate) unsafe fn materialize_const_expr_with_leaf(
     raw_builder: LLVMBuilderRef,
     expr: LLVMValueRef,
@@ -297,8 +290,7 @@ pub(crate) unsafe fn materialize_const_expr_with_leaf(
     }
 }
 
-/// 预处理展开引用目标声明 / 全局常量的 ConstantExpr（如 GEP 子切片、bitcast），
-/// 使其暴露为直接指令引用，方便后续替换直接作用于指令操作数。
+/// 展开引用目标的 ConstantExpr，使其暴露为直接指令操作数。
 pub(crate) unsafe fn peel_constant_expr_users(ctx_ref: LLVMContextRef, target_ref: LLVMValueRef) {
     unsafe {
         let mut const_exprs = Vec::new();
@@ -400,7 +392,7 @@ pub(crate) unsafe fn peel_constant_expr_users(ctx_ref: LLVMContextRef, target_re
     }
 }
 
-/// 获取基本块首条非 PHI 的 WinEH Pad 指令（catchpad / cleanuppad）
+/// 获取基本块首条非 PHI 的 WinEH pad 指令（catchpad / cleanuppad）。
 pub(crate) unsafe fn get_block_eh_pad(bb: LLVMBasicBlockRef) -> Option<LLVMValueRef> {
     unsafe {
         let mut first = LLVMGetFirstInstruction(bb);
@@ -420,7 +412,7 @@ pub(crate) unsafe fn get_block_eh_pad(bb: LLVMBasicBlockRef) -> Option<LLVMValue
     }
 }
 
-/// 构建函数内基本块到所属 MSVC WinEH funclet pad（catchpad / cleanuppad）的映射表
+/// 构建基本块到所属 WinEH funclet pad 的映射表。
 pub(crate) unsafe fn build_funclet_pad_map(
     function: LLVMValueRef,
 ) -> FxHashMap<LLVMBasicBlockRef, LLVMValueRef> {
@@ -470,7 +462,7 @@ pub(crate) unsafe fn build_funclet_pad_map(
     block_to_pad
 }
 
-/// 获取函数的 WinEH funclet 映射（带按函数缓存）
+/// 获取函数的 WinEH funclet 映射（按函数缓存）。
 pub(crate) unsafe fn get_or_build_funclet_map(
     cache: &mut FuncletCache,
     function: LLVMValueRef,
@@ -480,7 +472,7 @@ pub(crate) unsafe fn get_or_build_funclet_map(
         .or_insert_with(|| unsafe { build_funclet_pad_map(function) })
 }
 
-/// 在指定指令前构建无参调用，若位于 MSVC WinEH funclet 内则自动附带 `"funclet"` operand bundle
+/// 在指定指令前构建无参调用；funclet 内自动附带 `"funclet"` operand bundle。
 pub(crate) unsafe fn build_funclet_call(
     ctx_ref: LLVMContextRef,
     callee_fn_ref: LLVMValueRef,

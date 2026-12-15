@@ -8,15 +8,8 @@
 
 // src/utils/ir_utils/mod.rs
 
-//! LLVM IR 基础设施。
-//!
-//! 子模块边界：
-//! - [`link`]：IR 文本解析、模块链接、GUID 与链接性修复；
-//! - [`rewrite`]：Use/操作数、`ConstantExpr`、PHI、WinEH 等 IR 改写原语；
-//! - [`rs2ir`]：Rust 源码到 LLVM IR 的临时 Cargo 编译与代码模板。
-//!
-//! 本模块只被具体 Pass 使用，不反向依赖任何 Pass。子模块保持私有，跨 Pass
-//! 使用的 API 统一从本模块根导出，避免调用方耦合内部文件布局。
+//! LLVM IR 基础设施：`link`（模块链接与 GUID）、`rewrite`（IR 改写原语）、
+//! `rs2ir`（Rust → LLVM IR 编译）。子模块私有，跨 Pass API 从本模块根导出。
 
 mod link;
 mod rewrite;

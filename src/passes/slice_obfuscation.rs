@@ -53,25 +53,12 @@ struct Candidate<'ctx> {
     level: u8,
     align: u32,
     linkage: Linkage,
-    /// true: `fn() -> *const T` (OnceLock 静态堆驻留)
-    /// false: `fn(out_buf: *mut T, buf_len: usize) -> i32` (栈上临时缓冲区解密)
+    /// true: 静态堆驻留；false: 栈上临时缓冲区解密。
     lazy: bool,
-    /// 是否通过了栈解密安全初筛（全部为直接指令引用、无指针逃逸、不在 WinEH 内且总字节数 <= stack_budget）
+    /// 是否通过栈解密安全初筛。
     stack_eligible: bool,
-    /// 引用该常量的所有指令级 User（去重）
+    /// 去重后的指令级 User。
     inst_users: Vec<LLVMValueRef>,
-}
-
-/// 判断全局符号名是否为 `rs2ir` 生成的内部符号或 LLVM 内建符号
-#[inline]
-fn is_internal_or_generated_global(name: &str) -> bool {
-    name.starts_with("llvm.")
-        || name.starts_with("_llvm_resolve_")
-        || name.starts_with("_llvm_bytes_")
-        || name.starts_with("_llvm_words_")
-        || name.starts_with("_llvm_dwords_")
-        || name.starts_with("_llvm_qwords_")
-        || name.starts_with("_llvm_dqwords_")
 }
 
 /// 解析 128-bit `ConstantInt`（兼容无符号十进制与补码负数字符串输出）
@@ -257,7 +244,7 @@ unsafe fn instruction_in_funclet_region(
     }
 }
 
-/// 严格检查 LLVMCall 传参是否绝对不会造成栈指针逃逸（防止 Use-After-Return UB）
+/// 检查调用传参是否不会造成栈指针逃逸。
 unsafe fn is_call_safe_for_stack_decryption(
     call_inst: LLVMValueRef,
     ptr_val: LLVMValueRef,
@@ -384,7 +371,7 @@ unsafe fn is_user_safe_for_stack_decryption(
     }
 }
 
-/// 初筛该常量是否具备参与非 Lazy（栈缓冲区模式）预算分配的资格
+/// 初筛是否具备栈缓冲区模式预算资格。
 fn is_eligible_for_stack_budget(
     bytes_len: usize,
     stack_budget: usize,
@@ -405,7 +392,7 @@ fn is_eligible_for_stack_budget(
     }
 }
 
-/// 在目标函数的 Entry Block 最顶部（跳过已有的 Alloca）定位 Builder，确保支配所有使用点
+/// 定位到入口块首个非 Alloca 指令之前。
 unsafe fn position_builder_at_entry_alloca(
     builder: &inkwell::builder::Builder,
     func_ref: LLVMValueRef,
@@ -428,7 +415,7 @@ unsafe fn position_builder_at_entry_alloca(
     }
 }
 
-/// 在用户指令执行后立即用 volatile memset 擦除栈缓冲区明文（按总字节数 `byte_len_val_ref` 擦除）
+/// 在用户指令后用 volatile memset 擦除栈缓冲区明文。
 unsafe fn wipe_stack_buffer_after_inst(
     ctx_ref: LLVMContextRef,
     after_inst: LLVMValueRef,
@@ -487,14 +474,20 @@ impl ModulePass for SliceObfuscationPass {
         let context = inkwell_module.get_context();
         let ctx_ref = unsafe { LLVMGetModuleContext(inkwell_module.as_mut_ptr()) };
 
-        // ==================== 阶段 0：预筛选多宽度常量数组并展开 ConstantExpr 遮蔽 ====================
         let mut raw_globals = Vec::new();
         for global in inkwell_module.get_globals() {
             if !global.is_constant() {
                 continue;
             }
             let g_name_ref = global.get_name().to_str().unwrap_or("");
-            if is_internal_or_generated_global(g_name_ref) {
+            if g_name_ref.starts_with("llvm.")
+                || g_name_ref.starts_with("_llvm_resolve_")
+                || g_name_ref.starts_with("_llvm_bytes_")
+                || g_name_ref.starts_with("_llvm_words_")
+                || g_name_ref.starts_with("_llvm_dwords_")
+                || g_name_ref.starts_with("_llvm_qwords_")
+                || g_name_ref.starts_with("_llvm_dqwords_")
+            {
                 continue;
             }
             let global_ref = global.as_value_ref();
@@ -536,7 +529,6 @@ impl ModulePass for SliceObfuscationPass {
             }
         }
 
-        // ==================== 阶段 1：Def-Use 收集、对齐分析与栈安全初筛 ====================
         let mut funclet_cache = FuncletCache::default();
         let mut candidates = Vec::with_capacity(raw_globals.len());
 
@@ -574,7 +566,7 @@ impl ModulePass for SliceObfuscationPass {
             return PreservedAnalyses::All;
         }
 
-        // ==================== 阶段 2：按“价值密度”优先级贪心分配单函数栈预算（按总字节计） ====================
+        // 按等级与字节数优先级分配单函数栈预算。
         let mut eligible_indices: Vec<usize> = (0..candidates.len())
             .filter(|&i| candidates[i].stack_eligible)
             .collect();
@@ -640,7 +632,6 @@ impl ModulePass for SliceObfuscationPass {
             stack_budget
         );
 
-        // ==================== 阶段 3：批量合成并链接多宽度解密函数 IR ====================
         let mut fn_codes = Vec::with_capacity(candidates.len());
         let mut dedup_map: FxHashMap<(&[u8], u8, u8, bool), String> = FxHashMap::default();
         let mut target_fns = Vec::with_capacity(candidates.len());
@@ -670,7 +661,6 @@ impl ModulePass for SliceObfuscationPass {
             return PreservedAnalyses::All;
         }
 
-        // ==================== 阶段 4：注入解密调用并替换指令操作数 ====================
         let builder = context.create_builder();
         let mut replaced_globals = 0usize;
         let mut replaced_uses = 0usize;
@@ -691,7 +681,6 @@ impl ModulePass for SliceObfuscationPass {
             let elem_bytes = usize::from(c.bit_width / 8);
 
             if !c.lazy {
-                // ==================== 分支 A：非 Lazy 模式（栈上 alloca 解密） ====================
                 let elem_ty = match c.bit_width {
                     8 => context.i8_type(),
                     16 => context.i16_type(),
@@ -772,7 +761,6 @@ impl ModulePass for SliceObfuscationPass {
                     }
                 }
             } else {
-                // ==================== 分支 B：Lazy 回退模式（OnceLock 静态堆缓冲区） ====================
                 let natural_align = (elem_bytes as u32).max(1);
                 for user in c.inst_users {
                     unsafe {
@@ -832,8 +820,7 @@ impl ModulePass for SliceObfuscationPass {
                             let count = replace_instruction_operand(user, global_ref, call_val_ref);
                             if count > 0 {
                                 replaced_uses += count;
-                                // HeapBuffer<T, N> 保证元素自然对齐 (bit_width / 8)，若原常量存在超对齐
-                                // （如 SIMD align 16），将直接内存指令降级为元素自然对齐以避免硬件 SIGSEGV
+                                // HeapBuffer 仅保证元素自然对齐；超对齐访问降级以避免 SIGSEGV。
                                 if c.align > natural_align
                                     && matches!(
                                         opcode,

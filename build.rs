@@ -8,9 +8,7 @@
 
 // build.rs
 
-//
 // 将 assets/symbols/*.symbols 压缩到 OUT_DIR，供 include_bytes! 嵌入。
-// 源资产保持纯文本，方便 review 和 `cargo xtask symbols check` 校验。
 
 use std::{env, fs, path::PathBuf};
 
@@ -48,8 +46,7 @@ fn main() {
         let path = PathBuf::from("assets/symbols").join(asset.file);
         let raw =
             fs::read(&path).unwrap_or_else(|err| panic!("读取 {} 失败: {err}", path.display()));
-        // Windows 上 Git 可能把文本转为 CRLF（.gitattributes 已锁定 LF，
-        // 这里再做一次归一化兜底）；符号本身是 ASCII 标识符，不含 CR。
+        // Windows 下 Git 可能转为 CRLF，统一归一化为 LF。
         let bytes: Vec<u8> = raw.into_iter().filter(|&byte| byte != b'\r').collect();
         validate(&bytes, asset.file, asset.allow_empty);
 
@@ -60,10 +57,7 @@ fn main() {
     }
 }
 
-/// 在 macOS 上给插件写入 LLVM 的 rpath，避免依赖全局 DYLD_LIBRARY_PATH。
-///
-/// 全局 DYLD_LIBRARY_PATH 会让 stable rustc 错误加载 LLVM 21 的 libLLVM.dylib，
-/// 而 rustc 自身可能是用 LLVM 22/23 构建的。只把 rpath 写进本插件更安全。
+/// 在 macOS 上给插件写入 LLVM rpath，避免全局 DYLD_LIBRARY_PATH 干扰宿主 rustc。
 fn add_llvm_rpath() {
     if !cfg!(target_os = "macos") {
         return;

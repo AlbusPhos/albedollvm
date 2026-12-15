@@ -126,8 +126,6 @@ impl ModulePass for RemoveLeakPass {
         let mut scratch_buf = Vec::with_capacity(256);
         let mut scrubbed_globals = 0usize;
 
-        m.set_source_file_name("");
-
         for global in m.get_globals() {
             let Some(BasicValueEnum::ArrayValue(array)) = global.get_initializer() else {
                 continue;

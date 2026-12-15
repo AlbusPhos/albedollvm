@@ -171,7 +171,7 @@ impl fmt::Display for Short<'_> {
 }
 
 macro_rules! log {
-    // 形式 1：纯消息 -> `[*] msg`
+    // 纯消息。
     ($level:expr, $fmt:literal $(, $($arg:tt)+)?) => {{
         let lvl: ::log::Level = $level;
         if $crate::utils::logger::is_log_enabled(lvl) {
@@ -179,7 +179,7 @@ macro_rules! log {
         }
     }};
 
-    // 形式 2：带 TAG -> `[*] [TAG             ] msg`
+    // 带 TAG。
     ($level:expr, $tag:expr, $fmt:literal $(, $($arg:tt)+)?) => {{
         let lvl: ::log::Level = $level;
         if $crate::utils::logger::is_log_enabled(lvl) {
@@ -192,7 +192,7 @@ macro_rules! log {
         }
     }};
 
-    // 形式 3：带 TAG 与 单个上下文(module 或 func) -> `[*] [TAG             ] [mod..le                                 ] msg`
+    // 带 TAG 与上下文（模块或函数）。
     ($level:expr, $tag:expr, $ctx:expr, $fmt:literal $(, $($arg:tt)+)?) => {{
         let lvl: ::log::Level = $level;
         if $crate::utils::logger::is_log_enabled(lvl) {

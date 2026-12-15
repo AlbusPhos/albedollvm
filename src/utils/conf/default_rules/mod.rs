@@ -8,16 +8,9 @@
 
 // src/utils/conf/default_rules/mod.rs
 
-//! 内置默认规则表。
-//!
-//! [`resolve_declare_whitelist`] 的数据从 `assets/symbols/*.symbols` 编译期嵌入：
-//! `build.rs` 先将其 LZ4 压缩到 `OUT_DIR`，运行时在首次查询时用 `LazyLock`
-//! 懒解压。源资产由 `cargo xtask symbols fetch` 从 `lib-unknown-sys` 的
-//! `SYSTEM_DIRS`、musl、Android NDK、Windows System32 / SysWOW64 与 macOS SDK
-//! 生成，并在 CI 中定期更新。生成时会剔除 `deny-exact.txt` / `deny-prefixes.txt`
-//! 中由链接单元、CRT 或加载器提供的符号。
-//!
-//! 首次查询后不再分配：资产每行一个符号、严格递增，查找使用字节行二分。
+//! 内置系统库白名单：资产位于 `assets/symbols/*.symbols`，构建期 LZ4 压缩嵌入，
+//! 运行时由 `LazyLock` 懒解压，查找为零分配字节行二分。资产由
+//! `cargo xtask symbols fetch` 生成，`check` 校验。
 
 pub mod resolve_declare_whitelist;
 
@@ -28,11 +21,7 @@ use resolve_declare_whitelist::{COFF_SYMBOLS, ELF_SYMBOLS, MACHO_SYMBOLS};
 
 use super::target_func::SymbolTarget;
 
-/// 在按字节序排列、以 `\n` 分隔的静态字节串中二分查找一行。
-///
-/// 资产格式由 `build.rs` 和 `cargo xtask symbols check` 共同保证：
-/// 纯 ASCII、严格递增、无空行、末尾换行。首次调用会触发 LZ4 懒解压，
-/// 之后的查找不分配堆内存，也不构建索引。
+/// 在按行严格递增的字节串中二分查找；格式由 build.rs 与 xtask 保证。
 #[inline]
 fn contains_sorted_line(blob: &[u8], needle: &[u8]) -> bool {
     if blob.is_empty() || needle.is_empty() {
@@ -60,7 +49,7 @@ fn contains_sorted_line(blob: &[u8], needle: &[u8]) -> bool {
     false
 }
 
-/// 判断单个符号名是否位于目标平台的系统库白名单中。
+/// 符号是否位于目标平台的系统库白名单中。
 #[inline]
 pub fn is_whitelisted(name: &str, target: SymbolTarget) -> bool {
     let needle = name.as_bytes();

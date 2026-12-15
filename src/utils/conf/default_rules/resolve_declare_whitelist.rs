@@ -8,12 +8,8 @@
 
 // src/utils/conf/default_rules/resolve_declare_whitelist.rs
 
-//
-// 白名单数据位于 `assets/symbols/*.symbols`，由 `cargo xtask symbols fetch`
-// 生成/更新，CI 在 `.github/workflows/symbols.yml` 中定期提交。**不要手工编辑资产**。
-//
-// build.rs 在构建期用 LZ4 压缩到 OUT_DIR；这里用 include_bytes! 嵌入压缩数据，
-// 首次查询时通过 LazyLock 懒解压。运行时在解压后的字节上做行二分。
+// 数据来自 `assets/symbols/*.symbols`（勿手改），构建期 LZ4 压缩后嵌入，
+// 首次查询时由 LazyLock 懒解压。
 
 use std::sync::LazyLock;
 

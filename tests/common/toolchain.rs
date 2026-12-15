@@ -8,23 +8,15 @@
 
 // tests/common/toolchain.rs
 
-//! 测试工具链自动探测。
-//!
-//! 双层策略：
-//! 1. [`LLVM_RUST_RULES`] 提供每个 LLVM 主版本对应的 Rust 版本区间、Nightly
-//!    日期区间、优先候选与安装提示；
-//! 2. 运行时通过 `rustup toolchain list` 枚举本机工具链，并用
-//!    `rustc +<toolchain> -vV` / `rustc +<toolchain> --print sysroot` 实测 LLVM
-//!    主版本与 `rust-src` 组件。
-//!
-//! 规则表只负责过滤与排序，实测结果是最终裁决。
+//! 测试工具链自动探测：[`LLVM_RUST_RULES`] 负责过滤与排序，
+//! 运行时通过 `rustup` 与 `rustc -vV` 实测 LLVM 主版本与 `rust-src` 作为最终裁决。
 
 use llvm_pass::LLVM_VERSION_MAJOR;
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::OnceLock;
+use std::sync::LazyLock;
 
 /// `YYYY-MM-DD` 形式的 Nightly 日期。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -324,15 +316,7 @@ pub fn strip_host_suffix(name: &str, host: &str) -> String {
 }
 
 fn normalize_selection_name(mut selection: ToolchainSelection) -> ToolchainSelection {
-    if let Some(host) = host_triple() {
-        selection.name = strip_host_suffix(&selection.name, host);
-    }
-    selection
-}
-
-fn host_triple() -> Option<&'static str> {
-    static HOST: OnceLock<Option<String>> = OnceLock::new();
-    HOST.get_or_init(|| {
+    static HOST: LazyLock<Option<String>> = LazyLock::new(|| {
         let output = Command::new("rustc").arg("-vV").output().ok()?;
         if !output.status.success() {
             return None;
@@ -342,13 +326,15 @@ fn host_triple() -> Option<&'static str> {
             line.strip_prefix("host: ")
                 .map(|host| host.trim().to_owned())
         })
-    })
-    .as_deref()
+    });
+    if let Some(host) = HOST.as_deref() {
+        selection.name = strip_host_suffix(&selection.name, host);
+    }
+    selection
 }
 
 fn select() -> &'static ToolchainSelection {
-    static SELECTION: OnceLock<ToolchainSelection> = OnceLock::new();
-    SELECTION.get_or_init(|| {
+    static SELECTION: LazyLock<ToolchainSelection> = LazyLock::new(|| {
         if let Ok(explicit) = env::var("OLLVM_TEST_TOOLCHAIN") {
             let explicit = explicit.trim();
             if !explicit.is_empty() {
@@ -402,7 +388,11 @@ fn select() -> &'static ToolchainSelection {
                         llvm_major
                             .map(|major| major.to_string())
                             .unwrap_or_else(|| "?".to_owned()),
-                        if has_rust_src { "已安装" } else { "缺失/未探测" }
+                        if has_rust_src {
+                            "已安装"
+                        } else {
+                            "缺失/未探测"
+                        }
                     )
                 })
                 .collect::<Vec<_>>()
@@ -416,7 +406,8 @@ fn select() -> &'static ToolchainSelection {
              或通过环境变量显式指定 OLLVM_TEST_TOOLCHAIN（需与 LLVM 主版本一致）。",
             rule.install_hint
         );
-    })
+    });
+    &SELECTION
 }
 
 fn validate_explicit(toolchain: &str) -> ToolchainSelection {

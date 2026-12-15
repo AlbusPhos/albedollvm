@@ -21,19 +21,12 @@ use std::fmt;
 
 const MIN_OBF_LEVEL: u8 = 0;
 const MAX_OBF_LEVEL: u8 = 3;
-/// 默认元素位宽：8-bit
 pub const DEFAULT_BIT_WIDTH: u8 = 8;
-/// 默认单函数栈解密空间预算：4 KiB
+/// 默认单函数栈解密空间预算：4 KiB。
 pub const DEFAULT_STACK_BUDGET: usize = 4096;
-/// 单函数栈解密空间预算安全上限：64 KiB（防止栈帧过度膨胀导致 Stack Overflow）
+/// 栈解密空间安全上限：64 KiB，防止栈溢出。
 pub const MAX_STACK_BUDGET: usize = 64 * 1024;
 
-const fn default_enabled() -> bool {
-    true
-}
-const fn default_stack_budget() -> usize {
-    DEFAULT_STACK_BUDGET
-}
 const fn default_level() -> u8 {
     1
 }
@@ -41,12 +34,7 @@ const fn default_width() -> u8 {
     DEFAULT_BIT_WIDTH
 }
 
-#[inline]
-const fn is_valid_bit_width(width: u8) -> bool {
-    matches!(width, 8 | 16 | 32 | 64 | 128)
-}
-
-/// 支持按机器端序零拷贝重解释为字节串的基元类型
+/// 可按机器端序零拷贝重解释为字节串的基元类型。
 pub trait ObfDataElement: Copy + Sized + 'static {
     /// 元素位宽（8 / 16 / 32 / 64 / 128）
     const BIT_WIDTH: u8;
@@ -79,15 +67,13 @@ impl ObfDataElement for u128 {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct SliceObfuscationConfig {
-    /// 是否启用 SliceObfuscation Pass（默认 true）
     pub enabled: bool,
-    /// 单函数非 Lazy 栈解密的最大字节预算（默认 4096；设为 0 则禁用栈解密，全部使用 Lazy 静态堆模式）
+    /// 单函数栈解密最大字节预算（0 表示全部使用 Lazy 静态堆模式）。
     pub stack_budget: usize,
-    /// 对未命中任何规则的其他 8-bit 字节串，按该百分比概率 (0..=100) 启用混淆
+    /// 未命中规则的 8-bit 字节串抽样概率 (0..=100)。
     pub other_pct: u8,
-    /// `other_pct` 抽样命中时使用的混淆等级：`0` 为传统 `obfstr`，`1..=3` 为 `obfstr2`
+    /// `other_pct` 命中时使用的等级。
     pub other_level: u8,
-    /// 显式常量数组匹配规则列表：`[[slice_obfuscation.rules]]` / `[[slice_obfuscation.rule]]`
     #[serde(alias = "rule")]
     pub rules: Vec<SliceRuleConfig>,
 }
@@ -95,8 +81,8 @@ pub struct SliceObfuscationConfig {
 impl Default for SliceObfuscationConfig {
     fn default() -> Self {
         Self {
-            enabled: default_enabled(),
-            stack_budget: default_stack_budget(),
+            enabled: true,
+            stack_budget: DEFAULT_STACK_BUDGET,
             other_pct: 0,
             other_level: default_level(),
             rules: Vec::new(),
@@ -104,59 +90,48 @@ impl Default for SliceObfuscationConfig {
     }
 }
 
-/// 单条多态常量数组匹配规则：`[[slice_obfuscation.rules]]`
+/// `[[slice_obfuscation.rules]]`。
 #[derive(Debug, Clone, Deserialize)]
 pub struct SliceRuleConfig {
-    /// 规则名称（用于日志追踪）
     #[serde(default)]
     pub name: String,
-    /// 目标数组元素位宽（支持 8 / 16 / 32 / 64 / 128，默认 8）
     #[serde(default = "default_width")]
     pub width: u8,
-    /// 可选：目标载荷的精确字节长度（不含 `with_nul` 指定的结尾 NUL，与 `min_len` / `max_len` 互斥）
+    /// 精确字节长度；与 `min_len` / `max_len` 互斥。
     #[serde(default)]
     pub len: Option<usize>,
-    /// 可选：目标载荷的最小字节长度（未指定 `len` 时默认下界为 1）
     #[serde(default)]
     pub min_len: Option<usize>,
-    /// 可选：目标载荷的最大字节长度（不填则无上限）
     #[serde(default)]
     pub max_len: Option<usize>,
-    /// 可选：限定匹配的 LLVM 模块名子串（如 `"my_crate"`）
+    /// 匹配的 LLVM 模块名子串。
     #[serde(default)]
     pub module: Option<String>,
-    /// 可选预筛方式 1：字符串子序列列表（按 `width` 自动编码为 UTF-8 / UTF-16 / 码点数组的机器端序字节）
+    /// 子序列预筛（三选一）：字符串列表，按 `width` 编码为机器端序字节。
     #[serde(default)]
     pub substr: Vec<String>,
-    /// 可选预筛方式 2：Base64 编码的原始字节子序列列表
+    /// Base64 编码的原始字节子序列列表。
     #[serde(default)]
     pub subb64: Vec<String>,
-    /// 可选预筛方式 3：按 `width` 解析的元素数组（支持整数或 `"0x..."` 字符串，按机器端序展开）
+    /// 元素数组形式（整数或 `"0x..."`），按 `width` 展开。
     #[serde(default, deserialize_with = "deserialize_u128_vec")]
     pub subarr: Vec<u128>,
-    /// 可选：完整字节正则表达式（针对机器端序字节流匹配）
     #[serde(default)]
     pub regex: Option<String>,
-    /// 是否要求目标数组以元素级 NUL (`0`) 结尾（按 `width / 8` 字节剥离；默认 false）
+    /// 要求以元素级 NUL 结尾。
     #[serde(default)]
     pub with_nul: bool,
-    /// 控制是排除 (`true`) 还是启用 (`false`，默认)
     #[serde(default)]
     pub exclude: bool,
-    /// 命中该规则时使用的混淆等级：`0` 为传统 `obfstr`，`1..=3` 为 `obfstr2`（默认 1）
     #[serde(default = "default_level")]
     pub level: u8,
 
-    /// finalize 阶段归一化后的最小字节长度下界
     #[serde(skip)]
     effective_min_len: usize,
-    /// finalize 阶段归一化后的最大字节长度上界
     #[serde(skip)]
     effective_max_len: Option<usize>,
-    /// finalize 阶段预构建的 SIMD 字节子序列搜索器集合（为空表示跳过子序列预筛）
     #[serde(skip)]
     compiled_subbytes: Vec<Finder<'static>>,
-    /// finalize 阶段预编译的字节正则表达式
     #[serde(skip)]
     compiled_regex: Option<BytesRegex>,
 }
@@ -197,8 +172,7 @@ impl SliceObfuscationConfig {
         });
     }
 
-    /// 泛型决策入口：支持 `&[u8]`、`&[u16]`、`&[u32]`、`&[u64]`、`&[u128]`，
-    /// 统一按机器端序零拷贝转换为字节序列进行匹配。
+    /// 泛型决策入口；按机器端序零拷贝转字节匹配。
     #[inline]
     pub fn decide<T: ObfDataElement>(&self, data: &[T], module: Option<&str>) -> Option<u8> {
         if data.is_empty() {
@@ -207,10 +181,9 @@ impl SliceObfuscationConfig {
         self.decide_raw(T::as_ne_bytes(data), T::BIT_WIDTH, module)
     }
 
-    /// 非泛型核心决策入口：给定机器端序原始字节 `raw_bytes`、元素位宽 `bit_width` 及模块名 `module`，
-    /// 返回 `Some(level)` 表示应混淆：`0` 使用传统 `obfstr`，`1..=3` 使用 `obfstr2`；`None` 表示跳过。
+    /// 返回 `Some(level)` 表示应混淆，`None` 表示跳过。
     pub fn decide_raw(&self, raw_bytes: &[u8], bit_width: u8, module: Option<&str>) -> Option<u8> {
-        if !self.enabled || raw_bytes.is_empty() || !is_valid_bit_width(bit_width) {
+        if !self.enabled || raw_bytes.is_empty() || !matches!(bit_width, 8 | 16 | 32 | 64 | 128) {
             return None;
         }
         let elem_bytes = usize::from(bit_width / 8);
@@ -274,8 +247,7 @@ impl SliceObfuscationConfig {
 
 impl SliceRuleConfig {
     fn finalize_rule(&mut self) -> bool {
-        // 0. 校验位宽合法性（仅支持 8 / 16 / 32 / 64 / 128）
-        if !is_valid_bit_width(self.width) {
+        if !matches!(self.width, 8 | 16 | 32 | 64 | 128) {
             pwarn!(
                 TAG,
                 "[[slice_obfuscation.rules]] 规则 '{}' 的 width = {} 不合法（仅支持 8, 16, 32, 64, 128），已忽略。",
@@ -285,7 +257,6 @@ impl SliceRuleConfig {
             return false;
         }
 
-        // 1. 校验字节长度参数互斥与合法性（len 与 min_len / max_len 互斥）
         if self.len.is_some() && (self.min_len.is_some() || self.max_len.is_some()) {
             pwarn!(
                 TAG,
@@ -324,10 +295,8 @@ impl SliceRuleConfig {
             self.effective_max_len = self.max_len;
         }
 
-        // 2. 校验混淆等级 (0..=3)
         self.level = clamp_level(&format!("规则 '{}' level", self.name), self.level);
 
-        // 3. 归一化可选的 module 字段
         if let Some(m) = &self.module {
             let trimmed = m.trim();
             if trimmed.is_empty() {
@@ -341,7 +310,7 @@ impl SliceRuleConfig {
             self.module = Some(trimmed.to_owned());
         }
 
-        // 4. 校验可选预筛方式：substr / subb64 / subarr 至多启用其一
+        // substr / subb64 / subarr 至多启用其一。
         let has_substr = !self.substr.is_empty();
         let has_b64 = !self.subb64.is_empty();
         let has_arr = !self.subarr.is_empty();
@@ -443,7 +412,6 @@ impl SliceRuleConfig {
                 }
             }
 
-            // 利用最短预筛子序列字节长度自动收紧长度下界
             if let Some(shortest_sub) = self
                 .compiled_subbytes
                 .iter()
@@ -466,7 +434,6 @@ impl SliceRuleConfig {
             }
         }
 
-        // 5. 预编译可选的 bytes::Regex
         self.compiled_regex = None;
         if let Some(pattern) = &self.regex {
             if pattern.is_empty() {
@@ -492,7 +459,6 @@ impl SliceRuleConfig {
             }
         }
 
-        // 6. 校验“子序列、正则、模块”三者至少配置一个
         let has_any_matcher = !self.compiled_subbytes.is_empty()
             || self.compiled_regex.is_some()
             || self.module.is_some();
@@ -508,13 +474,12 @@ impl SliceRuleConfig {
         true
     }
 
-    /// 泛型多级漏斗匹配入口
     #[inline]
     pub fn matches<T: ObfDataElement>(&self, data: &[T], module: Option<&str>) -> bool {
         self.matches_raw(T::as_ne_bytes(data), T::BIT_WIDTH, module)
     }
 
-    /// 非泛型多级漏斗匹配：位宽过滤 -> 模块过滤 -> 元素级 NUL 剥离 -> 字节长度预筛 -> SIMD 预筛 -> 正则精筛
+    /// 位宽 → 模块 → NUL 剥离 → 长度 → 子序列 → 正则逐级过滤。
     #[inline]
     pub fn matches_raw(&self, raw_bytes: &[u8], bit_width: u8, module: Option<&str>) -> bool {
         if bit_width != self.width {
@@ -560,7 +525,7 @@ impl SliceRuleConfig {
     }
 }
 
-/// 按规则配置的 `width` 将字符串编码为机器端序字节序列
+/// 按 `width` 将字符串编码为机器端序字节序列。
 fn encode_substr_ne_bytes(s: &str, width: u8) -> Vec<u8> {
     match width {
         8 => s.as_bytes().to_vec(),
@@ -572,7 +537,7 @@ fn encode_substr_ne_bytes(s: &str, width: u8) -> Vec<u8> {
     }
 }
 
-/// 按规则配置的 `width` 校验元素范围并将整数数组展开为机器端序字节序列
+/// 按 `width` 校验范围并展开为机器端序字节序列。
 fn encode_subarr_ne_bytes(items: &[u128], width: u8) -> Result<Vec<u8>, u128> {
     let elem_bytes = usize::from(width / 8);
     let mut out = Vec::with_capacity(items.len() * elem_bytes);
@@ -622,7 +587,7 @@ fn clamp_level(context: &str, level: u8) -> u8 {
     }
 }
 
-/// 兼容 TOML 原生整数与 `"0x..."` / 十进制字符串的 `u128` 反序列化器（规避 TOML `i64` 范围限制）
+/// 兼容 TOML 整数与 `"0x..."` / 十进制字符串的 `u128` 反序列化器。
 struct FlexU128(u128);
 
 impl<'de> Deserialize<'de> for FlexU128 {
