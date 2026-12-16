@@ -984,11 +984,9 @@ fn pick_decl(
         return None;
     }
 
-    let Some(failure) = classify_failure(unsafe { LLVMGetLinkage(decl_ref) }, unsafe {
+    let failure = classify_failure(unsafe { LLVMGetLinkage(decl_ref) }, unsafe {
         LLVMGetDLLStorageClass(decl_ref)
-    }) else {
-        return None;
-    };
+    })?;
 
     let level = cfg.effective_level(rule_level);
 
