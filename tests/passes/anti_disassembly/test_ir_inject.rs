@@ -26,6 +26,7 @@ fn run() {
     let toml = r#"
         [rust_toolchain]
         toolchain = "__TEST_TOOLCHAIN__"
+        target = "x86_64-unknown-linux-gnu"
 
         [anti_disassembly]
         enabled = true

@@ -38,13 +38,12 @@ pub(crate) fn anti_disassembly_markers_ir(
     for (idx, &(count, garbage)) in specs.iter().enumerate() {
         let name = format!("__ollvm_anti_{batch}_{idx}");
         names.push(name.clone());
-        // 每个模板使用独立 link_section：随机汇编恰好相同的情况下，阻止 LLVM
-        // MergeFunctions 将模板合并为 alias，否则后续无法按唯一符号名内联。
+        // 不使用 link_section（Mach-O 不接受 ".text.xxx" 写法）：完全相同模板可能被
+        // rustc 的 O3+LTO 管线经 LLVM MergeFunctions 合并成 alias，由 Pass 解析别名处理。
         let _ = write!(
             code,
             r#"
 #[unsafe(no_mangle)]
-#[unsafe(link_section = ".text.ollvm_anti_{batch}_{idx}")]
 pub extern "C" fn {name}() {{
     anti_disassembly!(count = {count}, garbage = {garbage}, arch = "{arch}");
 }}

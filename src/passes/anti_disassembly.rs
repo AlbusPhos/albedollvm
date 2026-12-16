@@ -13,15 +13,18 @@
 //! 清理已无引用的模板函数。
 
 use std::collections::HashSet;
+use std::ffi::c_char;
 
 use lib_unknown::rand::core::random_range;
 use llvm_pass::inkwell::attributes::{Attribute, AttributeLoc};
 use llvm_pass::inkwell::basic_block::BasicBlock;
+use llvm_pass::inkwell::module::Module;
 use llvm_pass::inkwell::values::{AsValueRef, FunctionValue};
 use llvm_pass::llvm_sys::core::{
-    LLVMGetInstructionOpcode, LLVMGetTailCallKind, LLVMGetTypeKind, LLVMTypeOf,
+    LLVMAliasGetAliasee, LLVMGetInstructionOpcode, LLVMGetNamedGlobalAlias, LLVMGetTailCallKind,
+    LLVMGetTypeKind, LLVMIsAFunction, LLVMSetLinkage, LLVMTypeOf,
 };
-use llvm_pass::llvm_sys::{LLVMOpcode, LLVMTailCallKind, LLVMTypeKind};
+use llvm_pass::llvm_sys::{LLVMLinkage, LLVMOpcode, LLVMTailCallKind, LLVMTypeKind};
 use llvm_pass::{ModulePass, ModuleRef, PreservedAnalyses};
 
 use crate::utils::conf::CONFIG;
@@ -93,6 +96,51 @@ fn function_has_enum_attribute(func: FunctionValue<'_>, name: &str) -> bool {
     let kind = Attribute::get_named_enum_kind_id(name);
     func.get_enum_attribute(AttributeLoc::Function, kind)
         .is_some()
+}
+
+/// 将模板名解析为可调用的规范函数。
+///
+/// 模板不再用独立 link_section 区分后，两个完全相同的模板可能被 rustc 的
+/// O3+LTO 管线经 LLVM MergeFunctions 合并为一个函数 + `GlobalAlias`；此时
+/// 其中一个名字不再是 Function，需要跟随 alias 取回规范函数。
+fn resolve_marker_function<'ctx>(module: &Module<'ctx>, name: &str) -> Option<FunctionValue<'ctx>> {
+    if let Some(func) = module.get_function(name) {
+        return Some(func);
+    }
+    // SAFETY: name 为合法 UTF-8 字节串；LLVMGetNamedGlobalAlias 只读查询模块符号表。
+    let alias_ref = unsafe {
+        LLVMGetNamedGlobalAlias(
+            module.as_mut_ptr(),
+            name.as_ptr() as *const c_char,
+            name.len(),
+        )
+    };
+    if alias_ref.is_null() {
+        return None;
+    }
+    // SAFETY: alias_ref 是模块中存活的 GlobalAlias，读取其 aliasee 只读。
+    let aliasee = unsafe { LLVMAliasGetAliasee(alias_ref) };
+    if aliasee.is_null() || unsafe { LLVMIsAFunction(aliasee) }.is_null() {
+        return None;
+    }
+    // SAFETY: aliasee 已确认是模块中存活的 Function 值。
+    unsafe { FunctionValue::new(aliasee) }
+}
+
+/// 将合并产生的模板别名设为 internal，避免导出并交给后续 GlobalDCE 清理。
+fn internalize_marker_alias(module: &Module<'_>, name: &str) {
+    // SAFETY: name 为合法 UTF-8 字节串；LLVMGetNamedGlobalAlias 只读查询模块符号表，
+    // LLVMSetLinkage 仅修改查到的存活 GlobalAlias 的 linkage。
+    unsafe {
+        let alias_ref = LLVMGetNamedGlobalAlias(
+            module.as_mut_ptr(),
+            name.as_ptr() as *const c_char,
+            name.len(),
+        );
+        if !alias_ref.is_null() {
+            LLVMSetLinkage(alias_ref, LLVMLinkage::LLVMInternalLinkage);
+        }
+    }
 }
 
 pub struct AntiDisassemblyPass;
@@ -206,9 +254,24 @@ impl ModulePass for AntiDisassemblyPass {
             }
         }
 
-        let marker_set: HashSet<&str> = marker_names.iter().map(String::as_str).collect();
+        // 模板可能被 MergeFunctions 合并为 alias：解析出规范函数名用于设置属性，
+        // 并把别名设为 internal（后续 GlobalDCE 会清理未使用的别名）。
+        let resolved_marker_names: HashSet<String> = {
+            let inkwell_module = module.as_inkwell();
+            let m = &*inkwell_module;
+            let mut names = HashSet::new();
+            for marker_name in &marker_names {
+                internalize_marker_alias(m, marker_name);
+                if let Some(func) = resolve_marker_function(m, marker_name)
+                    && let Ok(name) = func.get_name().to_str()
+                {
+                    names.insert(name.to_owned());
+                }
+            }
+            names
+        };
         module.for_each_function(|func| {
-            if marker_set.contains(func.name()) {
+            if resolved_marker_names.contains(func.name()) {
                 // 临时工程函数自带的 target-cpu / target-features 可能与宿主函数属性
                 // 不一致，导致 AlwaysInliner 因目标属性不兼容而拒绝内联。
                 func.with_inkwell(|f, _| {
@@ -236,9 +299,15 @@ impl ModulePass for AntiDisassemblyPass {
                     .get(site.block_index)
                     .unwrap_or_else(|| panic!("目标基本块索引 {} 越界", site.block_index));
                 let terminator = block.get_terminator().expect("目标基本块应存在终结符");
-                let marker = m
-                    .get_function(marker_name)
-                    .unwrap_or_else(|| panic!("模板函数 {marker_name} 应已链接进模块"));
+                let Some(marker) = resolve_marker_function(m, marker_name) else {
+                    perror!(
+                        tag,
+                        module,
+                        "模板函数 {} 未找到（可能已被合并或清理），跳过该注入点",
+                        marker_name
+                    );
+                    continue;
+                };
                 builder.position_before(&terminator);
                 builder
                     .build_call(marker, &[], "")

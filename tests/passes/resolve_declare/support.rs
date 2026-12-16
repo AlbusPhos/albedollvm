@@ -16,7 +16,7 @@
 /// - `resolve_math_intrinsics = true`：消除 `llvm.pow` → `pow`。
 ///
 /// 解析桩默认启用 `lib-unknown-sys` 的 `sys-auto-open`，未命中已加载模块时会
-/// 在系统库目录中按需加载未载入的 `libm`；普通启动流程不需要显式 `-lm`。
+/// 在系统库目录中按需加载未载入的 `libm`；不需要显式 `-lm`。
 pub const ZERO_IMPORT_TOML: &str = r#"
     [rust_toolchain]
     toolchain = "__TEST_TOOLCHAIN__"

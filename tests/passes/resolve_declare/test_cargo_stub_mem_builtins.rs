@@ -51,7 +51,6 @@ fn run() {
             "解析桩 mem/str 依赖仍残留为未定义动态符号: {sym}，全部符号: {rd:?}"
         );
     }
-    // 本用例未启用 resolve_math_intrinsics，pow 仍应作为 libm 导入保留。
     assert!(
         rd.contains("pow"),
         "未启用 resolve_math_intrinsics 时 pow 应保持 libm 导入: {rd:?}"

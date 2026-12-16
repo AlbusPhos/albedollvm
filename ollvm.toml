@@ -78,7 +78,7 @@ enabled = true
 other_level = 1
 other_pct = 100
 # stub_mem_builtins = false        # 转发 rust-src 的 compiler_builtins::mem 实现
-# resolve_math_intrinsics = false  # 启用后由解析桩按需加载 libm；-nostartfiles 场景需保留 -lm
+# resolve_math_intrinsics = false  # 启用后由解析桩按需加载 libm；-nostartfiles 场景需保留 -lc
 # 注意：动态符号必须先通过「系统 C ABI 白名单」入口闸门（见 assets/symbols/ 与 cargo xtask symbols）
 
 [anti_disassembly]

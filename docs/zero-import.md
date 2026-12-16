@@ -13,7 +13,7 @@ LLVM 后端会把 `llvm.memcpy` / `llvm.memset` / `llvm.memmove` 和 `core` 的 
 
 `pow` 来自 `llvm.pow.f64`，默认不会出现在 IR 外部声明中。打开 `[resolve_declare] resolve_math_intrinsics = true` 即可将其提升为 `libm` 动态解析。
 
-解析桩默认启用 `lib-unknown-sys` 的 `sys-auto-open`：未命中已加载模块时会在系统库目录中按需加载未载入的 `libm`，不再需要仅为 `pow` 保留 `-lm`。下文 `-nostartfiles` 示例中的 `-lm` 是用于建立 `libm → libc` 依赖链，确保 libc 已载入。
+解析桩默认启用 `lib-unknown-sys` 的 `sys-auto-open`：未命中已加载模块时会在系统库目录中按需加载未载入的 `libm`，不再需要仅为 `pow` 保留 `-lm`。
 
 ## 3. CRT 启动符号
 
@@ -60,7 +60,7 @@ resolve_math_intrinsics = true
 ```bash
 RUSTFLAGS="-Z llvm-plugins=/path/to/libalbedollvm.so -C passes=rd \
   -C link-arg=-nostartfiles \
-  -C link-arg=-Wl,--no-as-needed -C link-arg=-lm -C link-arg=-Wl,--as-needed" \
+  -C link-arg=-Wl,--no-as-needed -C link-arg=-lc -C link-arg=-Wl,--as-needed" \
 OLLVM_CONFIG=/path/to/zero_import.toml \
 cargo +nightly build -Z build-std=std,panic_abort,core,alloc \
   -Z build-std-features=compiler-builtins-mem --release
@@ -69,7 +69,6 @@ cargo +nightly build -Z build-std=std,panic_abort,core,alloc \
 ## 实测与注意事项
 
 - 在 `tests/passes/resolve_declare/demo_cargo`（严格模式使用 `demo_cargo_nostartfiles`）上实测：`nm -D` 无输出（零未定义动态符号），demo 的运行期自检正常通过。
-- 普通启动流程中 `pow` 由解析桩按需从系统库目录加载，不需要显式保留 `NEEDED libm.so.6`；`-nostartfiles` 极限模式由于没有普通 libc 动态引用，加载器可能不建立 libc 映射，而 auto-open 出于安全原因不会自动加载 libc，因此示例通过 `-lm` 形成 `libm → libc` 依赖链。
 - 自动加载会执行目标系统库的构造器 / `DllMain`；若部署要求严格“不改变模块集合”，应评估解析桩的 auto-open 行为。
 - 自定义 `_start` 绕过了 libc 启动流程，对依赖 `__environ` / `__libc_start_main` 初始化副作用的 std API 需逐项验证。
 - 符号白名单是符号选择的入口闸门，只有系统库白名单内的导出会进入后续规则 / 抽样；详见 [passes/resolve_declare.md](passes/resolve_declare.md) 与 [assets/symbols/README.md](../assets/symbols/README.md)。

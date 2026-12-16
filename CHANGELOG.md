@@ -69,6 +69,13 @@
   `rs2ir` 临时工程同步升级 `lib-unknown-sys` 0.8.1 与 `obfstr2` 0.8.1；解析桩
   改用 `lib_unknown_sys::resolve::resolve`。`lib-unknown-opaque` 已为最新的 0.8.1。
 
+### Fixed
+
+- 修复 `AntiDisassembly` 在 macOS 上的模板编译失败：移除模板函数的 `link_section`
+  属性（Mach-O 不接受 `.text.xxx` 写法），改为在 Pass 中解析 LLVM MergeFunctions
+  合并产生的 `GlobalAlias` 并将别名内部化；受影响的 IR 测试显式指定
+  `x86_64-unknown-linux-gnu` 目标三元组，避免 arm64 宿主机按宿主架构生成空模板。
+
 ## [0.1.1-rc3] - 2026-12-15
 
 ### Added
@@ -130,7 +137,7 @@
   模块时仅扫描系统库目录并按需加载，移除 8 次忙重试、ELF/Mach-O 的冗余 ABI 候选
   （COFF x86 仍保留修饰名回退），普通构建不再需要仅为 `pow` 保留 `-lm`；`resolve`
   的内部缓存、ELF 版本回退与系统库优先级直接复用。`-nostartfiles` 极限用例仍需
-  通过 `-lm` 建立 `libm → libc` 依赖链（auto-open 不会加载 libc/ld）。测试与配置
+  通过 `-lc` 确保存在动态解析环境。测试与配置
   文档同步更新。
 - 测试工具链探测改为「规则表 + 运行时实测」：通过 `rustup toolchain list` 枚举本机
   工具链，按 LLVM 21 ~ 23 的 Nightly 日期 / Rust 版本区间、CI 固定版本与 `rust-src`
