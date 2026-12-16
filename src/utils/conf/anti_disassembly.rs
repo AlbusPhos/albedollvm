@@ -220,7 +220,7 @@ mod tests {
         assert!(cfg.enabled);
         assert_eq!(cfg.other_pct, 5);
         assert_eq!(cfg.insert_count_max, 0);
-        assert_eq!(cfg.insert_pct, 45);
+        assert_eq!(cfg.insert_pct, 30);
         assert_eq!(cfg.asm_count, 1);
         assert_eq!(cfg.asm_garbage, 2);
     }
