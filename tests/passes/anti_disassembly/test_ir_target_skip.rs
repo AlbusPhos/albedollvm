@@ -34,8 +34,8 @@ fn run() {
         [anti_disassembly]
         enabled = true
         other_pct = 100
-        max_sites_per_function = 1
-        block_pct = 100
+        insert_count_max = 0
+        insert_pct = 100
 
         [[target_func.rules]]
         func = "excluded_fn"
@@ -43,7 +43,7 @@ fn run() {
         exclude = true
     "#;
 
-    let (ir, _logs) = common::run_opt("anti_disassembly", "anti.ll", "ad,verify", toml);
+    let (ir, logs) = common::run_opt("anti_disassembly", "anti.ll", "ad,verify", toml);
     let excluded = func_region(&ir, "excluded_fn");
     assert!(
         !excluded.contains("asm sideeffect"),
@@ -53,5 +53,14 @@ fn run() {
     assert!(
         target.contains("asm sideeffect"),
         "未排除函数应正常注入:\n{target}"
+    );
+    assert!(
+        logs.contains("入口块不满足 anti-disassembly 注入安全条件，已跳过整函数"),
+        "入口块不安全时应跳过整函数并记录告警:\n{logs}"
+    );
+    let musttail = func_region(&ir, "musttail_fn");
+    assert!(
+        !musttail.contains("asm sideeffect"),
+        "入口块不安全的函数不应降级为中间注入:\n{musttail}"
     );
 }

@@ -15,7 +15,7 @@
 use std::collections::HashSet;
 use std::ffi::c_char;
 
-use lib_unknown::rand::core::random_range;
+use lib_unknown::rand::core::{random_range, shuffle};
 use llvm_pass::inkwell::attributes::{Attribute, AttributeLoc};
 use llvm_pass::inkwell::basic_block::BasicBlock;
 use llvm_pass::inkwell::module::Module;
@@ -40,6 +40,8 @@ const RULE_NAME: &str = "anti_disassembly";
 struct PlannedSite {
     func_name: String,
     block_index: usize,
+    /// 入口块注入点：无条件插入到函数入口区域；其余为中间额外注入点。
+    is_entry: bool,
 }
 
 fn arch_from_triple(triple: &str) -> Option<&'static str> {
@@ -207,26 +209,51 @@ impl ModulePass for AntiDisassemblyPass {
                     }
                 };
 
-                let mut selected_blocks = Vec::new();
-                for (block_index, bb) in func.get_basic_blocks().into_iter().enumerate() {
-                    if selected_blocks.len() >= effective_cfg.max_sites_per_function {
-                        break;
-                    }
-                    if !block_is_safe_for_injection(bb) {
-                        continue;
-                    }
-                    if random_range(1..=100u8) > effective_cfg.block_pct {
-                        continue;
-                    }
-                    selected_blocks.push(block_index);
+                let blocks = func.get_basic_blocks();
+                let Some(entry_block) = blocks.first().copied() else {
+                    continue;
+                };
+                if !block_is_safe_for_injection(entry_block) {
+                    pwarn!(
+                        tag,
+                        module,
+                        "函数 {} 的入口块不满足 anti-disassembly 注入安全条件，已跳过整函数。",
+                        func_name
+                    );
+                    continue;
                 }
 
-                for block_index in selected_blocks {
-                    sites.push(PlannedSite {
-                        func_name: func_name.clone(),
-                        block_index,
-                    });
-                    marker_specs.push((effective_cfg.count, effective_cfg.garbage));
+                // 被选中的函数入口始终注入，不受 insert_count_max / insert_pct 影响。
+                sites.push(PlannedSite {
+                    func_name: func_name.clone(),
+                    block_index: 0,
+                    is_entry: true,
+                });
+                marker_specs.push((effective_cfg.asm_count, effective_cfg.asm_garbage));
+
+                // 入口之外的中间注入点按概率与数量预算追加。
+                if effective_cfg.insert_count_max > 0
+                    && random_range(1..=100u8) <= effective_cfg.insert_pct
+                {
+                    let mut candidates: Vec<usize> = blocks
+                        .iter()
+                        .enumerate()
+                        .skip(1)
+                        .filter(|(_, bb)| block_is_safe_for_injection(**bb))
+                        .map(|(block_index, _)| block_index)
+                        .collect();
+                    if !candidates.is_empty() {
+                        candidates = shuffle(candidates);
+                        candidates.truncate(effective_cfg.insert_count_max);
+                        for block_index in candidates {
+                            sites.push(PlannedSite {
+                                func_name: func_name.clone(),
+                                block_index,
+                                is_entry: false,
+                            });
+                            marker_specs.push((effective_cfg.asm_count, effective_cfg.asm_garbage));
+                        }
+                    }
                 }
             }
         }
@@ -298,7 +325,6 @@ impl ModulePass for AntiDisassemblyPass {
                 let block = *blocks
                     .get(site.block_index)
                     .unwrap_or_else(|| panic!("目标基本块索引 {} 越界", site.block_index));
-                let terminator = block.get_terminator().expect("目标基本块应存在终结符");
                 let Some(marker) = resolve_marker_function(m, marker_name) else {
                     perror!(
                         tag,
@@ -308,7 +334,20 @@ impl ModulePass for AntiDisassemblyPass {
                     );
                     continue;
                 };
-                builder.position_before(&terminator);
+                if site.is_entry {
+                    // 入口注入到入口块开头（跳过 PHI 与前导静态 alloca）。
+                    let insert_before = block
+                        .get_instructions()
+                        .find(|inst| {
+                            let opcode = unsafe { LLVMGetInstructionOpcode(inst.as_value_ref()) };
+                            !matches!(opcode, LLVMOpcode::LLVMPHI | LLVMOpcode::LLVMAlloca)
+                        })
+                        .unwrap_or_else(|| panic!("目标入口块应存在可插指令"));
+                    builder.position_before(&insert_before);
+                } else {
+                    let terminator = block.get_terminator().expect("目标基本块应存在终结符");
+                    builder.position_before(&terminator);
+                }
                 builder
                     .build_call(marker, &[], "")
                     .expect("应能在目标基本块中插入 anti-disassembly 模板调用");

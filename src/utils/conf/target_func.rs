@@ -1871,6 +1871,11 @@ mod tests {
             "#,
             r#"
             [[rules]]
+            func = "legacy_anti_field"
+            passes = { anti_disassembly = { max_sites_per_function = 1 } }
+            "#,
+            r#"
+            [[rules]]
             func = "bad_is_field"
             passes = { instruction_substitute = { enabled = true } }
             "#,
@@ -1889,11 +1894,15 @@ mod tests {
             [[rules]]
             func = "tuned_anti"
             passes = { anti_disassembly = {
-                max_sites_per_function = 2,
-                block_pct = 150,
-                count = 99,
-                garbage = 0,
+                insert_count_max = 2,
+                insert_pct = 150,
+                asm_count = 99,
+                asm_garbage = 0,
             } }
+
+            [[rules]]
+            func = "entry_only_anti"
+            passes = { anti_disassembly = { insert_count_max = 0 } }
 
             [[rules]]
             func = "wildcard_anti"
@@ -1910,10 +1919,10 @@ mod tests {
             panic!("tuned_anti 应命中 anti_disassembly 规则: {decision:?}");
         };
         let resolved = rule_cfg.resolve(&base);
-        assert_eq!(resolved.max_sites_per_function, 2);
-        assert_eq!(resolved.block_pct, 150);
-        assert_eq!(resolved.count, 99);
-        assert_eq!(resolved.garbage, 0);
+        assert_eq!(resolved.insert_count_max, 2);
+        assert_eq!(resolved.insert_pct, 150);
+        assert_eq!(resolved.asm_count, 99);
+        assert_eq!(resolved.asm_garbage, 0);
 
         cfg.finalize(
             &BasicBlockSplitConfig::default(),
@@ -1924,10 +1933,17 @@ mod tests {
             .get("anti_disassembly")
             .and_then(PassRule::as_anti_disassembly)
             .expect("存在 anti_disassembly 规则");
-        assert_eq!(rule_cfg.max_sites_per_function, Some(2));
-        assert_eq!(rule_cfg.block_pct, Some(100));
-        assert_eq!(rule_cfg.count, Some(8));
-        assert_eq!(rule_cfg.garbage, Some(1));
+        assert_eq!(rule_cfg.insert_count_max, Some(2));
+        assert_eq!(rule_cfg.insert_pct, Some(100));
+        assert_eq!(rule_cfg.asm_count, Some(8));
+        assert_eq!(rule_cfg.asm_garbage, Some(1));
+
+        let entry_only = cfg.rules[1]
+            .passes
+            .get("anti_disassembly")
+            .and_then(PassRule::as_anti_disassembly)
+            .expect("存在 entry_only anti_disassembly 规则");
+        assert_eq!(entry_only.insert_count_max, Some(0));
 
         let decision = cfg.decide("wildcard_anti", "anti_disassembly");
         assert_eq!(decision, TargetDecision::Explicit { config: None });

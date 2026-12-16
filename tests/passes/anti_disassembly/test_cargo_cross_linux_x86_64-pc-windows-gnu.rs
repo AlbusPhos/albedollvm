@@ -24,10 +24,10 @@ fn run() {
         [anti_disassembly]
         enabled = true
         other_pct = 0
-        max_sites_per_function = 1
-        block_pct = 100
-        count = 1
-        garbage = 8
+        insert_count_max = 0
+        insert_pct = 100
+        asm_count = 1
+        asm_garbage = 8
 
         [[target_func.rules]]
         path = ["atest"]

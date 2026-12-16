@@ -115,7 +115,7 @@ pred_level = "mixed"
 | `resolve_declare` | `level: Option<u8>`：覆盖规则等级 `0..=3`，越界在 `finalize()` 中截断为 `3`；未设置时回退 `[resolve_declare].other_level` |
 | `basic_block_split` | 见下方规则覆盖字段表；空表 `{}` 表示显式启用但完全继承 `[basic_block_split]` |
 | `control_flow_flattening` | `max_flatten_blocks`、`max_native_switch_cases`、`max_fix_stack_iters`、`decoy_cases`、`splitmix64_weight`、`xoshiro_weight`、`cwg_weight`（均为可选覆盖；未设置继承 `[control_flow_flattening]`，详见 [control_flow_flattening.md](passes/control_flow_flattening.md)） |
-| `anti_disassembly` | `max_sites_per_function`、`block_pct`、`count`、`garbage`（均为可选覆盖；未设置继承 `[anti_disassembly]`，详见 [anti_disassembly.md](passes/anti_disassembly.md)） |
+| `anti_disassembly` | `insert_count_max`、`insert_pct`、`asm_count`、`asm_garbage`（均为可选覆盖；未设置继承 `[anti_disassembly]`，详见 [anti_disassembly.md](passes/anti_disassembly.md)） |
 | `instruction_substitute` | `max_total_insts`、`inst_pct`、`const_pct`、`min_bitwidth` 与 10 个 MBA 变体权重（均为可选覆盖；未设置继承 `[instruction_substitute]`，详见 [instruction_substitute.md](passes/instruction_substitute.md)） |
 
 `basic_block_split` 规则可覆盖字段（未设置字段继承全局 `[basic_block_split]`）：

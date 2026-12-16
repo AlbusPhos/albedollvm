@@ -35,10 +35,10 @@ fn run() {
         [anti_disassembly]
         enabled = true
         other_pct = 0
-        max_sites_per_function = 1
-        block_pct = 100
-        count = 1
-        garbage = 8
+        insert_count_max = 0
+        insert_pct = 100
+        asm_count = 1
+        asm_garbage = 8
 
         [[target_func.rules]]
         func = "target_fn"
@@ -56,6 +56,14 @@ fn run() {
     assert!(
         target.contains("asm sideeffect"),
         "目标函数应被内联 anti-disassembly 汇编:\n{target}"
+    );
+    let asm_pos = target.find("asm sideeffect").expect("存在入口注入汇编");
+    let first_op = target
+        .find("add i32 %x, 1")
+        .expect("存在目标函数首条业务指令");
+    assert!(
+        asm_pos < first_op,
+        "入口注入应位于入口块首条业务指令之前:\n{target}"
     );
     assert!(
         target.contains("inteldialect"),

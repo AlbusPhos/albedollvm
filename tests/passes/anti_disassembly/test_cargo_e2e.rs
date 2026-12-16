@@ -23,16 +23,14 @@ fn run() {
 
         [anti_disassembly]
         enabled = true
-        other_pct = 0
-        max_sites_per_function = 1
-        block_pct = 100
-        count = 1
-        garbage = 8
+        other_pct = 100
+        insert_count_max = 3
 
         [[target_func.rules]]
         path = ["atest"]
-        passes = { anti_disassembly = {} }
-        exclude = false
+        passes = { anti_disassembly = {
+        insert_count_max = 5
+        } }
     "#;
 
     let bin_path = common::build_demo_atest("anti_disassembly", "ad", "ad", Some(toml));
