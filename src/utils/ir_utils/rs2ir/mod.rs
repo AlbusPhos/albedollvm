@@ -149,7 +149,7 @@ incremental = false
 
 #[cfg(test)]
 mod tests {
-    use super::super::stubs::{resolve_sym_multi, slice2fn};
+    use super::super::stubs::{ResolveFailure, resolve_sym_multi, slice2fn};
     use super::to_ir;
 
     #[test]
@@ -221,11 +221,12 @@ pub unsafe extern "C" fn straaa(out_buf: *mut u8, buf_len: usize) -> i32 {
 
     #[test]
     fn test_resolve_sym_multi_to_ir() {
-        let (code1, name1) = resolve_sym_multi(&["foo\0", "_foo@12"], 1);
+        let (code1, name1) =
+            resolve_sym_multi(&["foo\0", "_foo@12"], 1, ResolveFailure::PrintAndTrap);
         let ir1 = to_ir(&[code1.as_str()]).expect("多候选解析桩应当成功编译");
         assert!(ir1.contains(&name1), "生成的 IR 缺少解析桩 {name1}");
 
-        let (code0, name0) = resolve_sym_multi(&["\x01bar", "bar"], 0);
+        let (code0, name0) = resolve_sym_multi(&["\x01bar", "bar"], 0, ResolveFailure::ReturnNull);
         let ir0 = to_ir(&[code0.as_str()]).expect("0 档多候选解析桩应当成功编译");
         assert!(ir0.contains(&name0), "生成的 IR 缺少解析桩 {name0}");
     }

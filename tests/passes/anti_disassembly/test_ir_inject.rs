@@ -8,6 +8,10 @@
 
 // tests/passes/anti_disassembly/test_ir_inject.rs
 
+// AntiDisassembly 仅支持 x86 / x86_64；在 arm64 等宿主上 rs2ir 会按 OLLVM_TEST_TARGET
+// 生成空模板，无法验证注入效果，因此仅在 x86 系宿主运行本用例。
+#![cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+
 #[path = "../../common/mod.rs"]
 mod common;
 

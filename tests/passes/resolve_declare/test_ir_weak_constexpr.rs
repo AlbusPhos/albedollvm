@@ -40,9 +40,14 @@ fn run() {
         "extern_weak ConstantExpr 未被重建，日志:\n{logs}"
     );
     assert!(
+        logs.contains("failure=ReturnNull"),
+        "extern_weak 应使用 ReturnNull 失败策略，日志:\n{logs}"
+    );
+    assert!(
         ir.contains("ptrtoint ptr %sym_ptr to i64"),
         "应生成基于解析结果的运行期 ptrtoint:\n{ir}"
     );
+    assert!(!ir.contains("llvm.trap"), "弱符号探测不应插入 trap:\n{ir}");
     // 只剩 LLVMContext 中的「死 ConstantExpr」引用时，不能对 GlobalValue 做
     // `LLVMReplaceAllUsesWith`（会破坏常量唯一化表，导致 ThinLTO 摘要阶段崩溃），
     // 因此保留原声明；它已无任何活引用，不会产生动态导入。

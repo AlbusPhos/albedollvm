@@ -1,8 +1,8 @@
 ; tests/passes/resolve_declare/demo_llvm_ir/resolve.ll
 ; ResolveDeclare pass 的端到端 IR 样例（混合架构）：
 ; - 白名单内的普通非变参强符号函数（malloc / free / getenv / atoi）原地改写为
-;   `define internal` 跳板（内含判空 + llvm.trap），调用点、PHI、全局函数指针表与
-;   ConstantExpr 均无需改动；
+;   `define internal` 跳板（直接 tail call 解析结果，失败由 PrintAndTrap 解析桩处理），
+;   调用点、PHI、全局函数指针表与 ConstantExpr 均无需改动；
 ; - 变参函数（printf）、弱符号（pthread_atfork）、returns_twice（setjmp）、
 ;   自定义 section（strdup）、外部全局数据（environ）与 `__imp_*` 导入指针槽
 ;   （__imp_getenv）走指令级操作数替换兜底；

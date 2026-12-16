@@ -17,29 +17,28 @@ use llvm_pass::inkwell::values::{AsValueRef, FunctionValue, GlobalValue};
 use llvm_pass::llvm_sys::comdat::LLVMGetComdat;
 use llvm_pass::llvm_sys::core::{
     LLVMAddCallSiteAttribute, LLVMAddFunction, LLVMAppendBasicBlockInContext, LLVMBuildCall2,
-    LLVMBuildCondBr, LLVMBuildICmp, LLVMBuildRet, LLVMBuildRetVoid, LLVMBuildUnreachable,
-    LLVMConstPointerNull, LLVMCountIncoming, LLVMCountParams, LLVMCreateBuilderInContext,
-    LLVMDeleteBasicBlock, LLVMDisposeBuilder, LLVMDisposeMessage, LLVMFunctionType,
-    LLVMGetBasicBlockParent, LLVMGetBasicBlockTerminator, LLVMGetCalledValue,
-    LLVMGetDLLStorageClass, LLVMGetEntryBasicBlock, LLVMGetEnumAttributeAtIndex,
-    LLVMGetEnumAttributeKindForName, LLVMGetFirstBasicBlock, LLVMGetFirstFunction,
-    LLVMGetFirstInstruction, LLVMGetFirstUse, LLVMGetFunctionCallConv, LLVMGetGlobalParent,
-    LLVMGetIncomingBlock, LLVMGetIncomingValue, LLVMGetInstructionOpcode, LLVMGetInstructionParent,
-    LLVMGetLinkage, LLVMGetModuleContext, LLVMGetNamedFunction, LLVMGetNextBasicBlock,
-    LLVMGetNextFunction, LLVMGetNextInstruction, LLVMGetNumOperands, LLVMGetOperand, LLVMGetParams,
-    LLVMGetReturnType, LLVMGetSection, LLVMGetTypeKind, LLVMGetValueName2, LLVMGetVisibility,
-    LLVMGlobalGetValueType, LLVMInstructionEraseFromParent, LLVMIsAConstantExpr, LLVMIsAFunction,
-    LLVMIsAInstruction, LLVMIsFunctionVarArg, LLVMPositionBuilderAtEnd, LLVMPositionBuilderBefore,
-    LLVMPrintValueToString, LLVMRemoveEnumAttributeAtIndex, LLVMReplaceAllUsesWith,
-    LLVMSetDLLStorageClass, LLVMSetInstructionCallConv, LLVMSetLinkage, LLVMSetOperand,
-    LLVMSetTailCall, LLVMSetVisibility, LLVMTypeOf, LLVMVoidTypeInContext,
+    LLVMBuildRet, LLVMBuildRetVoid, LLVMCountIncoming, LLVMCountParams, LLVMCreateBuilderInContext,
+    LLVMDeleteBasicBlock, LLVMDisposeBuilder, LLVMDisposeMessage, LLVMGetBasicBlockParent,
+    LLVMGetBasicBlockTerminator, LLVMGetCalledValue, LLVMGetDLLStorageClass,
+    LLVMGetEntryBasicBlock, LLVMGetEnumAttributeAtIndex, LLVMGetEnumAttributeKindForName,
+    LLVMGetFirstBasicBlock, LLVMGetFirstFunction, LLVMGetFirstInstruction, LLVMGetFirstUse,
+    LLVMGetFunctionCallConv, LLVMGetIncomingBlock, LLVMGetIncomingValue, LLVMGetInstructionOpcode,
+    LLVMGetInstructionParent, LLVMGetLinkage, LLVMGetModuleContext, LLVMGetNamedFunction,
+    LLVMGetNextBasicBlock, LLVMGetNextFunction, LLVMGetNextInstruction, LLVMGetNumOperands,
+    LLVMGetOperand, LLVMGetParams, LLVMGetReturnType, LLVMGetSection, LLVMGetTypeKind,
+    LLVMGetValueName2, LLVMGetVisibility, LLVMGlobalGetValueType, LLVMInstructionEraseFromParent,
+    LLVMIsAConstantExpr, LLVMIsAFunction, LLVMIsAInstruction, LLVMIsFunctionVarArg,
+    LLVMPositionBuilderAtEnd, LLVMPositionBuilderBefore, LLVMPrintValueToString,
+    LLVMRemoveEnumAttributeAtIndex, LLVMReplaceAllUsesWith, LLVMSetDLLStorageClass,
+    LLVMSetInstructionCallConv, LLVMSetLinkage, LLVMSetOperand, LLVMSetTailCall, LLVMSetVisibility,
+    LLVMTypeOf,
 };
 use llvm_pass::llvm_sys::prelude::{
     LLVMBasicBlockRef, LLVMBuilderRef, LLVMContextRef, LLVMModuleRef, LLVMValueRef,
 };
 use llvm_pass::llvm_sys::{
-    LLVMAttributeFunctionIndex, LLVMAttributeIndex, LLVMDLLStorageClass, LLVMIntPredicate,
-    LLVMLinkage, LLVMOpcode, LLVMTypeKind, LLVMVisibility,
+    LLVMAttributeFunctionIndex, LLVMAttributeIndex, LLVMDLLStorageClass, LLVMLinkage, LLVMOpcode,
+    LLVMTypeKind, LLVMVisibility,
 };
 use llvm_pass::{ModulePass, ModuleRef, PreservedAnalyses};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -51,8 +50,8 @@ use crate::utils::conf::target_func::{
     DeclKind, FuncSymbol, ImportForm, ImportSymbol, PassRule, SymbolTarget, TargetDecision,
 };
 use crate::utils::ir_utils::{
-    FuncletCache, LinkOptions, build_funclet_call, collect_const_expr_users, for_each_user,
-    get_phi_incoming_terminator, is_non_insertable_eh_opcode, link_ir_to_module,
+    FuncletCache, LinkOptions, ResolveFailure, build_funclet_call, collect_const_expr_users,
+    for_each_user, get_phi_incoming_terminator, is_non_insertable_eh_opcode, link_ir_to_module,
     materialize_const_expr_with_leaf, mem_builtins_ir, replace_instruction_operand,
     resolve_sym_multi, to_ir,
 };
@@ -94,11 +93,12 @@ impl<'ctx> DeclValue<'ctx> {
     }
 }
 
-/// 同一动态符号名下的全部声明与解析桩元数据
+/// 同一动态符号名与失败策略下的全部声明与解析桩元数据
 struct ResolverGroup<'ctx> {
     lookup_name: String,
     candidate_names: Vec<String>,
     level: u8,
+    failure: ResolveFailure,
     targets: Vec<(DeclValue<'ctx>, String, ImportForm)>,
 }
 
@@ -109,6 +109,26 @@ fn is_import_linkage(linkage: Linkage, dll_storage: LLVMDLLStorageClass) -> bool
         linkage,
         Linkage::External | Linkage::ExternalWeak | Linkage::DLLImport
     ) || matches!(dll_storage, LLVMDLLStorageClass::LLVMDLLImportStorageClass)
+}
+
+/// 按 LLVM 声明语义决定动态解析失败行为：
+/// - `extern_weak` 对应弱未定义引用，失败必须返回空指针；
+/// - 其余强导入（普通未定义 / `dllimport`）失败等同加载期错误，fatal。
+#[inline]
+fn classify_failure(
+    linkage: LLVMLinkage,
+    dll_storage: LLVMDLLStorageClass,
+) -> Option<ResolveFailure> {
+    match linkage {
+        LLVMLinkage::LLVMExternalWeakLinkage => Some(ResolveFailure::ReturnNull),
+        LLVMLinkage::LLVMExternalLinkage | LLVMLinkage::LLVMDLLImportLinkage => {
+            Some(ResolveFailure::PrintAndTrap)
+        }
+        _ if matches!(dll_storage, LLVMDLLStorageClass::LLVMDLLImportStorageClass) => {
+            Some(ResolveFailure::PrintAndTrap)
+        }
+        _ => None,
+    }
 }
 
 /// LLVM 22 C API 未暴露 `isDSOLocal()`，通过声明文本整词匹配 `dso_local` 判定。
@@ -373,25 +393,6 @@ unsafe fn can_convert_to_thunk(fn_ref: LLVMValueRef) -> bool {
     }
 }
 
-/// 获取或声明 `llvm.trap`。
-unsafe fn trap_fn_ref(ctx_ref: LLVMContextRef, module_ref: LLVMModuleRef) -> LLVMValueRef {
-    unsafe {
-        let existing = LLVMGetNamedFunction(module_ref, c"llvm.trap".as_ptr());
-        if !existing.is_null() {
-            return existing;
-        }
-        let void_ty = LLVMVoidTypeInContext(ctx_ref);
-        if void_ty.is_null() {
-            return std::ptr::null_mut();
-        }
-        let fn_ty = LLVMFunctionType(void_ty, std::ptr::null_mut(), 0, 0);
-        if fn_ty.is_null() {
-            return std::ptr::null_mut();
-        }
-        LLVMAddFunction(module_ref, c"llvm.trap".as_ptr(), fn_ty)
-    }
-}
-
 /// 回滚跳板构建：释放 builder 并删除新建基本块。
 unsafe fn abort_thunk_build(builder: LLVMBuilderRef, blocks: &[LLVMBasicBlockRef]) {
     unsafe {
@@ -406,8 +407,8 @@ unsafe fn abort_thunk_build(builder: LLVMBuilderRef, blocks: &[LLVMBasicBlockRef
     }
 }
 
-/// 将外部函数声明原地改写为 `define internal` 跳板：
-/// 解析桩返回空则 `llvm.trap`，否则 tail call 转发；调用点无需改动。
+/// 将强符号外部函数声明原地改写为 `define internal` 跳板：
+/// 解析桩按 `PrintAndTrap` 策略保证失败时不会返回空指针，跳板直接 tail call 转发。
 unsafe fn convert_decl_to_thunk(
     ctx_ref: LLVMContextRef,
     fn_ref: LLVMValueRef,
@@ -424,15 +425,9 @@ unsafe fn convert_decl_to_thunk(
         if entry.is_null() {
             return false;
         }
-        let fail_bb = LLVMAppendBasicBlockInContext(ctx_ref, fn_ref, c"resolve_fail".as_ptr());
-        let fwd_bb = LLVMAppendBasicBlockInContext(ctx_ref, fn_ref, c"forward".as_ptr());
-        let blocks = [entry, fail_bb, fwd_bb];
-        if fail_bb.is_null() || fwd_bb.is_null() {
-            abort_thunk_build(std::ptr::null_mut(), &blocks);
-            return false;
-        }
+        let blocks = [entry];
 
-        // fn_ref 已变为 definition；失败分支必须删除新建基本块，避免残留无终结符块。
+        // fn_ref 已变为 definition；构建失败必须删除新建基本块，避免残留无终结符块。
         let builder = LLVMCreateBuilderInContext(ctx_ref);
         if builder.is_null() {
             abort_thunk_build(builder, &blocks);
@@ -452,45 +447,6 @@ unsafe fn convert_decl_to_thunk(
             abort_thunk_build(builder, &blocks);
             return false;
         }
-
-        // 解析桩失败时绝不能把 null 当函数指针转发：插入判空 + `llvm.trap`。
-        let null_ptr = LLVMConstPointerNull(LLVMTypeOf(resolved));
-        let is_ok = LLVMBuildICmp(
-            builder,
-            LLVMIntPredicate::LLVMIntNE,
-            resolved,
-            null_ptr,
-            c"resolved_ok".as_ptr(),
-        );
-        if is_ok.is_null() || LLVMBuildCondBr(builder, is_ok, fwd_bb, fail_bb).is_null() {
-            abort_thunk_build(builder, &blocks);
-            return false;
-        }
-
-        LLVMPositionBuilderAtEnd(builder, fail_bb);
-        let trap = trap_fn_ref(ctx_ref, LLVMGetGlobalParent(fn_ref));
-        if trap.is_null() {
-            abort_thunk_build(builder, &blocks);
-            return false;
-        }
-        let trap_ty = LLVMGlobalGetValueType(trap);
-        if trap_ty.is_null()
-            || LLVMBuildCall2(
-                builder,
-                trap_ty,
-                trap,
-                std::ptr::null_mut(),
-                0,
-                c"".as_ptr(),
-            )
-            .is_null()
-            || LLVMBuildUnreachable(builder).is_null()
-        {
-            abort_thunk_build(builder, &blocks);
-            return false;
-        }
-
-        LLVMPositionBuilderAtEnd(builder, fwd_bb);
 
         let param_count = LLVMCountParams(fn_ref);
         let mut args: Vec<LLVMValueRef> = vec![std::ptr::null_mut(); param_count as usize];
@@ -909,6 +865,7 @@ struct PickedDecl {
     lookup_name: String,
     candidate_names: Vec<String>,
     level: u8,
+    failure: ResolveFailure,
 }
 
 /// 根据 `target_func` 规则、内置保留表与本 Pass 默认策略决定是否解析该声明
@@ -1027,37 +984,46 @@ fn pick_decl(
         return None;
     }
 
+    let Some(failure) = classify_failure(unsafe { LLVMGetLinkage(decl_ref) }, unsafe {
+        LLVMGetDLLStorageClass(decl_ref)
+    }) else {
+        return None;
+    };
+
     let level = cfg.effective_level(rule_level);
 
     let candidate_names: Vec<String> = import.candidates().map(ToOwned::to_owned).collect();
 
     pdebug!(
         TAG,
-        "选中外部声明 {} -> {} (kind={:?}, level={}, candidates={}, explicit={})",
+        "选中外部声明 {} -> {} (kind={:?}, level={}, candidates={}, explicit={}, failure={:?})",
         raw_name,
         lookup,
         decl_scope,
         level,
         candidate_names.len(),
-        explicit
+        explicit,
+        failure
     );
 
     Some(PickedDecl {
         lookup_name: lookup.to_owned(),
         candidate_names,
         level,
+        failure,
     })
 }
 
-/// 将收集到的声明按动态符号名合并为解析桩分组
+/// 将收集到的声明按「动态符号名 + 失败策略」合并为解析桩分组
 fn build_groups<'ctx>(
     picked: Vec<(DeclValue<'ctx>, String, ImportForm, PickedDecl)>,
 ) -> Vec<ResolverGroup<'ctx>> {
     let mut groups: Vec<ResolverGroup<'ctx>> = Vec::new();
-    let mut index: FxHashMap<String, usize> = FxHashMap::default();
+    let mut index: FxHashMap<(String, ResolveFailure), usize> = FxHashMap::default();
 
     for (decl, raw_name, form, info) in picked {
-        if let Some(&idx) = index.get(&info.lookup_name) {
+        let key = (info.lookup_name.clone(), info.failure);
+        if let Some(&idx) = index.get(&key) {
             let group = &mut groups[idx];
             group.level = group.level.max(info.level);
             for name in info.candidate_names {
@@ -1067,11 +1033,12 @@ fn build_groups<'ctx>(
             }
             group.targets.push((decl, raw_name, form));
         } else {
-            index.insert(info.lookup_name.clone(), groups.len());
+            index.insert(key, groups.len());
             groups.push(ResolverGroup {
                 lookup_name: info.lookup_name,
                 candidate_names: info.candidate_names,
                 level: info.level,
+                failure: info.failure,
                 targets: vec![(decl, raw_name, form)],
             });
         }
@@ -1292,7 +1259,8 @@ impl ModulePass for ResolveDeclarePass {
         let mut resolver_units: Vec<(ResolverGroup<'_>, String, String)> =
             Vec::with_capacity(groups.len());
         for group in groups {
-            let (code, resolver_name) = resolve_sym_multi(&group.candidate_names, group.level);
+            let (code, resolver_name) =
+                resolve_sym_multi(&group.candidate_names, group.level, group.failure);
             if code.is_empty() {
                 pwarn!(
                     tag,
@@ -1373,8 +1341,10 @@ impl ModulePass for ResolveDeclarePass {
                     continue;
                 }
 
-                // 非变参强符号函数优先原地改写为 internal 跳板。
+                // 非变参强符号函数优先原地改写为 internal 跳板；弱符号必须走指令级
+                // 替换以保留“失败得到 null”的可观测语义。
                 if let DeclValue::Function(_) = *decl
+                    && group.failure == ResolveFailure::PrintAndTrap
                     && unsafe { can_convert_to_thunk(decl_ref) }
                 {
                     if unsafe { convert_decl_to_thunk(ctx_ref, decl_ref, resolver_ref) } {

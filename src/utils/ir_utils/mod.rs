@@ -29,6 +29,6 @@ pub(crate) use rewrite::{
 pub(crate) use rs2ir::{mem_builtins_ir, to_ir};
 
 pub(crate) use stubs::{
-    BbsPredicateTier, CffHelperSymbols, CffRngFamily, PREDICATES, anti_disassembly_markers_ir,
-    cff_helper_ir, predicates_ir, resolve_sym_multi, slice2fn,
+    BbsPredicateTier, CffHelperSymbols, CffRngFamily, PREDICATES, ResolveFailure,
+    anti_disassembly_markers_ir, cff_helper_ir, predicates_ir, resolve_sym_multi, slice2fn,
 };

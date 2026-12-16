@@ -8,6 +8,9 @@
 
 // tests/passes/anti_disassembly/test_cargo_e2e.rs
 
+// 宿主默认目标非 x86 时 Pass 会跳过注入，端到端用例失去验证意义，仅在 x86 系宿主运行。
+#![cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+
 #[path = "../../common/mod.rs"]
 mod common;
 

@@ -60,6 +60,10 @@ name = "resolve_declare_ir_weak_constexpr"
 path = "tests/passes/resolve_declare/test_ir_weak_constexpr.rs"
 
 [[test]]
+name = "resolve_declare_ir_failure_policy"
+path = "tests/passes/resolve_declare/test_ir_failure_policy.rs"
+
+[[test]]
 name = "resolve_declare_ir_math_intrinsic"
 path = "tests/passes/resolve_declare/test_ir_math_intrinsic.rs"
 

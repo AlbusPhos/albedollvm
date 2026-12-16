@@ -73,6 +73,14 @@ fn run() {
         logs.contains("符号 pure_lookup 未列入系统 C ABI 白名单"),
         "白名单应拦截非系统符号，日志:\n{logs}"
     );
+    assert!(
+        logs.contains("failure=PrintAndTrap"),
+        "强导入应使用 PrintAndTrap 失败策略，日志:\n{logs}"
+    );
+    assert!(
+        logs.contains("failure=ReturnNull"),
+        "extern_weak 弱导入应使用 ReturnNull 失败策略，日志:\n{logs}"
+    );
 
     // 白名单内的普通非变参强符号函数：原地改写为 internal 跳板
     assert!(ir.contains("define internal ptr @malloc("));
@@ -84,14 +92,23 @@ fn run() {
     assert!(!ir.contains("declare ptr @getenv("));
     assert!(!ir.contains("declare ptr @atoi("));
 
-    // 跳板必须对解析结果判空，失败时 trap（绝不能 jmp 到 null / 垃圾地址）
+    // 失败语义已收敛到解析桩（PrintAndTrap），跳板直接 tail call 解析结果，
+    // 不再自行判空或插入 llvm.trap。
     assert!(
-        ir.contains("icmp ne ptr %sym_ptr, null"),
-        "跳板缺少判空:\n{ir}"
+        !ir.contains("icmp ne ptr %sym_ptr, null"),
+        "强符号跳板不应再自行判空:\n{ir}"
     );
     assert!(
-        ir.contains("call void @llvm.trap()"),
-        "跳板缺少 trap:\n{ir}"
+        !ir.contains("llvm.trap"),
+        "强符号跳板不应再生成 llvm.trap:\n{ir}"
+    );
+    assert!(
+        ir.contains("call ptr @_llvm_resolve_"),
+        "跳板应调用解析桩:\n{ir}"
+    );
+    assert!(
+        ir.contains("tail call ptr %sym_ptr("),
+        "跳板应直接 tail call 解析结果:\n{ir}"
     );
 
     // 调用点 / PHI / 全局函数指针表均无需改动，直接指向 internal 跳板

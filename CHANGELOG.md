@@ -71,6 +71,16 @@
 
 ### Fixed
 
+- 统一 `ResolveDeclare` 动态解析失败语义：删除 Pass 内的 `trap_fn_ref` 与跳板判空，
+  失败行为收敛到解析桩并按声明链接属性自动选择——强未定义 / `dllimport` 导入在解析
+  失败时通过 `lib_unknown_sys::io::eprint` 输出诊断并执行目标平台 trap，`extern_weak`
+  弱导入返回空指针并缓存失败结果；同一符号名下的强弱声明按「符号名 + 失败策略」拆分
+  解析桩，跳板、指令级替换与 `__imp_*` 槽共享统一语义。`rs2ir` 临时工程启用
+  `lib-unknown-sys` 的 `io` 特性（零分配、Windows 零导入解析）。
+- 为 `AntiDisassembly` 依赖 x86 注入效果的测试（IR 注入、目标排除、
+  Cargo e2e 与压测）补充 `#![cfg(any(target_arch = "x86", target_arch = "x86_64"))]`
+  架构门控，避免在 arm64 等宿主上因 `rs2ir` 生成空模板导致断言失败或无意义跳过；
+  禁用与不支持架构用例保持全架构运行。
 - 修复 `AntiDisassembly` 在 macOS 上的模板编译失败：移除模板函数的 `link_section`
   属性（Mach-O 不接受 `.text.xxx` 写法），改为在 Pass 中解析 LLVM MergeFunctions
   合并产生的 `GlobalAlias` 并将别名内部化；受影响的 IR 测试显式指定

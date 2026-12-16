@@ -29,4 +29,4 @@ pub(crate) use anti_disassembly::anti_disassembly_markers_ir;
 pub(crate) use cff::{CffHelperSymbols, CffRngFamily, cff_helper_ir};
 pub(crate) use obf_slice::slice2fn;
 pub(crate) use predicates::{BbsPredicateTier, PREDICATES, predicates_ir};
-pub(crate) use sym_resolve::resolve_sym_multi;
+pub(crate) use sym_resolve::{ResolveFailure, resolve_sym_multi};
