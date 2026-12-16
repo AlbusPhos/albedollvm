@@ -1,16 +1,19 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="300" viewBox="0 0 1200 300" role="img" aria-label="Albedollvm — Rust-native out-of-tree LLVM obfuscation pass plugin">
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="300" viewBox="0 0 1200 300" role="img" aria-labelledby="banner-title banner-desc">
+  <title id="banner-title">Albedollvm — Rust-native out-of-tree LLVM obfuscation pass plugin</title>
+  <desc id="banner-desc">Dark banner with the Albedollvm wordmark, a geometric A monogram, and capability tags: 8 Passes, LLVM 21–23, Zero-import, TOML-driven.</desc>
+
   <defs>
     <linearGradient id="bg" x1="0" y1="0" x2="1200" y2="300" gradientUnits="userSpaceOnUse">
-      <stop stop-color="#0a0d12" offset=""/>
+      <stop stop-color="#0a0d12" offset="0"/>
       <stop offset="1" stop-color="#101722"/>
     </linearGradient>
     <linearGradient id="accent" x1="950" y1="60" x2="1120" y2="250" gradientUnits="userSpaceOnUse">
-      <stop stop-color="#86efac" offset=""/>
+      <stop stop-color="#86efac" offset="0"/>
       <stop offset="0.5" stop-color="#5eead4"/>
       <stop offset="1" stop-color="#60a5fa"/>
     </linearGradient>
     <radialGradient id="glow" cx="1030" cy="140" r="260" gradientUnits="userSpaceOnUse">
-      <stop stop-color="#5eead4" stop-opacity="0.16" offset=""/>
+      <stop stop-color="#5eead4" stop-opacity="0.16" offset="0"/>
       <stop offset="1" stop-color="#5eead4" stop-opacity="0"/>
     </radialGradient>
     <pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse">
@@ -27,7 +30,7 @@
     <rect width="1200" height="300" fill="url(#grid)"/>
     <circle cx="1030" cy="140" r="260" fill="url(#glow)"/>
 
-    <!-- Geometric Monogram (Zero-overlap paths) -->
+    <!-- Geometric A Monogram -->
     <g>
       <polygon points="1030,50 1108,95 1108,185 1030,230 952,185 952,95"
                fill="none" stroke="url(#accent)" stroke-opacity="0.35" stroke-width="1.5"/>
@@ -49,22 +52,24 @@
       <text x="72" y="210" fill="#94a3b8" font-size="21" font-weight="400">Rust-native out-of-tree LLVM obfuscation pass plugin</text>
     </g>
 
-    <!-- Monospace Tags & Version -->
-    <g font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="13">
+    <!-- Monospace Tags & Metadata -->
+    <g font-family="ui-monospace, SFMono-Regular, SF Mono, Menlo, Consolas, monospace" font-size="13">
       <g transform="translate(0 238)" fill="#cbd5e1" text-anchor="middle">
         <g fill="#fff" fill-opacity="0.04" stroke="#fff" stroke-opacity="0.12">
-          <rect x="72" width="126" height="30" rx="15"/>
-          <rect x="208" width="158" height="30" rx="15"/>
-          <rect x="376" width="126" height="30" rx="15"/>
+          <rect x="72" width="104" height="30" rx="15"/>
+          <rect x="186" width="132" height="30" rx="15"/>
+          <rect x="328" width="128" height="30" rx="15"/>
+          <rect x="466" width="130" height="30" rx="15"/>
         </g>
-        <text x="135" y="19.5">RemoveLeak</text>
-        <text x="287" y="19.5">RustRemovePanic</text>
-        <text x="439" y="19.5">TOML-driven</text>
+        <text x="124" y="19.5">8 Passes</text>
+        <text x="252" y="19.5">LLVM 21&#8211;23</text>
+        <text x="392" y="19.5">Zero-import</text>
+        <text x="531" y="19.5">TOML-driven</text>
       </g>
-      <text x="1128" y="270" text-anchor="end" fill="#64748b" font-size="12" letter-spacing="0.5">v0.1.0 &#183; MPL-2.0</text>
+      <text x="1128" y="257.5" text-anchor="end" fill="#64748b" font-size="12" letter-spacing="0.5">Experimental &#183; MPL-2.0</text>
     </g>
   </g>
 
-  <!-- Subtle Inner Border for GitHub Light/Dark Mode -->
+  <!-- Subtle Inner Border -->
   <rect width="1199" height="299" x="0.5" y="0.5" rx="11.5" fill="none" stroke="#fff" stroke-opacity="0.08"/>
 </svg>
