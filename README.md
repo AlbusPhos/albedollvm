@@ -74,6 +74,7 @@ OLLVM_CONFIG=/path/to/ollvm.toml \
 
 ## 文档
 
+- [路线图](docs/roadmap.md)
 - [各 Pass 行为与配置](docs/passes/README.md)
 - [配置参考](docs/configuration.md)
 - [构建与 LLVM 版本](docs/building.md)
