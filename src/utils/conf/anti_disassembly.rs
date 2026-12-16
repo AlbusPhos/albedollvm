@@ -130,8 +130,8 @@ impl Default for AntiDisassemblyConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            other_pct: 5,
-            insert_count_max: 0,
+            other_pct: 30,
+            insert_count_max: 3,
             insert_pct: 30,
             asm_count: 1,
             asm_garbage: 2,
@@ -215,11 +215,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_is_entry_only_with_small_sample() {
+    fn default_values_stay_stable() {
         let cfg = AntiDisassemblyConfig::default();
         assert!(cfg.enabled);
-        assert_eq!(cfg.other_pct, 5);
-        assert_eq!(cfg.insert_count_max, 0);
+        assert_eq!(cfg.other_pct, 30);
+        assert_eq!(cfg.insert_count_max, 3);
         assert_eq!(cfg.insert_pct, 30);
         assert_eq!(cfg.asm_count, 1);
         assert_eq!(cfg.asm_garbage, 2);

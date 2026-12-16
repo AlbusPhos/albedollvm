@@ -19,7 +19,6 @@ fn run() {
     let toml = r#"
         [rust_toolchain]
         toolchain = "__TEST_TOOLCHAIN__"
-        allocator = "talc"
 
         [anti_disassembly]
         enabled = true

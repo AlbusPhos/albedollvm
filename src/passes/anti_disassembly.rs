@@ -12,7 +12,7 @@
 //! 由后续原生 `AlwaysInlinerPass` 内联到目标函数，再由 `GlobalDCEPass`
 //! 清理已无引用的模板函数。
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::c_char;
 
 use lib_unknown::rand::core::{random_range, shuffle};
@@ -52,46 +52,88 @@ fn arch_from_triple(triple: &str) -> Option<&'static str> {
     }
 }
 
-fn is_blocking_terminator(opcode: LLVMOpcode) -> bool {
-    matches!(
-        opcode,
-        LLVMOpcode::LLVMInvoke
-            | LLVMOpcode::LLVMCatchSwitch
-            | LLVMOpcode::LLVMCleanupRet
-            | LLVMOpcode::LLVMCatchRet
-            | LLVMOpcode::LLVMResume
-            | LLVMOpcode::LLVMIndirectBr
-            | LLVMOpcode::LLVMCallBr
-    )
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InjectionSiteKind {
+    Entry,
+    Middle,
 }
 
-/// 仅选择可安全插入模板调用的普通基本块。
-fn block_is_safe_for_injection(bb: BasicBlock<'_>) -> bool {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BlockRejectReason {
+    EmptyBlock,
+    MissingTerminator,
+    LandingPadFirst,
+    TokenValue,
+    MustTailInMiddle,
+    UnsupportedTerminator(&'static str),
+}
+
+impl BlockRejectReason {
+    fn label(self) -> &'static str {
+        match self {
+            Self::EmptyBlock => "入口/基本块为空",
+            Self::MissingTerminator => "基本块缺少终结符",
+            Self::LandingPadFirst => "首条指令为 landingpad",
+            Self::TokenValue => "包含 token 型指令",
+            Self::MustTailInMiddle => "中间块包含 musttail 调用",
+            Self::UnsupportedTerminator(name) => name,
+        }
+    }
+}
+
+fn unsupported_terminator_name(opcode: LLVMOpcode) -> Option<&'static str> {
+    match opcode {
+        LLVMOpcode::LLVMCatchSwitch => Some("catchswitch"),
+        LLVMOpcode::LLVMCleanupRet => Some("cleanupret"),
+        LLVMOpcode::LLVMCatchRet => Some("catchret"),
+        LLVMOpcode::LLVMResume => Some("resume"),
+        LLVMOpcode::LLVMIndirectBr => Some("indirectbr"),
+        LLVMOpcode::LLVMCallBr => Some("callbr"),
+        _ => None,
+    }
+}
+
+/// 检查基本块是否适合插入模板调用。
+///
+/// `invoke` 允许作为终结符：入口注入与中间注入都位于 `invoke` 之前，
+/// 且插入的模板调用在调用点与模板函数上都强制 `nounwind`，不会改变异常边。
+/// `musttail` 仅允许入口注入（位于 musttail 调用之前），中间注入会插到
+/// musttail 调用与紧邻 `ret` 之间，因此必须拒绝。
+fn check_block_for_injection(
+    bb: BasicBlock<'_>,
+    kind: InjectionSiteKind,
+) -> Result<(), BlockRejectReason> {
     let Some(first) = bb.get_first_instruction() else {
-        return false;
+        return Err(BlockRejectReason::EmptyBlock);
     };
     if unsafe { LLVMGetInstructionOpcode(first.as_value_ref()) } == LLVMOpcode::LLVMLandingPad {
-        return false;
+        return Err(BlockRejectReason::LandingPadFirst);
     }
 
     for inst in bb.get_instructions() {
         let raw = inst.as_value_ref();
         // SAFETY: inst 是当前基本块内的存活指令。
         if unsafe { LLVMGetTypeKind(LLVMTypeOf(raw)) } == LLVMTypeKind::LLVMTokenTypeKind {
-            return false;
+            return Err(BlockRejectReason::TokenValue);
         }
-        // SAFETY: 同上；musttail 调用与紧邻 ret 之间不可插入普通调用。
-        if unsafe { LLVMGetInstructionOpcode(raw) } == LLVMOpcode::LLVMCall
+        // SAFETY: 同上；中间注入位于终结符之前，不能插到 musttail 与 ret 之间。
+        if kind == InjectionSiteKind::Middle
+            && unsafe { LLVMGetInstructionOpcode(raw) } == LLVMOpcode::LLVMCall
             && unsafe { LLVMGetTailCallKind(raw) } == LLVMTailCallKind::LLVMTailCallKindMustTail
         {
-            return false;
+            return Err(BlockRejectReason::MustTailInMiddle);
         }
     }
 
     let Some(terminator) = bb.get_terminator() else {
-        return false;
+        return Err(BlockRejectReason::MissingTerminator);
     };
-    !is_blocking_terminator(unsafe { LLVMGetInstructionOpcode(terminator.as_value_ref()) })
+    if let Some(name) =
+        unsupported_terminator_name(unsafe { LLVMGetInstructionOpcode(terminator.as_value_ref()) })
+    {
+        return Err(BlockRejectReason::UnsupportedTerminator(name));
+    }
+    Ok(())
 }
 
 fn function_has_enum_attribute(func: FunctionValue<'_>, name: &str) -> bool {
@@ -180,6 +222,7 @@ impl ModulePass for AntiDisassemblyPass {
 
         let mut sites: Vec<PlannedSite> = Vec::new();
         let mut marker_specs: Vec<(u8, u8)> = Vec::new();
+        let mut entry_reject_counts: BTreeMap<&'static str, usize> = BTreeMap::new();
         {
             let inkwell_module = module.as_inkwell();
             let m = &*inkwell_module;
@@ -187,12 +230,18 @@ impl ModulePass for AntiDisassemblyPass {
                 if func.as_global_value().is_declaration() || func.count_basic_blocks() == 0 {
                     continue;
                 }
+                let func_name = func.get_name().to_string_lossy().into_owned();
                 if function_has_enum_attribute(func, "naked")
                     || function_has_enum_attribute(func, "returns_twice")
                 {
+                    pdebug!(
+                        tag,
+                        module,
+                        "函数 {} 带有 naked/returns_twice 属性，跳过。",
+                        func_name
+                    );
                     continue;
                 }
-                let func_name = func.get_name().to_string_lossy().into_owned();
                 let decision = CONFIG
                     .target_func
                     .decide_symbol(&FuncSymbol::new(&func_name), RULE_NAME);
@@ -213,12 +262,16 @@ impl ModulePass for AntiDisassemblyPass {
                 let Some(entry_block) = blocks.first().copied() else {
                     continue;
                 };
-                if !block_is_safe_for_injection(entry_block) {
+                if let Err(reason) =
+                    check_block_for_injection(entry_block, InjectionSiteKind::Entry)
+                {
+                    *entry_reject_counts.entry(reason.label()).or_default() += 1;
                     pwarn!(
                         tag,
                         module,
-                        "函数 {} 的入口块不满足 anti-disassembly 注入安全条件，已跳过整函数。",
-                        func_name
+                        "函数 {} 的入口块不满足 anti-disassembly 注入安全条件，已跳过整函数（原因：{}）。",
+                        func_name,
+                        reason.label()
                     );
                     continue;
                 }
@@ -239,7 +292,9 @@ impl ModulePass for AntiDisassemblyPass {
                         .iter()
                         .enumerate()
                         .skip(1)
-                        .filter(|(_, bb)| block_is_safe_for_injection(**bb))
+                        .filter(|(_, bb)| {
+                            check_block_for_injection(**bb, InjectionSiteKind::Middle).is_ok()
+                        })
                         .map(|(block_index, _)| block_index)
                         .collect();
                     if !candidates.is_empty() {
@@ -256,6 +311,14 @@ impl ModulePass for AntiDisassemblyPass {
                     }
                 }
             }
+        }
+        if !entry_reject_counts.is_empty() {
+            let summary = entry_reject_counts
+                .iter()
+                .map(|(reason, count)| format!("{reason}={count}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            pdebug!(tag, module, "入口块安全检查跳过统计：{}", summary);
         }
 
         if sites.is_empty() {
@@ -297,6 +360,12 @@ impl ModulePass for AntiDisassemblyPass {
             }
             names
         };
+        let marker_nounwind = {
+            let inkwell_module = module.as_inkwell();
+            let m = &*inkwell_module;
+            m.get_context()
+                .create_enum_attribute(Attribute::get_named_enum_kind_id("nounwind"), 0)
+        };
         module.for_each_function(|func| {
             if resolved_marker_names.contains(func.name()) {
                 // 临时工程函数自带的 target-cpu / target-features 可能与宿主函数属性
@@ -305,6 +374,8 @@ impl ModulePass for AntiDisassemblyPass {
                     f.remove_string_attribute(AttributeLoc::Function, "target-cpu");
                     f.remove_string_attribute(AttributeLoc::Function, "target-features");
                     f.remove_string_attribute(AttributeLoc::Function, "tune-cpu");
+                    // 允许向以 invoke 终结的块注入的前提：模板函数保证不 unwind。
+                    f.add_attribute(AttributeLoc::Function, marker_nounwind);
                 });
                 func.clear_noinline();
                 func.set_alwaysinline();
@@ -317,6 +388,8 @@ impl ModulePass for AntiDisassemblyPass {
             let m = &*inkwell_module;
             let ctx = m.get_context();
             let builder = ctx.create_builder();
+            let call_nounwind =
+                ctx.create_enum_attribute(Attribute::get_named_enum_kind_id("nounwind"), 0);
             for (site, marker_name) in sites.iter().zip(marker_names.iter()) {
                 let func = m
                     .get_function(&site.func_name)
@@ -348,9 +421,10 @@ impl ModulePass for AntiDisassemblyPass {
                     let terminator = block.get_terminator().expect("目标基本块应存在终结符");
                     builder.position_before(&terminator);
                 }
-                builder
+                let call = builder
                     .build_call(marker, &[], "")
                     .expect("应能在目标基本块中插入 anti-disassembly 模板调用");
+                call.add_attribute(AttributeLoc::Function, call_nounwind);
             }
         }
 

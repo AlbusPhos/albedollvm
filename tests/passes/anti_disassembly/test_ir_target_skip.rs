@@ -54,13 +54,20 @@ fn run() {
         target.contains("asm sideeffect"),
         "未排除函数应正常注入:\n{target}"
     );
-    assert!(
-        logs.contains("入口块不满足 anti-disassembly 注入安全条件，已跳过整函数"),
-        "入口块不安全时应跳过整函数并记录告警:\n{logs}"
-    );
     let musttail = func_region(&ir, "musttail_fn");
     assert!(
-        !musttail.contains("asm sideeffect"),
-        "入口块不安全的函数不应降级为中间注入:\n{musttail}"
+        musttail.contains("asm sideeffect"),
+        "musttail 入口函数应正常注入:\n{musttail}"
+    );
+    assert!(
+        logs.contains(
+            "入口块不满足 anti-disassembly 注入安全条件，已跳过整函数（原因：indirectbr）"
+        ),
+        "入口块不安全时应跳过整函数并记录具体原因:\n{logs}"
+    );
+    let indirectbr = func_region(&ir, "indirectbr_fn");
+    assert!(
+        !indirectbr.contains("asm sideeffect"),
+        "indirectbr 入口不安全的函数不应降级为中间注入:\n{indirectbr}"
     );
 }

@@ -212,6 +212,10 @@ name = "anti_disassembly_ir_extra_sites"
 path = "tests/passes/anti_disassembly/test_ir_extra_sites.rs"
 
 [[test]]
+name = "anti_disassembly_ir_invoke_gate"
+path = "tests/passes/anti_disassembly/test_ir_invoke_gate.rs"
+
+[[test]]
 name = "anti_disassembly_ir_target_skip"
 path = "tests/passes/anti_disassembly/test_ir_target_skip.rs"
 

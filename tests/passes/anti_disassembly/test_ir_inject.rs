@@ -43,12 +43,16 @@ fn run() {
         [[target_func.rules]]
         func = "target_fn"
         passes = { anti_disassembly = {} }
+
+        [[target_func.rules]]
+        func = "musttail_fn"
+        passes = { anti_disassembly = {} }
     "#;
 
     let (ir, logs) = common::run_opt("anti_disassembly", "anti.ll", "ad,verify", toml);
     assert!(logs.contains("AntiDisassembly"), "logs:\n{logs}");
     assert!(
-        logs.contains("已向 1 个函数注入 1 处 anti-disassembly 模板"),
+        logs.contains("已向 2 个函数注入 2 处 anti-disassembly 模板"),
         "logs:\n{logs}"
     );
 
@@ -80,8 +84,19 @@ fn run() {
         "未选择函数不应注入:\n{excluded}"
     );
     let musttail = func_region(&ir, "musttail_fn");
+    let asm_pos = musttail
+        .find("asm sideeffect")
+        .expect("musttail 入口应允许注入:\n{musttail}");
+    let add_pos = musttail.find("add i32 %x, 1").expect("存在入口业务指令");
+    let musttail_pos = musttail
+        .find("musttail call i32 @sink")
+        .expect("存在 musttail 调用");
     assert!(
-        !musttail.contains("asm sideeffect"),
-        "musttail 块不应注入:\n{musttail}"
+        asm_pos < add_pos && add_pos < musttail_pos,
+        "入口注入应位于 musttail 调用之前:\n{musttail}"
+    );
+    assert!(
+        !musttail[musttail_pos..].contains("asm sideeffect"),
+        "musttail 调用与 ret 之间不应插入普通调用:\n{musttail}"
     );
 }

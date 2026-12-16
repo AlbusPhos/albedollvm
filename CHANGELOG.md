@@ -45,13 +45,15 @@
 ### Changed
 
 - **BREAKING**：重构 `AntiDisassembly` 配置与注入语义：
-  - `max_sites_per_function` 重命名为 `insert_count_max`（仅统计入口之外的额外中间注入点，允许 `0..=64`，`0` 表示仅入口注入）；
+  - `max_sites_per_function` 重命名为 `insert_count_max`（仅统计入口之外的额外中间注入点，允许 `0..=128`，`0` 表示仅入口注入）；
   - `block_pct` 重命名为 `insert_pct`（已选中函数追加中间注入点的概率）；
   - `count` / `garbage` 重命名为 `asm_count` / `asm_garbage`；旧字段不再接受；
-  - 被选中的函数（显式规则命中或 `other_pct` 抽样命中）入口块始终注入；入口块不满足安全条件时跳过整函数并告警，不再降级为中间注入；
+  - 被选中的函数（显式规则命中或 `other_pct` 抽样命中）入口块始终注入；入口块不满足安全条件时跳过整函数并告警（附带具体原因），不再降级为中间注入；
   - 额外中间注入点从除入口块外的安全基本块中均匀随机采样；
   - 入口注入位置改为入口块首个非 PHI / 非前导 `alloca` 指令之前；
-  - 默认配置调整为 `other_pct = 5`、`insert_count_max = 0`、`insert_pct = 30`、`asm_count = 1`、`asm_garbage = 2`。
+  - 放开以 `invoke` 终结的基本块（入口与中间注入均可），并在模板函数与调用点显式标记 `nounwind`；
+  - 放开包含 `musttail` 的入口块注入；包含 `musttail` 的中间块继续跳过，避免破坏 `musttail call` 与 `ret` 的相邻关系；
+  - 默认配置调整为 `other_pct = 30`、`insert_count_max = 3`、`insert_pct = 30`、`asm_count = 1`、`asm_garbage = 2`。
 - 升级 `llvm-pass` 依赖至 `0.4.1`，使用其新增原生 `AlwaysInlinerPass`、
   `VerifierPass` 与 `FunctionRef` 属性/链接性辅助接口。
 - 统一 Pass 命名约定：`ModulePass::name()` 与日志标签使用 PascalCase

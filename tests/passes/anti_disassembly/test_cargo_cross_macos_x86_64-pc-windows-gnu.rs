@@ -21,20 +21,10 @@ fn run() {
         [rust_toolchain]
         toolchain = "__TEST_TOOLCHAIN__"
         target = "x86_64-pc-windows-gnu"
-        allocator = "talc"
 
         [anti_disassembly]
         enabled = true
-        other_pct = 0
-        insert_count_max = 0
-        insert_pct = 100
-        asm_count = 1
-        asm_garbage = 8
-
-        [[target_func.rules]]
-        path = ["atest"]
-        passes = { anti_disassembly = {} }
-        exclude = false
+        other_pct = 50
     "#;
 
     let bin_path = common::build_demo_atest_for_target(

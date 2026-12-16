@@ -27,3 +27,14 @@ entry:
   %r = musttail call i32 @sink(i32 %a)
   ret i32 %r
 }
+
+define i32 @indirectbr_fn(i32 %x) {
+entry:
+  %c = icmp eq i32 %x, 0
+  %target = select i1 %c, ptr blockaddress(@indirectbr_fn, %left), ptr blockaddress(@indirectbr_fn, %right)
+  indirectbr ptr %target, [label %left, label %right]
+left:
+  ret i32 1
+right:
+  ret i32 0
+}

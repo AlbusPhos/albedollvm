@@ -83,9 +83,9 @@ other_pct = 100
 
 [anti_disassembly]
 enabled = true
-other_pct = 5              # 未命中 target_func 规则时的函数抽样概率 (%)
-insert_count_max = 0       # 入口之外的额外中间注入点上限；0 表示仅入口注入
-insert_pct = 45            # 已选中函数追加中间注入点的概率 (%)
+other_pct = 30             # 未命中 target_func 规则时的函数抽样概率 (%)
+insert_count_max = 3       # 入口之外的额外中间注入点上限；0 表示仅入口注入
+insert_pct = 30            # 已选中函数追加中间注入点的概率 (%)
 asm_count = 1              # anti_disassembly!(count = ...) 每个注入点的 gadget 数量
 asm_garbage = 2            # anti_disassembly!(garbage = ...) 垃圾字节基准大小
 

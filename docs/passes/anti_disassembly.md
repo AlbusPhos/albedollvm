@@ -27,9 +27,9 @@
 ```toml
 [anti_disassembly]
 enabled = true
-other_pct = 5
-insert_count_max = 0
-insert_pct = 45
+other_pct = 30
+insert_count_max = 3
+insert_pct = 30
 asm_count = 1
 asm_garbage = 2
 ```
@@ -37,9 +37,9 @@ asm_garbage = 2
 | 字段 | 类型 | 默认值 | 说明 |
 |---|---|---:|---|
 | `enabled` | `bool` | `true` | 关闭时输出跳过日志并返回 |
-| `other_pct` | `u8` | `5` | 未命中 `target_func` 规则的函数参与注入的概率（`0..=100`，越界截断） |
-| `insert_count_max` | `usize` | `0` | 入口之外的额外中间注入点上限（不含入口注入）；`0` 表示仅入口注入，允许范围 `0..=64`，越界截断 |
-| `insert_pct` | `u8` | `45` | 已选中的函数追加中间注入点的概率（`0..=100`，越界截断）；仅 `insert_count_max > 0` 时生效 |
+| `other_pct` | `u8` | `30` | 未命中 `target_func` 规则的函数参与注入的概率（`0..=100`，越界截断） |
+| `insert_count_max` | `usize` | `3` | 入口之外的额外中间注入点上限（不含入口注入）；`0` 表示仅入口注入，允许范围 `0..=128`，越界截断 |
+| `insert_pct` | `u8` | `30` | 已选中的函数追加中间注入点的概率（`0..=100`，越界截断）；仅 `insert_count_max > 0` 时生效 |
 | `asm_count` | `u8` | `1` | 传给 `anti_disassembly!(count = ...)` 的每个注入点 gadget 数量，允许范围 `1..=8` |
 | `asm_garbage` | `u8` | `2` | 传给 `anti_disassembly!(garbage = ...)` 的垃圾字节基准大小，允许范围 `1..=64` |
 
@@ -90,10 +90,12 @@ asm_garbage = 16
   - 满足时无条件在入口块开头（首个非 PHI、非前导 `alloca` 指令之前）插入一个模板调用；
   - 不满足时跳过整函数并记录告警，不会降级为仅中间注入；
 - **额外中间注入点**：仅当 `insert_count_max > 0` 且按 `insert_pct` 概率命中时，从除入口块外的安全基本块中均匀随机抽取至多 `insert_count_max` 个，插入到各基本块终结符之前；
-- 跳过含 token 型指令、`musttail` 调用、`landingpad` 的块；
-- 跳过以 `invoke` / `catchswitch` / `cleanupret` / `catchret` / `resume` / `indirectbr` / `callbr` 终结的块；
+- 允许以 `invoke` 终结的块参与入口与中间注入（插入点位于 `invoke` 之前）；模板函数与插入调用均显式标记 `nounwind`，不改变异常边；
+- `musttail` 调用：入口注入可正常进行（位于 `musttail call` 之前，不破坏与 `ret` 的相邻关系）；包含 `musttail` 的中间块仍跳过；
+- 跳过首条指令为 `landingpad`、含 token 型指令的块；
+- 跳过以 `catchswitch` / `cleanupret` / `catchret` / `resume` / `indirectbr` / `callbr` 终结的块；
 - 每个注入点对应一次独立的 `anti_disassembly!` 宏展开模板，避免所有位置复用同一份随机汇编；
-- 模板函数链接后设为 `internal`，清除 `noinline` 并显式设置 `alwaysinline`，同时移除临时函数自带的 `target-cpu` / `target-features` / `tune-cpu` 字符串属性，避免与宿主函数的属性不兼容导致 `AlwaysInliner` 拒绝内联。
+- 模板函数链接后设为 `internal`，清除 `noinline` 并显式设置 `alwaysinline` 与 `nounwind`，同时移除临时函数自带的 `target-cpu` / `target-features` / `tune-cpu` 字符串属性，避免与宿主函数的属性不兼容导致 `AlwaysInliner` 拒绝内联。
 
 ## 原生管线
 
@@ -112,7 +114,7 @@ AntiDisassemblyPass
 - 仅支持 `x86` / `x86_64`，AArch64 等其他架构会跳过；
 - `anti_disassembly!` 会真实执行栈操作与内联汇编，固定使用 `red-zone-safety`；
 - 入口注入发生在 LLVM IR 入口块；最终机器码中编译器仍可能在最前面生成函数 prologue，但注入会稳定位于入口区域、首条业务分支之前；
-- 入口块不满足安全条件（如 `musttail` 入口）时整函数不注入，以保证“有注入即有关键入口保护”；
+- 入口块不满足安全条件（如 `landingpad` / token / `indirectbr` / `callbr` 入口）时整函数不注入，以保证“有注入即有关键入口保护”；`invoke` 与 `musttail` 入口已支持注入；
 - 模板函数按注入点数量在编译期生成，注入点较多时会增加编译时间与代码体积，建议通过 `insert_count_max`、`insert_pct` 与 `other_pct` 控制规模；
 - 反反汇编垃圾代码主要干扰线性反汇编与简单静态分析，不能替代完整的多层混淆或安全防护；
 - `asm_count` 与 `asm_garbage` 是编译期宏参数，会改变生成模板的规模和内容。
