@@ -394,7 +394,7 @@ fn store_switch_state<'ctx>(
     let _ = store.set_volatile(true);
 }
 
-fn extract_condition<'ctx>(term: InstructionValue<'ctx>) -> Option<IntValue<'ctx>> {
+fn extract_condition(term: InstructionValue) -> Option<IntValue> {
     match term.get_operand(0)? {
         Operand::Value(BasicValueEnum::IntValue(cond)) => Some(cond),
         _ => None,
