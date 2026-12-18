@@ -101,7 +101,7 @@ pred_level = "heavy"
 ## 条件分支 / switch / invoke 的 trampoline 改写
 
 - 条件分支 `br i1 %c, label %T, label %F`：为 `T` / `F` 各创建一个 `__llvm_cfe_blk*` trampoline 块（含守卫分支），原条件分支两个后继改指向对应 trampoline；随后把 `T` / `F` 中 PHI 的 incoming 前驱从原块替换为对应 trampoline（保留 incoming 值）。条件分支两个目标相同或任一目标为 EH pad / funclet 时跳过。
-- `switch`：对出现次数为 1 且目标合法的后继随机打乱顺序后全部创建 trampoline，并重建 switch（保留条件、default 与全部 case 值）；目标块 PHI 前驱同步替换。重复 case 目标保持直连。
+- `switch`：对出现次数为 1 且目标合法的后继随机打乱顺序后全部创建 trampoline，并原地改写 switch 对应后继（保留条件、default、全部 case 值与分支权重元数据）；目标块 PHI 前驱同步替换。重复 case 目标保持直连。
 - `invoke`：将正常目标改指向新的 trampoline（`unwind` 目标不变），并替换正常目标块中 PHI 的 incoming 前驱；守卫谓词调用显式附加 `nounwind`，避免在 invoke 正常路径引入新的异常边。
 - 所有 trampoline 块与克隆垃圾块均不受数量预算限制；每个被选中的 trampoline 目标都会创建对应守卫，不会留下未被守卫的半成品 trampoline。
 

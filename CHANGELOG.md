@@ -152,6 +152,7 @@
 - 修复 `[rust_toolchain] target_dir` 校验接受绝对路径中 `.` / `..` 段的问题，拒绝路径穿越并补充对应单测。
 - 修复 `RustRemovePanic` 在目标仅被间接引用、无实际改写时仍创建/修改 `exit` / `llvm.trap` 声明却返回 `PreservedAnalyses::All` 的问题；无改写时保持 IR 不变。
 - 修复 `ControlFlowEntanglement` 重复运行时未将自生成 `__llvm_cfe_blk*` 假块从目标 / trampoline 与真实块候选池排除的问题；自环无条件边不再被收集为未实际改写的 twin 站点。
+- 修复 `ControlFlowEntanglement` 在 LLVM 21 特性下无法编译的问题：`switch` 改写改为通过 `LLVMSetSuccessor` 原地替换选中后继，不再依赖 LLVM 22 才新增的 `LLVMGetSwitchCaseValue`，同时保留 case 值与分支权重元数据。
 - 删除未文档化的临时环境变量开关 `OLLVM_TEMP_NO_HIDDEN`。
 - 更正文档与 CHANGELOG 中的若干事实偏差：`ControlFlowFlattening` 的 `max_native_switch_cases` 按单个原生 switch 的 case 数判定、`v0.1.1-rc3` 发布说明中的 `-nostartfiles` 链接参数（实际使用 `-lc`，原文误写为 `-lm`）、`CACHEDIR.TAG` 由 Cargo 生成而非测试 harness 写入。
 - 修复 `ControlFlowFlattening` 的多类正确性与边界问题：

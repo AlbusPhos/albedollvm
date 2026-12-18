@@ -15,11 +15,9 @@
 
 use lib_unknown::rand::core::{random, random_range};
 use llvm_pass::inkwell::basic_block::BasicBlock;
-use llvm_pass::inkwell::values::{AsValueRef, BasicValueEnum, FunctionValue, InstructionValue};
+use llvm_pass::inkwell::values::{AsValueRef, FunctionValue, InstructionValue};
 use llvm_pass::llvm_sys::LLVMOpcode;
-use llvm_pass::llvm_sys::core::{
-    LLVMGetInstructionOpcode, LLVMGetOperand, LLVMGetSwitchCaseValue, LLVMSetSuccessor,
-};
+use llvm_pass::llvm_sys::core::{LLVMGetInstructionOpcode, LLVMSetSuccessor};
 use llvm_pass::{InstructionExt, ModulePass, ModuleRef, PreservedAnalyses};
 
 use crate::utils::conf::CONFIG;
@@ -253,16 +251,6 @@ fn collect_sites<'ctx>(
         sites.swap(i, j);
     }
     sites
-}
-
-fn map_switch_target<'ctx>(
-    selected: &[(BasicBlock<'ctx>, BasicBlock<'ctx>)],
-    bb: BasicBlock<'ctx>,
-) -> BasicBlock<'ctx> {
-    selected
-        .iter()
-        .find(|(target, _)| target.as_mut_ptr() == bb.as_mut_ptr())
-        .map_or(bb, |(_, tramp)| *tramp)
 }
 
 /// 预规划的函数；边站点、克隆池与原始块快照在任何修改前算好。
@@ -507,22 +495,7 @@ impl ModulePass for ControlFlowEntanglementPass {
                             continue;
                         };
                         let raw = term.as_value_ref();
-                        // SAFETY: switch 操作数 0 为条件值。
-                        let cond_raw = unsafe { LLVMGetOperand(raw, 0) };
-                        let Some(default_dest) = term.get_successor(0) else {
-                            continue;
-                        };
                         let succ_count = term.num_successors();
-                        let mut case_data =
-                            Vec::with_capacity(succ_count.saturating_sub(1) as usize);
-                        for i in 1..succ_count {
-                            // SAFETY: i 在 switch case 索引范围内。
-                            let val_raw = unsafe { LLVMGetSwitchCaseValue(raw, i) };
-                            let Some(succ) = term.get_successor(i) else {
-                                continue;
-                            };
-                            case_data.push((val_raw, succ));
-                        }
                         let mut candidates: Vec<BasicBlock<'_>> = switch_successors(term)
                             .into_iter()
                             .filter_map(|(bb, count)| {
@@ -548,25 +521,27 @@ impl ModulePass for ControlFlowEntanglementPass {
                             );
                             selected.push((*target, tramp));
                         }
+                        // 原地改写 switch 后继（index 0 为 default，其余为各 case），
+                        // 保留条件、case 值与分支权重元数据；LLVM 21 无
+                        // LLVMGetSwitchCaseValue，不能依赖读取 case 值后重建 switch。
+                        for i in 0..succ_count {
+                            let Some(succ) = term.get_successor(i) else {
+                                continue;
+                            };
+                            let Some(&(_, tramp)) = selected
+                                .iter()
+                                .find(|(target, _)| target.as_mut_ptr() == succ.as_mut_ptr())
+                            else {
+                                continue;
+                            };
+                            // SAFETY: i 在 switch 后继索引范围内，tramp 为存活基本块。
+                            unsafe {
+                                LLVMSetSuccessor(raw, i, tramp.as_mut_ptr());
+                            }
+                        }
                         for &(target, tramp) in &selected {
                             replace_phi_predecessor(&builder, target, *block, tramp);
                         }
-                        let new_default = map_switch_target(&selected, default_dest);
-                        let mapped_cases: Vec<_> = case_data
-                            .iter()
-                            .map(|&(val_raw, succ)| {
-                                // SAFETY: switch case 值在存活指令中，类型为整数常量。
-                                let val = unsafe { BasicValueEnum::new(val_raw) }.into_int_value();
-                                (val, map_switch_target(&selected, succ))
-                            })
-                            .collect();
-                        term.erase_from_basic_block();
-                        // SAFETY: cond_raw 是存活 switch 条件值，类型为整数。
-                        let cond = unsafe { BasicValueEnum::new(cond_raw) }.into_int_value();
-                        builder.position_at_end(*block);
-                        builder
-                            .build_switch(cond, new_default, &mapped_cases)
-                            .expect("rebuild switch");
                         added_blocks += selected.len();
                         func_modified = true;
 
