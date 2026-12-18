@@ -10,7 +10,7 @@
 
 //
 // 场景：Linux 交叉编译到 Windows（x86_64-pc-windows-gnu）并通过 Wine 运行——
-// 直块/循环/match/递归的语义自检全部通过；不透明谓词桩按 Windows 目标编译。
+// 直块/循环/match/递归的语义自检全部通过。
 
 #![cfg(target_os = "linux")]
 
@@ -28,8 +28,6 @@ fn run() {
         [basic_block_split]
         enabled = true
         other_pct = 0
-        mandatory_blocks = 0
-        pred_level = "mixed"
 
         [[target_func.rules]]
         path = ["atest"]

@@ -36,9 +36,7 @@ fn run() {
         enabled = true
         other_pct = 100
         max_native_switch_cases = 2
-        splitmix64_weight = 0
-        xoshiro_weight = 100
-        cwg_weight = 0
+        dispatch = "xoshiro"
 
         [[target_func.rules]]
         func = "loopy"

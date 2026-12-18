@@ -33,9 +33,6 @@ fn func_region<'a>(ir: &'a str, name: &str) -> &'a str {
 #[test]
 fn run() {
     let toml = r#"
-        [rust_toolchain]
-        toolchain = "__TEST_TOOLCHAIN__"
-
         [basic_block_split]
         enabled = true
         other_pct = 100

@@ -8,7 +8,7 @@
 2. 当前工作目录下的 `ollvm.toml`；
 3. 都没有时使用内置默认值。
 
-显式配置读取或 TOML 解析失败时输出告警并回退默认配置。配置在插件进程内通过 `LazyLock` 只加载一次，并依次调用各模块的 `finalize()` 做校验与归一。
+显式配置读取或 TOML 解析失败时输出告警并直接回退内置默认配置（不会再尝试当前目录的 `ollvm.toml`）。配置在插件进程内通过 `LazyLock` 只加载一次，并依次调用各模块的 `finalize()` 做校验与归一。
 
 完整示例配置见仓库根目录的 [`ollvm.toml`](../ollvm.toml)。
 
@@ -22,10 +22,12 @@
 | `[rust_remove_panic]` | panic 函数与调用点移除 | [passes/rust_remove_panic.md](passes/rust_remove_panic.md) |
 | `[slice_obfuscation]` | 常量数组混淆 | [passes/slice_obfuscation.md](passes/slice_obfuscation.md) |
 | `[resolve_declare]` | 零导入动态符号解析 | [passes/resolve_declare.md](passes/resolve_declare.md) |
-| `[basic_block_split]` | 基本块切分混淆 | [passes/basic_block_split.md](passes/basic_block_split.md) |
+| `[basic_block_split]` | 纯基本块切分（留下无条件 `br`） | [passes/basic_block_split.md](passes/basic_block_split.md) |
+| `[control_flow_entanglement]` | 为无条件/条件/`switch`/`invoke` 边生成不透明谓词守卫、真实块假边与运行期 twin 分支 | [passes/control_flow_entanglement.md](passes/control_flow_entanglement.md) |
 | `[control_flow_flattening]` | PRNG 控制流平坦化 | [passes/control_flow_flattening.md](passes/control_flow_flattening.md) |
-| `[anti_disassembly]` | 反反汇编模板注入（仅 x86 / x86_64） | [passes/anti_disassembly.md](passes/anti_disassembly.md) |
-| `[instruction_substitute]` | MBA 指令替换与常量分裂 | [passes/instruction_substitute.md](passes/instruction_substitute.md) |
+| `[anti_disassembly]` | 反反汇编模板注入（支持 x86 / x86_64 / AArch64） | [passes/anti_disassembly.md](passes/anti_disassembly.md) |
+| `[mixed_boolean_arithmetic]` | 纯 MBA 指令替换（整数标量 / SIMD 向量） | [passes/mixed_boolean_arithmetic.md](passes/mixed_boolean_arithmetic.md) |
+| `[affine_encoding]` | 模 `2^n` 仿射编码运算替换 | [passes/affine_encoding.md](passes/affine_encoding.md) |
 
 ### `[rust_toolchain]`
 
@@ -40,13 +42,13 @@ talc_heap_size = 4194304            # 4096..=1 GiB，别名 heap_size
 
 | 字段 | 默认值 | 说明 |
 |---|---|---|
-| `toolchain` | `"stable"` | 合法形式：`stable`、`beta`、`nightly[-YYYY-MM-DD]` 或版本号 `X.Y[.Z]`；可带前导 `+`；无效值告警并回退 `stable` |
+| `toolchain` | `"stable"` | 合法形式：`stable`、`beta`、`nightly`（三者均可带 `-YYYY-MM-DD` 日期后缀）或版本号 `X.Y[.Z]`；可带前导 `+`；无效值告警并回退 `stable` |
 | `target` | 无 | 可选目标三元组（2~4 段）；空值视为未设置 |
 | `target_dir` | 临时目录下 `albedollvm/target_YYYY_MM_DD` | 必须是 POSIX / Windows 盘符 / UNC 绝对路径，不能包含 `.` / `..` 段；别名 `build_dir` |
 | `allocator` | `"talc"` | `"talc"` / `"libc"` / `"std"`；用于运行期桩的临时 no_std 工程 |
 | `talc_heap_size` | `4194304`（4 MiB） | `talc` 静态堆大小，合法范围 `4096` ~ `1073741824` 字节；别名 `heap_size` |
 
-`target_dir` 下的缓存会被复用于 rs2ir 生成的临时工程；工具链或分配器变化会自动使用不同的缓存标签。
+`target_dir` 下的 `target_cache` 会被复用于 rs2ir 生成的临时工程；分配器变化会切换 `Cargo.lock` 缓存标签（`Cargo.lock.<allocator>.cache`），`mem_builtins` 缓存按工具链 + 目标隔离，其余临时工程共享同一 target 缓存目录（由 Cargo 自身指纹处理工具链变化）。
 
 ### `[[target_func.rules]]`
 
@@ -58,7 +60,8 @@ func = "mix64"
 path = ["demo"]
 passes = {
     resolve_declare = { level = 3 },
-    basic_block_split = { pred_level = "mixed", max_added_blocks = 50 },
+    basic_block_split = { max_added_blocks = 50 },
+    control_flow_entanglement = { pred_level = "mixed" },
 }
 exclude = false
 
@@ -87,7 +90,7 @@ exclude = false
 [target_func.rules.passes.resolve_declare]
 level = 3
 
-[target_func.rules.passes.basic_block_split]
+[target_func.rules.passes.control_flow_entanglement]
 pred_level = "mixed"
 ```
 
@@ -108,30 +111,42 @@ pred_level = "mixed"
 | `exclude` | `bool` | `false` | 排除规则；命中后优先于启用规则 |
 | `scope` | 字符串 | `"any"` | `any` / `import`（别名 `imports`、`external`）/ `definition`（别名 `declaration`、`def`、`defined`） |
 
-`passes` 的键统一使用 snake_case（不再接受 `BasicBlockSplit` 等旧写法），与 `ModulePass::name()` / 日志展示用的 PascalCase `PASS_NAME` 解耦（例如规则键 `resolve_declare` 对应日志标签 `ResolveDeclare`，`basic_block_split` 对应 `BasicBlockSplit`，`anti_disassembly` 对应 `AntiDisassembly`）；当前仅支持以下键：
+`passes` 的键统一使用 snake_case（不再接受 `BasicBlockSplit` 等旧写法），与 `ModulePass::name()` / 日志展示用的 PascalCase `PASS_NAME` 解耦（例如规则键 `resolve_declare` 对应日志标签 `ResolveDeclare`，`basic_block_split` 对应 `BasicBlockSplit`，`control_flow_entanglement` 对应 `ControlFlowEntanglement`，`anti_disassembly` 对应 `AntiDisassembly`）；当前仅支持以下键：
 
 | Pass 键 | 专有覆盖字段 |
 |---|---|
 | `resolve_declare` | `level: Option<u8>`：覆盖规则等级 `0..=3`，越界在 `finalize()` 中截断为 `3`；未设置时回退 `[resolve_declare].other_level` |
 | `basic_block_split` | 见下方规则覆盖字段表；空表 `{}` 表示显式启用但完全继承 `[basic_block_split]` |
-| `control_flow_flattening` | `max_flatten_blocks`、`max_native_switch_cases`、`max_fix_stack_iters`、`decoy_cases`、`splitmix64_weight`、`xoshiro_weight`、`cwg_weight`（均为可选覆盖；未设置继承 `[control_flow_flattening]`，详见 [control_flow_flattening.md](passes/control_flow_flattening.md)） |
+| `control_flow_entanglement` | 见下方规则覆盖字段表；空表 `{}` 表示显式启用但完全继承 `[control_flow_entanglement]` |
+| `control_flow_flattening` | `skip_total_blocks`、`max_native_switch_cases`、`max_fix_stack_iters`、`decoy_cases_pct`、`dispatch`（均为可选覆盖；未设置继承 `[control_flow_flattening]`，详见 [control_flow_flattening.md](passes/control_flow_flattening.md)） |
 | `anti_disassembly` | `insert_count_max`、`insert_pct`、`asm_count`、`asm_garbage`（均为可选覆盖；未设置继承 `[anti_disassembly]`，详见 [anti_disassembly.md](passes/anti_disassembly.md)） |
-| `instruction_substitute` | `max_total_insts`、`inst_pct`、`const_pct`、`min_bitwidth` 与 10 个 MBA 变体权重（均为可选覆盖；未设置继承 `[instruction_substitute]`，详见 [instruction_substitute.md](passes/instruction_substitute.md)） |
+| `mixed_boolean_arithmetic` | `skip_total_insts`、`max_replaced_insts`、`inst_pct`、`min_bitwidth`、`simd_enabled`、`poison_refinement_enabled`（均为可选覆盖；未设置继承 `[mixed_boolean_arithmetic]`，详见 [mixed_boolean_arithmetic.md](passes/mixed_boolean_arithmetic.md)） |
+| `affine_encoding` | `skip_total_insts`、`max_replaced_insts`、`min_bitwidth`、`encode_pct`、`rekey_pct`（均为可选覆盖；未设置继承 `[affine_encoding]`，详见 [affine_encoding.md](passes/affine_encoding.md)） |
 
 `basic_block_split` 规则可覆盖字段（未设置字段继承全局 `[basic_block_split]`）：
 
 | 字段 | 类型 | 说明 |
 |---|---|---|
-| `max_total_blocks` | `Option<usize>` | 匹配函数的块数上限 |
-| `min_block_insts` | `Option<usize>` | 候选基本块最小指令数 |
-| `min_segment_insts` | `Option<usize>` | 每个子段最小指令数；`0` 修正为 `1` |
-| `max_splits_per_block` | `Option<usize>` | 单块最大切分数；`0` 修正为 `1` |
-| `max_added_blocks` | `Option<usize>` | 单函数新增块预算 |
-| `bogus_min` | `Option<usize>` | 垃圾块最小数量；`0` 修正为 `1` |
-| `bogus_max` | `Option<usize>` | 垃圾块最大数量；小于有效 `bogus_min` 时修正为 `bogus_min` |
-| `pred_level` | `Option<"fast" / "medium" / "heavy" / "mixed">` | 不透明谓词强度层级 |
+| `max_added_blocks` | `Option<usize>` | 单函数新增切分子块预算硬上限；`0` 表示不切分 |
+| `split_pct` | `Option<u8>` | 单函数目标新增块预算利用率（0..=100，越界截断）；`0` 表示不切分 |
+| `skip_total_blocks` | `Option<usize>` | 匹配函数原始基本块数上限；超过则整函数跳过，`0` 表示跳过所有非空函数 |
 
-`[basic_block_split]` 的 `enabled`、`other_pct` 和 `mandatory_blocks` 是 Pass 级/未命中规则时的全局字段，不能写入 `basic_block_split` 规则表；同理，`[control_flow_flattening]` 与 `[instruction_substitute]` 的 `enabled`、`other_pct` 也不能写入各自规则表。
+`control_flow_entanglement` 规则可覆盖字段（未设置字段继承全局 `[control_flow_entanglement]`）：
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `skip_total_blocks` | `Option<usize>` | 匹配函数原始基本块数上限；超过则整函数跳过，`0` 表示跳过所有非空函数 |
+| `uncond_pct` | `Option<u8>` | 无条件 `br` 参与普通谓词守卫的概率（0..=100，越界截断） |
+| `pred_level` | `Option<"fast" / "medium" / "heavy" / "mixed">` | 不透明谓词强度层级 |
+| `real_block_pct` | `Option<u8>` | 假分支改用随机真实块作为目标的概率（0..=100，越界截断；未命中回退生成垃圾块） |
+| `cond_br_pct` | `Option<u8>` | 条件分支 `br i1` 参与 trampoline 纠缠的概率（0..=100，越界截断） |
+| `switch_pct` | `Option<u8>` | `switch` 目标 trampoline 纠缠的概率（0..=100，越界截断） |
+| `invoke_pct` | `Option<u8>` | `invoke` 正常边 trampoline 纠缠的概率（0..=100，越界截断） |
+| `twin_pct` | `Option<u8>` | 无条件边改写为运行期语义双胞胎分支的概率（0..=100，越界截断） |
+
+`[basic_block_split]` 的 `enabled` 与 `other_pct` 是 Pass 级/未命中规则时的全局字段，不能写入 `basic_block_split` 规则表；`[control_flow_entanglement]`、`[control_flow_flattening]`、`[anti_disassembly]`、`[mixed_boolean_arithmetic]` 与 `[affine_encoding]` 的 `enabled`、`other_pct` 同样不能写入各自规则表。
+
+> 拆分后 `bbs` 与 `cfe` 是两个独立 Pass：`passes = { basic_block_split = {...} }` 只把函数显式分配给 `bbs`，会让 `cfe` 认为函数已被指定给其他 Pass 而跳过；需要同时生效时请在同一规则中同时列出两个键（或使用空 `passes` 通配规则）。推荐 `-C passes=bbs,cfe`。
 
 匹配与决策语义：
 

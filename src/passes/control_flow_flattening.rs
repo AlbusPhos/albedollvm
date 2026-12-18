@@ -20,8 +20,8 @@ use llvm_pass::inkwell::builder::Builder;
 use llvm_pass::inkwell::context::ContextRef;
 use llvm_pass::inkwell::types::IntType;
 use llvm_pass::inkwell::values::{
-    AsValueRef, BasicValue, BasicValueEnum, FunctionValue, InstructionValue, IntValue, Operand,
-    PointerValue,
+    AsValueRef, BasicValue, BasicValueEnum, CallSiteValue, FunctionValue, InstructionValue,
+    IntValue, Operand, PointerValue,
 };
 #[allow(deprecated)] // LLVM 23 将旧分支判定 C API 标记为 deprecated，但 21/22 仍需使用。
 use llvm_pass::llvm_sys::core::LLVMIsABranchInst;
@@ -34,7 +34,7 @@ use llvm_pass::llvm_sys::{LLVMOpcode, LLVMTailCallKind};
 use llvm_pass::{BasicBlockExt, InstructionExt, ModulePass, ModuleRef, PreservedAnalyses};
 
 use crate::utils::conf::CONFIG;
-use crate::utils::conf::control_flow_flattening::ControlFlowFlatteningConfig;
+use crate::utils::conf::control_flow_flattening::{CffDispatch, ControlFlowFlatteningConfig};
 use crate::utils::conf::target_func::{FuncSymbol, PassRule, TargetDecision};
 use crate::utils::ir_utils::{CffRngFamily, LinkOptions, cff_helper_ir, link_ir_to_module};
 use crate::*;
@@ -45,8 +45,6 @@ const RULE_NAME: &str = "control_flow_flattening";
 /// 目标函数入口栈上 PRNG 状态槽大小与对齐（覆盖全部 helper 的 `CffState`）。
 const STATE_SLOT_SIZE: u32 = 256;
 const STATE_SLOT_ALIGN: u32 = 16;
-/// 与旧 PCG32 编码器一致的块数门槛，低于该值不启用 Cwg64。
-const CWG_MIN_BLOCKS: usize = 15;
 
 #[derive(Clone, Copy)]
 struct HelperFns<'ctx> {
@@ -62,32 +60,21 @@ struct PlannedFunction {
     blocks: usize,
 }
 
-/// 选择 PRNG 生成器族：Cwg64 仅在块数达到门槛时可用；总权重为 0 时均匀兜底。
-fn select_family(cfg: &ControlFlowFlatteningConfig, blocks: usize) -> CffRngFamily {
-    let mut available: Vec<(CffRngFamily, u32)> = Vec::with_capacity(3);
-    for family in CffRngFamily::ALL {
-        let weight = match family {
-            CffRngFamily::SplitMix64 => cfg.splitmix64_weight,
-            CffRngFamily::Xoshiro => cfg.xoshiro_weight,
-            CffRngFamily::Cwg if blocks >= CWG_MIN_BLOCKS => cfg.cwg_weight,
-            CffRngFamily::Cwg => continue,
-        };
-        available.push((family, weight));
+/// 按配置直接选择 PRNG 调度器（不再按权重随机抽取）。
+fn select_family(cfg: &ControlFlowFlatteningConfig) -> CffRngFamily {
+    match cfg.dispatch {
+        CffDispatch::SplitMix64 => CffRngFamily::SplitMix64,
+        CffDispatch::Xoshiro => CffRngFamily::Xoshiro,
+        CffDispatch::Cwg => CffRngFamily::Cwg,
     }
-    let total: u32 = available.iter().map(|(_, w)| *w).sum();
-    if total == 0 {
-        return available[random_range(0..available.len())].0;
+}
+
+/// 按原函数基本块数百分比计算诱饵 case 数量（向上取整）。
+fn decoy_case_count(blocks: usize, pct: u8) -> usize {
+    if pct == 0 {
+        return 0;
     }
-    let mut roll = random_range(0..total);
-    for (family, weight) in &available {
-        if roll < *weight {
-            return *family;
-        }
-        roll -= *weight;
-    }
-    available
-        .last()
-        .map_or(CffRngFamily::SplitMix64, |(f, _)| *f)
+    blocks.saturating_mul(usize::from(pct)).div_ceil(100)
 }
 
 /// 指令结果是否在 `bb` 外部或 PHI 节点中被使用。
@@ -110,7 +97,13 @@ fn value_escapes(inst: InstructionValue<'_>, bb: BasicBlock<'_>) -> bool {
     false
 }
 
-/// 将所有静态 alloca 提升到入口块头部，避免后续被留在状态机分歧块中。
+/// 将 entry 块内的静态 alloca 归位到入口块头部。
+///
+/// 注意：LLVM `AllocaInst::isStaticAlloca()` 本身只对 entry 块内的常量大小
+/// alloca 返回 true，因此这里不会（也无法）把其他基本块中的 alloca 提升进
+/// entry；含非 entry 块 alloca 的函数已在 `should_skip_shape` 阶段整函数跳过，
+/// 避免后续 `fix_stack` 把 alloca 结果降级为栈槽时破坏 `llvm.lifetime` /
+/// `gcroot` / `stackprotector` 等要求直接操作 alloca 的结构约束。
 fn hoist_static_allocas(func: FunctionValue<'_>) {
     let Some(entry) = func.get_first_basic_block() else {
         return;
@@ -136,17 +129,31 @@ fn hoist_static_allocas(func: FunctionValue<'_>) {
     }
 }
 
+/// 将降级栈槽的全部 load/store 标记为 volatile，避免后续 SROA/mem2reg 把
+/// 栈槽重新提升为 SSA（会使分发器静态路径出现未初始化读 / `undef` PHI）。
+fn mark_slot_accesses_volatile(slot: PointerValue<'_>) {
+    let mut use_ref = unsafe { LLVMGetFirstUse(slot.as_value_ref()) };
+    while !use_ref.is_null() {
+        let user = unsafe { LLVMGetUser(use_ref) };
+        let inst = unsafe { LLVMIsAInstruction(user) };
+        if !inst.is_null() {
+            let opcode = unsafe { LLVMGetInstructionOpcode(inst) };
+            if matches!(opcode, LLVMOpcode::LLVMLoad | LLVMOpcode::LLVMStore) {
+                // SAFETY: user 已确认为 load/store 指令。
+                unsafe { LLVMSetVolatile(inst, 1) };
+            }
+        }
+        use_ref = unsafe { LLVMGetNextUse(use_ref) };
+    }
+}
+
 /// 把 PHI 与跨块使用的指令降级到栈槽，直到函数内部不再存在跨块 SSA 依赖。
 fn fix_stack(func: FunctionValue<'_>, max_iters: usize) -> bool {
     let Some(entry) = func.get_first_basic_block() else {
         return false;
     };
-    let mut iters = 0usize;
+    let mut rounds = 0usize;
     loop {
-        iters += 1;
-        if iters > max_iters {
-            return false;
-        }
         let mut phis = Vec::new();
         let mut regs = Vec::new();
         for bb in func.get_basic_blocks() {
@@ -161,17 +168,47 @@ fn fix_stack(func: FunctionValue<'_>, max_iters: usize) -> bool {
                 }
             }
         }
+
+        // 无使用者的 PHI 会被 LLVM DemotePHIToStack 直接删除并返回空指针，
+        // 这里先迭代清理（可能级联使其他 PHI/指令变为无使用者），避免
+        // wrapper 断言失败，同时避免残留 PHI 在 CFG 改写后与新的前驱不匹配。
+        loop {
+            let mut alive = Vec::with_capacity(phis.len());
+            let mut erased_any = false;
+            for phi in phis {
+                if unsafe { LLVMGetFirstUse(phi.as_value_ref()) }.is_null() {
+                    phi.erase_from_basic_block();
+                    erased_any = true;
+                } else {
+                    alive.push(phi);
+                }
+            }
+            phis = alive;
+            if !erased_any {
+                break;
+            }
+        }
+        regs.retain(|inst| !unsafe { LLVMGetFirstUse(inst.as_value_ref()) }.is_null());
+
         if regs.is_empty() && phis.is_empty() {
             return true;
         }
+        if rounds >= max_iters {
+            return false;
+        }
+        rounds += 1;
         let insert_pt = entry.first_insertion_pt();
         for inst in regs {
-            // SAFETY: inst 来自存活基本块的非终结指令；insert_pt 属于入口块或为空。
-            let _ = unsafe { inst.demote_reg_to_stack(false, insert_pt) };
+            // SAFETY: inst 来自存活基本块的非终结指令且仍有使用者；
+            // insert_pt 属于入口块或为空。
+            if let Some(slot) = unsafe { inst.demote_reg_to_stack(true, insert_pt) } {
+                mark_slot_accesses_volatile(slot);
+            }
         }
         for phi in phis {
-            // SAFETY: phi 已由 opcode 确认是 PHINode。
-            let _ = unsafe { phi.demote_phi_to_stack(insert_pt) };
+            // SAFETY: phi 已由 opcode 确认是 PHINode 且仍有使用者。
+            let slot = unsafe { phi.demote_phi_to_stack(insert_pt) };
+            mark_slot_accesses_volatile(slot);
         }
     }
 }
@@ -180,6 +217,28 @@ fn function_has_enum_attribute(func: FunctionValue<'_>, name: &str) -> bool {
     let kind = Attribute::get_named_enum_kind_id(name);
     func.get_enum_attribute(AttributeLoc::Function, kind)
         .is_some()
+}
+
+/// 若指令是直接调用，返回被调函数名。
+fn called_function_name(inst: InstructionValue<'_>) -> Option<String> {
+    let call = CallSiteValue::try_from(inst).ok()?;
+    let callee = call.get_called_fn_value()?;
+    Some(callee.get_name().to_string_lossy().into_owned())
+}
+
+/// 调用点或其直接被调函数是否声明了 `returns_twice`。
+fn call_is_returns_twice(inst: InstructionValue<'_>) -> bool {
+    let Ok(call) = CallSiteValue::try_from(inst) else {
+        return false;
+    };
+    let kind = Attribute::get_named_enum_kind_id("returns_twice");
+    call.get_enum_attribute(AttributeLoc::Function, kind)
+        .is_some()
+        || call.get_called_fn_value().is_some_and(|callee| {
+            callee
+                .get_enum_attribute(AttributeLoc::Function, kind)
+                .is_some()
+        })
 }
 
 /// 终结符/指令形态门控：不满足平坦化前提的整函数跳过。
@@ -210,6 +269,10 @@ fn should_skip_shape(
         );
         return true;
     }
+    if function_has_enum_attribute(func, "presplitcoroutine") {
+        pdebug!(tag, module, "函数 {} 跳过: 含 presplitcoroutine 属性", name);
+        return true;
+    }
     let block_count = func.count_basic_blocks() as usize;
     if block_count < 2 {
         pdebug!(
@@ -220,21 +283,49 @@ fn should_skip_shape(
         );
         return true;
     }
-    if block_count > cfg.max_flatten_blocks {
+    if block_count > cfg.skip_total_blocks {
         pdebug!(
             tag,
             module,
             "函数 {} 跳过: 基本块数 {} 超过平坦化上限 {}",
             name,
             block_count,
-            cfg.max_flatten_blocks
+            cfg.skip_total_blocks
         );
         return true;
     }
+    let entry_block = func.get_first_basic_block();
 
     for bb in func.get_basic_blocks() {
+        let is_entry = Some(bb) == entry_block;
         for inst in bb.get_instructions() {
             let opcode = unsafe { LLVMGetInstructionOpcode(inst.as_value_ref()) };
+            if opcode == LLVMOpcode::LLVMAlloca {
+                // entry 内的动态大小 / inalloca 等非静态 alloca 会在 split 时被移出
+                // entry，且 fix_stack 无法保证其跨块使用的支配关系。
+                if is_entry && !inst.is_static_alloca() {
+                    pdebug!(
+                        tag,
+                        module,
+                        "函数 {} 跳过: 入口块含非静态 alloca（动态大小/inalloca 等）",
+                        name
+                    );
+                    return true;
+                }
+                // 非 entry 块 alloca 无法安全提升，且 fix_stack 会将其指针结果
+                // 降级为栈槽，导致 llvm.lifetime / gcroot / stackprotector 等
+                // 要求操作数直接指向 alloca 的结构约束被破坏。
+                if !is_entry {
+                    pdebug!(
+                        tag,
+                        module,
+                        "函数 {} 跳过: 非 entry 块 {} 含 alloca",
+                        name,
+                        bb.get_name().to_string_lossy()
+                    );
+                    return true;
+                }
+            }
             if inst.is_token_type()
                 || matches!(
                     opcode,
@@ -258,6 +349,27 @@ fn should_skip_shape(
                 pdebug!(tag, module, "函数 {} 跳过: 含 musttail 调用", name);
                 return true;
             }
+            if opcode == LLVMOpcode::LLVMCall {
+                if call_is_returns_twice(inst) {
+                    pdebug!(tag, module, "函数 {} 跳过: 含 returns_twice 调用点", name);
+                    return true;
+                }
+                if let Some(callee_name) = called_function_name(inst)
+                    && (callee_name.starts_with("llvm.localescape")
+                        || callee_name.starts_with("llvm.localrecover")
+                        || callee_name.starts_with("llvm.coro.")
+                        || callee_name.starts_with("llvm.eh.sjlj."))
+                {
+                    pdebug!(
+                        tag,
+                        module,
+                        "函数 {} 跳过: 含入口/协程敏感 intrinsic {}",
+                        name,
+                        callee_name
+                    );
+                    return true;
+                }
+            }
             if matches!(
                 opcode,
                 LLVMOpcode::LLVMInvoke
@@ -280,22 +392,57 @@ fn should_skip_shape(
         }
 
         let Some(term) = bb.get_terminator() else {
-            continue;
+            pdebug!(
+                tag,
+                module,
+                "函数 {} 跳过: 基本块 {} 缺少终结指令",
+                name,
+                bb.get_name().to_string_lossy()
+            );
+            return true;
         };
         if !unsafe { LLVMIsASwitchInst(term.as_value_ref()) }.is_null() {
             let cases = term.switch_num_cases() as usize;
-            if cases > cfg.max_native_switch_cases {
+            if cfg.max_native_switch_cases == 0 || cases > cfg.max_native_switch_cases {
                 pdebug!(
                     tag,
                     module,
-                    "函数 {} 跳过: 原生 switch case 数 {} 超过上限 {}",
+                    "函数 {} 跳过: 原生 switch case 数 {} 超过上限 {}（0 表示禁止 switch）",
                     name,
                     cases,
                     cfg.max_native_switch_cases
                 );
                 return true;
             }
-        } else if !is_branch_inst(term) && term.num_successors() > 0 {
+            if extract_condition(term).is_none()
+                || term.switch_default_dest().is_none()
+                || (0..term.switch_num_cases()).any(|idx| term.switch_get_case(idx).is_none())
+            {
+                pdebug!(
+                    tag,
+                    module,
+                    "函数 {} 跳过: 基本块 {} 的 switch 形态无法安全改写",
+                    name,
+                    bb.get_name().to_string_lossy()
+                );
+                return true;
+            }
+        } else if is_branch_inst(term) {
+            let num_succ = term.num_successors();
+            let invalid_branch = !matches!(num_succ, 1 | 2)
+                || (0..num_succ).any(|idx| term.get_successor(idx).is_none())
+                || (num_succ == 2 && extract_condition(term).is_none());
+            if invalid_branch {
+                pdebug!(
+                    tag,
+                    module,
+                    "函数 {} 跳过: 基本块 {} 的分支形态无法安全改写",
+                    name,
+                    bb.get_name().to_string_lossy()
+                );
+                return true;
+            }
+        } else if term.num_successors() > 0 {
             pdebug!(
                 tag,
                 module,
@@ -407,7 +554,7 @@ fn flatten_function<'ctx>(
     ctx: ContextRef<'ctx>,
     func: FunctionValue<'ctx>,
     cfg: &ControlFlowFlatteningConfig,
-    family: CffRngFamily,
+    blocks: usize,
     helpers: HelperFns<'ctx>,
 ) -> (bool, bool) {
     let func_name = func.get_name().to_string_lossy().into_owned();
@@ -415,6 +562,43 @@ fn flatten_function<'ctx>(
     let i64_ty = ctx.i64_type();
 
     let suffix = format!("_{:016x}", random::<u64>());
+
+    let Some(entry) = func.get_first_basic_block() else {
+        return (false, false);
+    };
+    if entry.first_non_phi_or_dbg_or_alloca().is_none() {
+        pdebug!(
+            tag,
+            module,
+            "函数 {} 跳过: 入口块没有可切分的非 alloca 指令",
+            func_name
+        );
+        return (false, false);
+    }
+    // 在产生任何改写前先确认没有指向 entry 的后继，避免切分后才失败留下半改写函数。
+    for bb in func.get_basic_blocks() {
+        let Some(term) = bb.get_terminator() else {
+            pdebug!(
+                tag,
+                module,
+                "函数 {} 跳过: 基本块 {} 缺少终结指令",
+                func_name,
+                bb.get_name().to_string_lossy()
+            );
+            return (false, false);
+        };
+        for idx in 0..term.num_successors() {
+            if term.get_successor(idx) == Some(entry) {
+                pdebug!(
+                    tag,
+                    module,
+                    "函数 {} 跳过: 基本块存在指向入口块的后继",
+                    func_name
+                );
+                return (false, false);
+            }
+        }
+    }
 
     hoist_static_allocas(func);
     if !fix_stack(func, cfg.max_fix_stack_iters) {
@@ -429,9 +613,6 @@ fn flatten_function<'ctx>(
     }
     hoist_static_allocas(func);
 
-    let Some(entry) = func.get_first_basic_block() else {
-        return (true, false);
-    };
     let Some(split_pt) = entry.first_non_phi_or_dbg_or_alloca() else {
         return (true, false);
     };
@@ -450,28 +631,6 @@ fn flatten_function<'ctx>(
             func_name
         );
         return (true, false);
-    }
-
-    let orig_set = orig_bb.clone();
-    for &bb in &orig_bb {
-        let Some(term) = bb.get_terminator() else {
-            continue;
-        };
-        let num_succ = term.num_successors();
-        for idx in 0..num_succ {
-            let Some(succ) = term.get_successor(idx) else {
-                continue;
-            };
-            if !orig_set.contains(&succ) {
-                pdebug!(
-                    tag,
-                    module,
-                    "函数 {} 跳过: 基本块存在指向入口/外部块的后继",
-                    func_name
-                );
-                return (true, false);
-            }
-        }
     }
 
     // Fisher-Yates 打乱原基本块顺序，供状态机布局与 case 值分配使用。
@@ -535,13 +694,11 @@ fn flatten_function<'ctx>(
         .expect("build cff switch cond");
     let mut orig_cases: Vec<(IntValue<'ctx>, BasicBlock<'ctx>)> = Vec::with_capacity(orig_bb.len());
     for &bb in &orig_bb {
-        let Some(case_val) = case_map
+        let case_val = case_map
             .iter()
             .find(|(candidate, _)| *candidate == bb)
             .map(|(_, value)| *value)
-        else {
-            continue;
-        };
+            .expect("orig block must have a case value");
         orig_cases.push((case_val, bb));
     }
     let switch_inst = builder
@@ -556,11 +713,7 @@ fn flatten_function<'ctx>(
     }
 
     // 诱饵 case：所有诱饵值指向同一个 trap 块，trap 用 peek 预置 entryCase 的密文。
-    let extra_decoy = match family {
-        CffRngFamily::SplitMix64 => random_range(0..4usize),
-        CffRngFamily::Xoshiro | CffRngFamily::Cwg => random_range(0..3usize),
-    };
-    let decoy_count = cfg.decoy_cases.saturating_add(extra_decoy);
+    let decoy_count = decoy_case_count(blocks, cfg.decoy_cases_pct);
     if decoy_count > 0 {
         let trap = ctx.append_basic_block(func, &format!("cff.decoyTrap{suffix}"));
         let _ = trap.move_before(loop_end);
@@ -587,46 +740,79 @@ fn flatten_function<'ctx>(
     // 改写每个原基本块的终结指令为“写入下一状态密文 + 跳回 loopEnd”。
     for &bb in &orig_bb {
         let Some(term) = bb.get_terminator() else {
-            continue;
+            pwarn!(
+                tag,
+                module,
+                "函数 {} 的基本块 {} 缺少终结指令，中止平坦化",
+                func_name,
+                bb.get_name().to_string_lossy()
+            );
+            return (true, false);
         };
         let is_switch = !unsafe { LLVMIsASwitchInst(term.as_value_ref()) }.is_null();
         let is_branch = is_branch_inst(term);
-        if is_switch {
+        let next_case: IntValue<'ctx> = if is_switch {
             let Some(cond) = extract_condition(term) else {
                 pwarn!(
                     tag,
                     module,
-                    "函数 {} 的 switch 缺少条件操作数，跳过该块",
+                    "函数 {} 的 switch 缺少条件操作数，中止平坦化",
                     func_name
                 );
-                continue;
+                return (true, false);
             };
             let Some(default_dest) = term.switch_default_dest() else {
-                continue;
+                pwarn!(
+                    tag,
+                    module,
+                    "函数 {} 的 switch 缺少默认目标，中止平坦化",
+                    func_name
+                );
+                return (true, false);
             };
-            let Some(mut next_case) = case_map
+            let Some(default_case) = case_map
                 .iter()
                 .find(|(candidate, _)| *candidate == default_dest)
                 .map(|(_, value)| *value)
             else {
-                continue;
+                pwarn!(
+                    tag,
+                    module,
+                    "函数 {} 的 switch 默认目标不在可平坦化集合中，中止平坦化",
+                    func_name
+                );
+                return (true, false);
             };
-            let mut cases = Vec::with_capacity(term.switch_num_cases() as usize);
+            let mut resolved = Vec::with_capacity(term.switch_num_cases() as usize);
             for idx in 0..term.switch_num_cases() {
-                if let Some(pair) = term.switch_get_case(idx) {
-                    cases.push(pair);
-                }
-            }
-            term.erase_from_basic_block();
-            builder.position_at_end(bb);
-            for (case_val, dest) in cases {
+                let Some((case_val, dest)) = term.switch_get_case(idx) else {
+                    pwarn!(
+                        tag,
+                        module,
+                        "函数 {} 的 switch case 读取失败，中止平坦化",
+                        func_name
+                    );
+                    return (true, false);
+                };
                 let Some(dest_case) = case_map
                     .iter()
                     .find(|(candidate, _)| *candidate == dest)
                     .map(|(_, value)| *value)
                 else {
-                    continue;
+                    pwarn!(
+                        tag,
+                        module,
+                        "函数 {} 的 switch case 目标不在可平坦化集合中，中止平坦化",
+                        func_name
+                    );
+                    return (true, false);
                 };
+                resolved.push((case_val, dest_case));
+            }
+            term.erase_from_basic_block();
+            builder.position_at_end(bb);
+            let mut next_case = default_case;
+            for (case_val, dest_case) in resolved {
                 let cmp = builder
                     .build_int_compare(
                         llvm_pass::inkwell::IntPredicate::EQ,
@@ -641,39 +827,55 @@ fn flatten_function<'ctx>(
                     .into_int_value();
                 next_case = selected;
             }
-            let next_key = build_helper_call(&builder, helpers.peek, state_ptr, "cff.nextKey");
-            let next_cipher = builder
-                .build_xor(next_case, next_key, &format!("cff.nextCipher{suffix}"))
-                .expect("build cff next cipher");
-            store_switch_state(&builder, sw_ptr, next_cipher);
-            let _ = builder.build_unconditional_branch(loop_end);
+            next_case
         } else if is_branch {
             let num_succ = term.num_successors();
-            if num_succ == 0 {
-                continue;
-            }
-            let next_case = if num_succ == 1 {
+            if num_succ == 1 {
                 let Some(succ) = term.get_successor(0) else {
-                    continue;
+                    pwarn!(
+                        tag,
+                        module,
+                        "函数 {} 的无条件分支缺少后继，中止平坦化",
+                        func_name
+                    );
+                    return (true, false);
                 };
                 let Some(case_val) = case_map
                     .iter()
                     .find(|(candidate, _)| *candidate == succ)
                     .map(|(_, value)| *value)
                 else {
-                    continue;
+                    pwarn!(
+                        tag,
+                        module,
+                        "函数 {} 的分支目标不在可平坦化集合中，中止平坦化",
+                        func_name
+                    );
+                    return (true, false);
                 };
                 term.erase_from_basic_block();
                 builder.position_at_end(bb);
                 case_val
-            } else {
+            } else if num_succ == 2 {
                 let Some(cond) = extract_condition(term) else {
-                    continue;
+                    pwarn!(
+                        tag,
+                        module,
+                        "函数 {} 的条件分支缺少条件操作数，中止平坦化",
+                        func_name
+                    );
+                    return (true, false);
                 };
                 let (Some(succ_true), Some(succ_false)) =
                     (term.get_successor(0), term.get_successor(1))
                 else {
-                    continue;
+                    pwarn!(
+                        tag,
+                        module,
+                        "函数 {} 的条件分支缺少后继，中止平坦化",
+                        func_name
+                    );
+                    return (true, false);
                 };
                 let (Some(case_true), Some(case_false)) = (
                     case_map
@@ -685,7 +887,13 @@ fn flatten_function<'ctx>(
                         .find(|(candidate, _)| *candidate == succ_false)
                         .map(|(_, value)| *value),
                 ) else {
-                    continue;
+                    pwarn!(
+                        tag,
+                        module,
+                        "函数 {} 的条件分支目标不在可平坦化集合中，中止平坦化",
+                        func_name
+                    );
+                    return (true, false);
                 };
                 term.erase_from_basic_block();
                 builder.position_at_end(bb);
@@ -698,22 +906,33 @@ fn flatten_function<'ctx>(
                     )
                     .expect("build cff branch select")
                     .into_int_value()
-            };
-            let next_key = build_helper_call(&builder, helpers.peek, state_ptr, "cff.nextKey");
-            let next_cipher = builder
-                .build_xor(next_case, next_key, &format!("cff.nextCipher{suffix}"))
-                .expect("build cff next cipher");
-            store_switch_state(&builder, sw_ptr, next_cipher);
-            let _ = builder.build_unconditional_branch(loop_end);
+            } else {
+                pwarn!(
+                    tag,
+                    module,
+                    "函数 {} 的分支后继数量异常，中止平坦化",
+                    func_name
+                );
+                return (true, false);
+            }
         } else if term.num_successors() > 0 {
             pwarn!(
                 tag,
                 module,
-                "函数 {} 存在未知带后继终结指令，保留原块 {}",
-                func_name,
-                bb.get_name().to_string_lossy()
+                "函数 {} 存在未知带后继终结指令，中止平坦化",
+                func_name
             );
-        }
+            return (true, false);
+        } else {
+            // ret / unreachable 等无后继终结符保持原样。
+            continue;
+        };
+        let next_key = build_helper_call(&builder, helpers.peek, state_ptr, "cff.nextKey");
+        let next_cipher = builder
+            .build_xor(next_case, next_key, &format!("cff.nextCipher{suffix}"))
+            .expect("build cff next cipher");
+        store_switch_state(&builder, sw_ptr, next_cipher);
+        let _ = builder.build_unconditional_branch(loop_end);
     }
 
     (true, true)
@@ -781,7 +1000,7 @@ impl ModulePass for ControlFlowFlatteningPass {
                 continue;
             }
             let blocks = func.count_basic_blocks() as usize;
-            let family = select_family(&effective_cfg, blocks);
+            let family = select_family(&effective_cfg);
             planned.push(PlannedFunction {
                 func_name,
                 family,
@@ -805,11 +1024,25 @@ impl ModulePass for ControlFlowFlatteningPass {
         let mut compiled_ir: Vec<(CffRngFamily, String)> = Vec::new();
         for &family in &needed {
             let symbols = family.symbols();
-            let already_present = inkwell_module.get_function(symbols.init).is_some()
-                && inkwell_module.get_function(symbols.peek).is_some()
-                && inkwell_module.get_function(symbols.consume).is_some();
-            if already_present {
+            let defined_count = [symbols.init, symbols.peek, symbols.consume]
+                .into_iter()
+                .filter(|symbol| {
+                    inkwell_module
+                        .get_function(symbol)
+                        .is_some_and(|func| func.count_basic_blocks() > 0)
+                })
+                .count();
+            if defined_count == 3 {
                 continue;
+            }
+            if defined_count != 0 {
+                pwarn!(
+                    tag,
+                    module,
+                    "模块已存在不完整的 CFF 生成器 {} helper 定义，跳过平坦化以避免符号冲突",
+                    family.display_name()
+                );
+                return PreservedAnalyses::All;
             }
             match cff_helper_ir(family) {
                 Ok(ir) => compiled_ir.push((family, ir)),
@@ -888,7 +1121,7 @@ impl ModulePass for ControlFlowFlatteningPass {
                 inkwell_module.get_context(),
                 func,
                 &planned_fn.cfg,
-                planned_fn.family,
+                planned_fn.blocks,
                 *helpers,
             );
             any_modified |= modified;
@@ -902,6 +1135,8 @@ impl ModulePass for ControlFlowFlatteningPass {
                     planned_fn.blocks,
                     planned_fn.family.display_name()
                 );
+            } else {
+                skipped += 1;
             }
         }
 
@@ -926,26 +1161,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn select_family_respects_zero_weight_and_block_gate() {
-        let mut cfg = ControlFlowFlatteningConfig {
-            splitmix64_weight: 0,
-            xoshiro_weight: 0,
-            cwg_weight: 100,
-            ..Default::default()
-        };
-        for _ in 0..20 {
-            assert_eq!(select_family(&cfg, 15), CffRngFamily::Cwg);
-            assert!(matches!(
-                select_family(&cfg, 14),
-                CffRngFamily::SplitMix64 | CffRngFamily::Xoshiro
-            ));
+    fn select_family_follows_configured_dispatch() {
+        for (dispatch, expected) in [
+            (CffDispatch::SplitMix64, CffRngFamily::SplitMix64),
+            (CffDispatch::Xoshiro, CffRngFamily::Xoshiro),
+            (CffDispatch::Cwg, CffRngFamily::Cwg),
+        ] {
+            let cfg = ControlFlowFlatteningConfig {
+                dispatch,
+                ..Default::default()
+            };
+            assert_eq!(select_family(&cfg), expected);
         }
-        cfg.cwg_weight = 0;
-        for _ in 0..20 {
-            assert!(matches!(
-                select_family(&cfg, 14),
-                CffRngFamily::SplitMix64 | CffRngFamily::Xoshiro
-            ));
-        }
+    }
+
+    #[test]
+    fn decoy_case_count_uses_block_percentage_ceiling() {
+        assert_eq!(decoy_case_count(0, 50), 0);
+        assert_eq!(decoy_case_count(3, 0), 0);
+        assert_eq!(decoy_case_count(1, 1), 1);
+        assert_eq!(decoy_case_count(10, 10), 1);
+        assert_eq!(decoy_case_count(11, 10), 2);
+        assert_eq!(decoy_case_count(4, 50), 2);
+        assert_eq!(decoy_case_count(5, 100), 5);
     }
 }

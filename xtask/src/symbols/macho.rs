@@ -181,7 +181,14 @@ fn add_macho_exports(path: &Path, symbols: &mut BTreeSet<String>) {
         return;
     };
     for export in exports {
-        if let Ok(name) = std::str::from_utf8(export.name()) {
+        let Ok(export) = export else {
+            continue;
+        };
+        let name_or_ordinal = export.name();
+        let Some(raw_name) = name_or_ordinal.name() else {
+            continue;
+        };
+        if let Ok(name) = std::str::from_utf8(raw_name) {
             add_macho_name(symbols, name);
         }
     }

@@ -8,39 +8,38 @@
 [control_flow_flattening]
 enabled = true
 other_pct = 65
-max_flatten_blocks = 100
-max_native_switch_cases = 512
-max_fix_stack_iters = 100
-decoy_cases = 3
-splitmix64_weight = 60
-xoshiro_weight = 75
-cwg_weight = 50
+skip_total_blocks = 4096
+max_native_switch_cases = 2048
+max_fix_stack_iters = 1024
+decoy_cases_pct = 10
+dispatch = "xoshiro"
 ```
 
 | 字段 | 类型 | 默认值 | 说明 |
 |---|---|---:|---|
 | `enabled` | `bool` | `true` | 关闭时输出跳过日志并返回 |
 | `other_pct` | `u8` | `65` | 未命中 `target_func` 规则的函数参与平坦化的概率（`0..=100`，越界截断） |
-| `max_flatten_blocks` | `usize` | `100` | 函数基本块数超过该值时整函数跳过；`0` 修正为 `1` |
-| `max_native_switch_cases` | `usize` | `512` | 原生 switch 的 case 数超过该值时整函数跳过；`0` 表示不允许含 switch 的函数 |
-| `max_fix_stack_iters` | `usize` | `100` | SSA 降级（PHI/跨块值降为栈槽）最大迭代次数；`0` 修正为 `1` |
-| `decoy_cases` | `usize` | `3` | 诱饵 case 基础数量，PRNG 编码器额外叠加 0~3 个随机诱饵；上限 `64` |
-| `splitmix64_weight` | `u32` | `60` | `SplitMix64` 编码器权重（`0..=100`） |
-| `xoshiro_weight` | `u32` | `75` | `Xoshiro256PlusPlus` 编码器权重（`0..=100`） |
-| `cwg_weight` | `u32` | `50` | `Cwg64` 编码器权重（`0..=100`），仅函数基本块数 `>= 15` 时可用 |
+| `skip_total_blocks` | `usize` | `4096` | 函数原始基本块数超过该值时整函数跳过（安全阀）；`0` 表示跳过所有非空函数 |
+| `max_native_switch_cases` | `usize` | `2048` | 原生 switch 的 case 数超过该值时整函数跳过；`0` 表示不允许含 switch 的函数 |
+| `max_fix_stack_iters` | `usize` | `1024` | SSA 降级（PHI/跨块值降为栈槽）最大迭代次数；`0` 修正为 `1` |
+| `decoy_cases_pct` | `u8` | `10` | 诱饵 case 数量占函数原始基本块数的百分比（`0..=100`，越界截断）；诱饵数 `= ceil(blocks * decoy_cases_pct / 100)`，`0` 表示不生成诱饵 |
+| `dispatch` | `"splitmix64"` / `"xoshiro"` / `"cwg"` | `"xoshiro"` | 直接指定使用的 PRNG 调度器：`SplitMix64` / `Xoshiro256PlusPlus` / `Cwg64`；不再按权重随机选择 |
 
-所有编码器权重均为 0 时，在可用编码器族中均匀随机兜底。
 
 ## 门控语义
 
 整函数跳过：
 
 - 只有声明、没有任何基本块的函数；
-- 基本块数小于 2 或超过 `max_flatten_blocks` 的函数；
-- 含 `naked` / `returns_twice` 属性、`_llvm_cff_*` PRNG helper 函数；
+- 基本块数小于 2 或超过 `skip_total_blocks` 的函数；
+- 含 `naked` / `returns_twice` / `presplitcoroutine` 属性、`_llvm_cff_*` PRNG helper 函数；
+- 入口块含非静态 alloca（动态大小、`inalloca` 等）的函数；这类 alloca 在切分入口块时会被移出入口块，无法保证跨块支配关系；
+- 任意非 entry 块含 alloca 的函数；这类 alloca 无法安全提升，若被 `fixStack` 降级为栈槽会破坏 `llvm.lifetime` / `llvm.gcroot` / `llvm.stackprotector` 等要求操作数直接指向 alloca 的结构约束；
 - 含 token 型指令（`catchpad` / `cleanuppad` 等）、`landingpad` 或 `musttail` 调用的函数；
+- 含 `returns_twice` 调用点（如 `setjmp` / `llvm.eh.sjlj.*`）或 `llvm.localescape` / `llvm.localrecover` / `llvm.coro.*` 等入口块/协程敏感 intrinsic 的函数；
 - 含 `invoke` / `catchswitch` / `cleanupret` / `catchret` / `resume` / `indirectbr` / `callbr` 或未知带后继终结指令的函数；
-- 原生 switch case 数超过 `max_native_switch_cases` 的函数；
+- 含原生 switch 且其 case 数超过 `max_native_switch_cases` 的函数（`0` 表示禁止任何 switch，包括无 case 的 switch）；
+- 缺少终结指令或终结符形态（switch 条件/默认目标/case、分支后继/条件）无法安全改写的函数；
 - `target_func` 命中 `exclude = true` 规则，或命中仅指定给其他 Pass 的规则；
 - 未命中 `target_func` 规则且未通过 `other_pct` 抽样的函数。
 
@@ -50,18 +49,16 @@ cwg_weight = 50
 - 显式包含：强制启用并绕过 `other_pct`；
 - `exclude = true`：跳过匹配函数；
 - 未命中规则（`Abstain`）：按 `other_pct` 抽样；
-- 规则内可覆盖 `max_flatten_blocks`、`max_native_switch_cases`、`max_fix_stack_iters`、`decoy_cases`、`splitmix64_weight`、`xoshiro_weight`、`cwg_weight`；`enabled` 与 `other_pct` 只能放在全局 `[control_flow_flattening]`。
+- 规则内可覆盖 `skip_total_blocks`、`max_native_switch_cases`、`max_fix_stack_iters`、`decoy_cases_pct`、`dispatch`；`enabled` 与 `other_pct` 只能放在全局 `[control_flow_flattening]`。
 
 ```toml
 [[target_func.rules]]
 func = "hot_function"
 passes = {
     control_flow_flattening = {
-        max_flatten_blocks = 64,
-        decoy_cases = 4,
-        xoshiro_weight = 100,
-        splitmix64_weight = 0,
-        cwg_weight = 0,
+        skip_total_blocks = 64,
+        decoy_cases_pct = 25,
+        dispatch = "cwg",
     },
 }
 ```
@@ -73,28 +70,30 @@ passes = {
 func = "hot_function"
 
 [target_func.rules.passes.control_flow_flattening]
-max_flatten_blocks = 64
-xoshiro_weight = 100
+skip_total_blocks = 64
+dispatch = "splitmix64"
 ```
 
 ## 状态机与 PRNG helper
 
-- 先把 PHI 与跨块 SSA 值降级为入口块栈槽（`fixStack`），并将静态 alloca 提升到入口块头部；
+- 先把 PHI（含无使用者 PHI 的清理）与跨块 SSA 值降级为入口块栈槽（`fixStack`），并将 entry 内的静态 alloca 归位到入口块头部；含非 entry 块 alloca 的函数已在门控阶段跳过，因此 `fixStack` 不会降级这类 alloca 指针；降级栈槽的访问均使用 volatile，避免后续 SROA/mem2reg 将其重新提升为 SSA；
 - 在入口块分配不透明 PRNG 状态槽（`256 B`、`align 16`）与 switch 密文槽，初始化时生成初始状态与首轮密文；
 - 原基本块随机排序并分配非 0 且互异的 case 值，switch 默认目标为 `cff.loopEnd`；
-- 每个原基本块末尾将下一 case 值编码写回密文槽并跳回循环；原生 switch 改写为 `icmp/select` 链；
-- 编码器族的 `init` / `peek` / `consume` helper 由 `rs2ir` 编译 `lib-unknown-rand` 源码生成并内部化链接进当前模块：
-  - `SplitMix64` → `rngs::splitmix64::SplitMix64`；
-  - `Xoshiro256PlusPlus` → `rngs::xoshiro::Xoshiro256PlusPlus`；
-  - `Cwg64` → `rngs::cwg::Cwg64`。
+- 每个原基本块末尾将下一 case 值编码写回密文槽并跳回循环（`ret` / `unreachable` 等无后继终结块保持原终结符不变）；原生 switch 改写为 `icmp/select` 链；
+- `dispatch` 指定使用的 PRNG 调度器，其 `init` / `peek` / `consume` helper 由 `rs2ir` 编译 `lib-unknown-rand` 源码生成并内部化链接进当前模块：
+  - `dispatch = "splitmix64"` → `rngs::splitmix64::SplitMix64`；
+  - `dispatch = "xoshiro"` → `rngs::xoshiro::Xoshiro256PlusPlus`；
+  - `dispatch = "cwg"` → `rngs::cwg::Cwg64`（不再保留基本块数 `>= 15` 门槛）。
 - `peek` 生成并缓存下一个 key（不消费 pending），`consume` 取回 pending 并清空；该协议保证 `encodeNext` 与下一轮 `loopEntry` 解码使用同一个 key。
 - PRNG 状态位于被处理函数的栈上而非全局静态，重复递归调用、多线程并发调用与异步状态机交错时互不影响；仅当当前模块确实需要平坦化函数时才按需编译并链接对应族的 helper IR。
 
 ## 限制与注意事项
 
-- 本 Pass 依赖 `rs2ir` 编译 helper 桩，需要与当前工具链匹配的 Rust 工具链与 `rust-src`；测试配置中需提供 `[rust_toolchain] toolchain = "__TEST_TOOLCHAIN__"`；
+- 本 Pass 依赖 `rs2ir` 编译 helper 桩，需要与当前工具链匹配的 Rust 工具链（触发 `-Z build-std` 回退时还需 `rust-src`）；测试配置中需提供 `[rust_toolchain] toolchain = "__TEST_TOOLCHAIN__"`；
 - 旧 `CFO_*` 环境变量不再读取，旧 `__OLLVM_PASS_OBFUSCATE_FORCE__` 内联汇编强制标记也不再识别，请迁移到 `[control_flow_flattening]` 配置段与显式 `target_func` 规则；
-- 不迁移旧 XorDelta 编码器；旧 PCG32 编码器由 `Cwg64` 取代并保留 `>= 15` 基本块的门槛；
+- 不迁移旧 XorDelta 编码器；旧 PCG32 编码器由 `Cwg64` 取代，不再设置基本块数门槛，由 `dispatch` 直接指定；
 - 每次函数调用都会执行一次 helper init（`from_seed` 开销随生成器族不同），热路径极高频调用的小函数应结合 `target_func` 排除或选择轻量生成器；
-- 函数平坦化会显著增加基本块数量与编译时间，建议通过 `max_flatten_blocks`、`decoy_cases` 与 `other_pct` 控制规模；
+- 每个被平坦化函数固定增加 `256 B`（align 16）PRNG 状态槽以及若干 SSA 降级栈槽；深递归、中断/受限栈环境需评估栈帧膨胀风险；
+- 函数平坦化会显著增加基本块数量与编译时间，建议通过 `skip_total_blocks`、`decoy_cases_pct` 与 `other_pct` 控制规模；原生 switch 会按 case 数线性展开为 `icmp/select` 链，请关注 `max_native_switch_cases` 对指令数的影响；
+- 若模块中已存在本次需要使用的生成器族对应的部分 `_llvm_cff_*` helper 定义（不完整符号集），Pass 会跳过平坦化以避免符号冲突；未使用的生成器族存在不完整定义不影响本次平坦化；完整 helper 定义会被复用，仅有声明时会重新链接 helper 定义覆盖声明；
 - 改写涉及函数控制流图时必须返回 `PreservedAnalyses::None`。

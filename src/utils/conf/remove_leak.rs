@@ -17,10 +17,6 @@ use serde::Deserialize;
 use super::TAG;
 use crate::pwarn;
 
-const fn default_min_len() -> usize {
-    1
-}
-
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct RemoveLeakConfig {
@@ -177,25 +173,35 @@ impl RemoveLeakConfig {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
 pub struct LeakRuleConfig {
     /// 规则名（与内置规则同名可覆盖内置规则）。
-    #[serde(default)]
     pub name: String,
-    #[serde(default = "default_min_len")]
     pub min_len: usize,
     /// 不填则无上限。
-    #[serde(default)]
     pub max_len: Option<usize>,
     /// 非空时需至少包含其中一个子串才进入正则匹配。
-    #[serde(default)]
     pub substrings: Vec<String>,
-    #[serde(default)]
     pub regex: String,
 
     #[serde(skip)]
     compiled_substrings: Vec<Finder<'static>>,
     #[serde(skip)]
     compiled_regex: Option<BytesRegex>,
+}
+
+impl Default for LeakRuleConfig {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            min_len: 1,
+            max_len: None,
+            substrings: Vec::new(),
+            regex: String::new(),
+            compiled_substrings: Vec::new(),
+            compiled_regex: None,
+        }
+    }
 }
 
 impl LeakRuleConfig {

@@ -1,0 +1,212 @@
+// SPDX-License-Identifier: MPL-2.0
+//
+// Copyright (c) 2026 AlbusPhos <owo.zzz@proton.me>
+//
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+// src/utils/conf/control_flow_entanglement.rs
+
+//! `[control_flow_entanglement]` 配置段：将无条件 `br` 改写为不透明谓词守卫的
+//! 条件分支；选函数复用 [`super::target_func::TargetFuncConfig`]，未命中规则时
+//! 由 `other_pct` 决定。
+
+use serde::Deserialize;
+
+use super::TAG;
+use crate::pwarn;
+
+/// 函数原始基本块数超过该值时整函数跳过的默认安全阈值。
+pub(crate) const SKIP_TOTAL_BLOCKS: usize = 4096;
+
+/// 内部固定假块拓扑（rich 档）：每条受守卫边生成的垃圾块数量范围。
+pub(crate) const BOGUS_MIN_BLOCKS: usize = 1;
+pub(crate) const BOGUS_MAX_BLOCKS: usize = 3;
+/// 假块簇追加额外真实出口的概率 (%)。
+pub(crate) const FAKE_MULTI_EXIT_PCT: u8 = 60;
+/// 假块簇生成假回边的概率 (%)。
+pub(crate) const FAKE_BACKEDGE_PCT: u8 = 30;
+/// 假块随机打散插入函数布局。
+pub(crate) const SCATTER_LAYOUT: bool = true;
+
+/// 不透明谓词强度层级（对应 `lib-unknown-opaque` 的 fast/medium/heavy 三层）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PredLevel {
+    #[default]
+    Fast,
+    Medium,
+    Heavy,
+    /// fast:medium:heavy = 4:2:1 加权随机。
+    Mixed,
+}
+
+/// `target_func` 规则中 `control_flow_entanglement` 的专有覆盖配置。
+///
+/// 未设置的字段回退到全局 `[control_flow_entanglement]` 配置；`enabled` 与
+/// `other_pct` 只属于全局 Pass 配置。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ControlFlowEntanglementRuleConfig {
+    pub skip_total_blocks: Option<usize>,
+    pub uncond_pct: Option<u8>,
+    pub pred_level: Option<PredLevel>,
+    pub real_block_pct: Option<u8>,
+    pub cond_br_pct: Option<u8>,
+    pub switch_pct: Option<u8>,
+    pub invoke_pct: Option<u8>,
+    pub twin_pct: Option<u8>,
+}
+
+impl ControlFlowEntanglementRuleConfig {
+    /// 将规则覆盖字段叠加到全局配置上，生成单个函数的有效配置。
+    pub fn resolve(&self, base: &ControlFlowEntanglementConfig) -> ControlFlowEntanglementConfig {
+        let mut cfg = base.clone();
+        if let Some(v) = self.skip_total_blocks {
+            cfg.skip_total_blocks = v;
+        }
+        if let Some(v) = self.uncond_pct {
+            cfg.uncond_pct = v;
+        }
+        if let Some(v) = self.pred_level {
+            cfg.pred_level = v;
+        }
+        if let Some(v) = self.real_block_pct {
+            cfg.real_block_pct = v;
+        }
+        if let Some(v) = self.cond_br_pct {
+            cfg.cond_br_pct = v;
+        }
+        if let Some(v) = self.switch_pct {
+            cfg.switch_pct = v;
+        }
+        if let Some(v) = self.invoke_pct {
+            cfg.invoke_pct = v;
+        }
+        if let Some(v) = self.twin_pct {
+            cfg.twin_pct = v;
+        }
+        cfg
+    }
+
+    pub(super) fn finalize(&mut self, rule_index: usize) {
+        let context =
+            format!("[[target_func.rules]] #{rule_index} passes.control_flow_entanglement");
+        for (name, slot) in [
+            ("uncond_pct", &mut self.uncond_pct),
+            ("real_block_pct", &mut self.real_block_pct),
+            ("cond_br_pct", &mut self.cond_br_pct),
+            ("switch_pct", &mut self.switch_pct),
+            ("invoke_pct", &mut self.invoke_pct),
+            ("twin_pct", &mut self.twin_pct),
+        ] {
+            if let Some(v) = *slot
+                && v > 100
+            {
+                pwarn!(
+                    TAG,
+                    "{} {} = {} 超出上限 100，已截断为 100。",
+                    context,
+                    name,
+                    v
+                );
+                *slot = Some(100);
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ControlFlowEntanglementConfig {
+    pub enabled: bool,
+    /// 未命中 target_func 规则的函数参与纠缠的概率 (0..=100)。
+    pub other_pct: u8,
+    /// 函数原始基本块数超过该值时整函数跳过（安全阀）。
+    pub skip_total_blocks: usize,
+    /// 无条件 `br` 参与纠缠的概率 (0..=100)。
+    pub uncond_pct: u8,
+    pub pred_level: PredLevel,
+    /// 每条受守卫边的假分支使用同函数内真实基本块作为目标的概率 (0..=100)。
+    pub real_block_pct: u8,
+    /// 条件分支 `br i1` 参与纠缠的概率 (0..=100)。
+    pub cond_br_pct: u8,
+    /// `switch` 目标 trampoline 纠缠的概率 (0..=100)。
+    pub switch_pct: u8,
+    /// `invoke` 正常后继边参与纠缠的概率 (0..=100)。
+    pub invoke_pct: u8,
+    /// 无条件边改写为运行期可变语义双胞胎分支的概率 (0..=100)。
+    pub twin_pct: u8,
+}
+
+impl Default for ControlFlowEntanglementConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            other_pct: 65,
+            skip_total_blocks: SKIP_TOTAL_BLOCKS,
+            uncond_pct: 70,
+            pred_level: PredLevel::Fast,
+            real_block_pct: 60,
+            cond_br_pct: 70,
+            switch_pct: 70,
+            invoke_pct: 70,
+            twin_pct: 70,
+        }
+    }
+}
+
+impl ControlFlowEntanglementConfig {
+    pub(super) fn finalize(&mut self) {
+        if !self.enabled {
+            return;
+        }
+        if self.other_pct > 100 {
+            pwarn!(
+                TAG,
+                "[control_flow_entanglement] other_pct = {} 超出上限 100，已截断为 100。",
+                self.other_pct
+            );
+            self.other_pct = 100;
+        }
+        for (name, slot) in [
+            ("uncond_pct", &mut self.uncond_pct),
+            ("real_block_pct", &mut self.real_block_pct),
+            ("cond_br_pct", &mut self.cond_br_pct),
+            ("switch_pct", &mut self.switch_pct),
+            ("invoke_pct", &mut self.invoke_pct),
+            ("twin_pct", &mut self.twin_pct),
+        ] {
+            if *slot > 100 {
+                pwarn!(
+                    TAG,
+                    "[control_flow_entanglement] {} = {} 超出上限 100，已截断为 100。",
+                    name,
+                    *slot
+                );
+                *slot = 100;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_values_stay_stable() {
+        let cfg = ControlFlowEntanglementConfig::default();
+        assert!(cfg.enabled);
+        assert_eq!(cfg.other_pct, 65);
+        assert_eq!(cfg.skip_total_blocks, SKIP_TOTAL_BLOCKS);
+        assert_eq!(cfg.uncond_pct, 70);
+        assert_eq!(cfg.cond_br_pct, 70);
+        assert_eq!(cfg.switch_pct, 70);
+        assert_eq!(cfg.invoke_pct, 70);
+        assert_eq!(cfg.twin_pct, 70);
+        assert_eq!(cfg.real_block_pct, 60);
+        assert_eq!(cfg.pred_level, PredLevel::Fast);
+    }
+}

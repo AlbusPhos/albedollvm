@@ -578,250 +578,77 @@ pub fn run_stress_sample(bin: &Path) {
     print!("{}", String::from_utf8_lossy(&output.stdout));
 }
 
-fn le_u16(bytes: &[u8], off: usize) -> Option<u16> {
-    let raw = bytes.get(off..off.checked_add(2)?)?;
-    Some(u16::from_le_bytes(raw.try_into().ok()?))
-}
-
-fn le_u32(bytes: &[u8], off: usize) -> Option<u32> {
-    let raw = bytes.get(off..off.checked_add(4)?)?;
-    Some(u32::from_le_bytes(raw.try_into().ok()?))
-}
-
-fn le_u64(bytes: &[u8], off: usize) -> Option<u64> {
-    let raw = bytes.get(off..off.checked_add(8)?)?;
-    Some(u64::from_le_bytes(raw.try_into().ok()?))
-}
-
-/// 读取 `off` 处的 NUL 结尾字符串
-fn cstr_at(bytes: &[u8], off: usize) -> Option<String> {
-    let tail = bytes.get(off..)?;
-    let end = tail.iter().position(|&byte| byte == 0)?;
-    Some(String::from_utf8_lossy(&tail[..end]).into_owned())
-}
-
-/// 解析 ELF64（小端）的 `.dynsym`，返回所有 `SHN_UNDEF` 动态符号名
-fn elf_undefined_dynamic_symbols(bytes: &[u8]) -> Option<BTreeSet<String>> {
-    if bytes.len() < 64 || bytes.get(0..4)? != b"\x7fELF" {
-        return None;
-    }
-    // 仅支持 64-bit 小端（ELFCLASS64 = 2, ELFDATA2LSB = 1）
-    if bytes.get(4)? != &2 || bytes.get(5)? != &1 {
-        return None;
-    }
-    let shoff = le_u64(bytes, 0x28)? as usize;
-    let shentsize = le_u16(bytes, 0x3A)? as usize;
-    let shnum = le_u16(bytes, 0x3C)? as usize;
-    if shoff == 0 || shnum == 0 || shentsize < 64 {
-        return None;
-    }
-
-    let mut out = BTreeSet::new();
-    for idx in 0..shnum {
-        let base = shoff.checked_add(idx.checked_mul(shentsize)?)?;
-        // SHT_DYNSYM = 11
-        if le_u32(bytes, base + 4)? != 11 {
-            continue;
-        }
-        let sym_off = le_u64(bytes, base + 24)? as usize;
-        let sym_size = le_u64(bytes, base + 32)? as usize;
-        let str_index = le_u32(bytes, base + 40)? as usize;
-        let sym_entsize = le_u64(bytes, base + 56)? as usize;
-        if sym_entsize < 24 {
-            continue;
-        }
-
-        let str_hdr = shoff.checked_add(str_index.checked_mul(shentsize)?)?;
-        let str_off = le_u64(bytes, str_hdr + 24)? as usize;
-        let str_size = le_u64(bytes, str_hdr + 32)? as usize;
-
-        let count = sym_size / sym_entsize;
-        for sym_idx in 0..count {
-            let sym = sym_off.checked_add(sym_idx.checked_mul(sym_entsize)?)?;
-            let st_name = le_u32(bytes, sym)? as usize;
-            let st_shndx = le_u16(bytes, sym + 6)?;
-            // SHN_UNDEF = 0
-            if st_shndx != 0 || st_name == 0 || st_name >= str_size {
-                continue;
-            }
-            if let Some(name) = cstr_at(bytes, str_off + st_name)
-                && !name.is_empty()
-            {
-                out.insert(name);
-            }
-        }
-    }
-    Some(out)
-}
-
-/// 解析 PE（PE32 / PE32+）的导入目录，返回所有按名导入的符号
-fn pe_imported_symbols(bytes: &[u8]) -> Option<BTreeSet<String>> {
-    if bytes.len() < 0x40 || bytes.get(0..2)? != b"MZ" {
-        return None;
-    }
-    let pe = le_u32(bytes, 0x3C)? as usize;
-    if bytes.get(pe..pe.checked_add(4)?)? != b"PE\0\0" {
-        return None;
-    }
-    let coff = pe + 4;
-    let num_sections = le_u16(bytes, coff + 2)? as usize;
-    let size_opt = le_u16(bytes, coff + 16)? as usize;
-    let opt = coff + 20;
-    let magic = le_u16(bytes, opt)?;
-    let (is_pe64, dir_off) = match magic {
-        0x20b => (true, opt + 112),
-        0x10b => (false, opt + 96),
-        _ => return None,
-    };
-
-    // DataDirectory[1] = Import Table
-    let import_rva = le_u32(bytes, dir_off + 8)? as usize;
-    let import_size = le_u32(bytes, dir_off + 12)? as usize;
-    if import_rva == 0 || import_size == 0 {
-        return Some(BTreeSet::new());
-    }
-
-    // RVA -> 文件偏移映射
-    let sections_off = opt + size_opt;
-    let mut sections: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(num_sections);
-    for idx in 0..num_sections {
-        let sec = sections_off.checked_add(idx.checked_mul(40)?)?;
-        let virtual_size = le_u32(bytes, sec + 8)? as usize;
-        let virtual_addr = le_u32(bytes, sec + 12)? as usize;
-        let raw_size = le_u32(bytes, sec + 16)? as usize;
-        let raw_ptr = le_u32(bytes, sec + 20)? as usize;
-        sections.push((virtual_addr, virtual_size, raw_size, raw_ptr));
-    }
-    // 先按节虚拟范围定位，再要求目标落在该节的原始数据范围内：当
-    // `virtual_size > raw_size` 时，尾部零填充区（如 .bss）在文件中不存在，
-    // 不能按 `raw_ptr + delta` 读取，否则会串到下一节的字节。
-    let rva_to_off = |rva: usize| -> Option<usize> {
-        let (va, _, raw_size, raw_ptr) =
-            sections.iter().find(|(va, virtual_size, raw_size, _)| {
-                let size = (*virtual_size).max(*raw_size);
-                rva >= *va && rva < va.saturating_add(size)
-            })?;
-        let delta = rva - *va;
-        if *raw_ptr == 0 || delta >= *raw_size {
-            return None;
-        }
-        raw_ptr.checked_add(delta)
-    };
-
-    let mut out = BTreeSet::new();
-    let mut desc = rva_to_off(import_rva)?;
-    loop {
-        let orig_first_thunk = le_u32(bytes, desc)? as usize;
-        let name_rva = le_u32(bytes, desc + 12)? as usize;
-        let first_thunk = le_u32(bytes, desc + 16)? as usize;
-        if orig_first_thunk == 0 && name_rva == 0 && first_thunk == 0 {
-            break;
-        }
-
-        let thunk_rva = if orig_first_thunk != 0 {
-            orig_first_thunk
-        } else {
-            first_thunk
-        };
-        if thunk_rva != 0 {
-            let mut thunk = rva_to_off(thunk_rva)?;
-            loop {
-                let entry = if is_pe64 {
-                    le_u64(bytes, thunk)?
-                } else {
-                    le_u32(bytes, thunk)? as u64
-                };
-                if entry == 0 {
-                    break;
-                }
-                let ordinal_flag = if is_pe64 { 1u64 << 63 } else { 1u64 << 31 };
-                if entry & ordinal_flag == 0 {
-                    // 非序号导入：低 31 位才是 IMAGE_IMPORT_BY_NAME 的 RVA。
-                    let name_rva = (entry & 0x7fff_ffff) as usize;
-                    if let Some(by_name) = rva_to_off(name_rva)
-                        // IMAGE_IMPORT_BY_NAME: Hint(u16) + Name
-                        && let Some(name) = cstr_at(bytes, by_name + 2)
-                        && !name.is_empty()
-                    {
-                        out.insert(name);
-                    }
-                }
-                thunk += if is_pe64 { 8 } else { 4 };
-            }
-        }
-        desc += 20;
-    }
-    Some(out)
-}
-
-/// 判断文件是否为 Mach-O（含 fat / universal 二进制）。
-fn is_macho(bytes: &[u8]) -> bool {
-    let Some(magic) = bytes.get(0..4) else {
-        return false;
-    };
-    matches!(
-        magic,
-        [0xfe, 0xed, 0xfa, 0xce]
-            | [0xce, 0xfa, 0xed, 0xfe]
-            | [0xfe, 0xed, 0xfa, 0xcf]
-            | [0xcf, 0xfa, 0xed, 0xfe]
-            | [0xca, 0xfe, 0xba, 0xbe]
-            | [0xbe, 0xba, 0xfe, 0xca]
-            | [0xca, 0xfe, 0xba, 0xbf]
-            | [0xbf, 0xba, 0xfe, 0xca]
-    )
-}
-
-/// 借助外部 `nm` 兜底（主要覆盖 macOS Mach-O）。
-///
-/// `strip_leading_underscore` 用于归一化 Mach-O 的 C 符号前缀（如 `_printf`
-/// → `printf`），使符号断言可与 ELF / PE 共用。
-fn symbols_via_nm(path: &Path, strip_leading_underscore: bool) -> Option<BTreeSet<String>> {
-    // `-gU` 在 BSD / macOS 上只列「已定义」的外部符号，不能作为未定义符号兜底，
-    // 因此仅保留明确表示 undefined-only 的调用形式。
-    for args in [vec!["-D", "--undefined-only"], vec!["-u"]] {
-        let Ok(output) = Command::new("nm").args(&args).arg(path).output() else {
+/// 收集单个 object 文件中的导入符号名；Mach-O 需去掉一个前导 `_` 归一化。
+fn collect_object_imports<'data, O: object::Object<'data>>(
+    file: &O,
+    path: &Path,
+    strip_leading_underscore: bool,
+    out: &mut BTreeSet<String>,
+) {
+    let imports = file
+        .imports()
+        .unwrap_or_else(|err| panic!("解析 {} 的导入符号失败: {err}", path.display()));
+    for import in imports {
+        let import =
+            import.unwrap_or_else(|err| panic!("解析 {} 的导入符号失败: {err}", path.display()));
+        let Some(mut name) = import.name().into_name() else {
             continue;
         };
-        if !output.status.success() {
-            continue;
+        if strip_leading_underscore {
+            name = name.strip_prefix(b"_").unwrap_or(name);
         }
-        let text = String::from_utf8_lossy(&output.stdout);
-        let mut set = BTreeSet::new();
-        for line in text.lines() {
-            let Some(raw_name) = line.split_whitespace().next_back() else {
-                continue;
-            };
-            if raw_name.is_empty() {
-                continue;
-            }
-            let name = if strip_leading_underscore {
-                raw_name.strip_prefix('_').unwrap_or(raw_name)
-            } else {
-                raw_name
-            };
-            set.insert(name.to_owned());
+        if !name.is_empty() {
+            out.insert(String::from_utf8_lossy(name).into_owned());
         }
-        // 成功的 `nm` 调用即使输出为空，也代表「没有未定义符号」。
-        return Some(set);
     }
-    None
 }
 
-/// 读取二进制的未定义动态符号集合（ELF / PE 原生解析，Mach-O 走 `nm` 兜底）
+/// 读取二进制的未定义动态符号集合（ELF / PE / Mach-O，统一通过 `object` 解析）。
 pub fn undefined_dynamic_symbols(path: &Path) -> BTreeSet<String> {
+    use object::read::macho::{FatArch, MachOFatFile32, MachOFatFile64};
+
     let bytes = fs::read(path).unwrap_or_else(|err| panic!("读取 {} 失败: {err}", path.display()));
-    if let Some(set) = elf_undefined_dynamic_symbols(&bytes) {
-        return set;
+    let mut out = BTreeSet::new();
+
+    match object::FileKind::parse(&*bytes) {
+        Ok(object::FileKind::MachOFat32) => {
+            let fat = MachOFatFile32::parse(&*bytes).unwrap_or_else(|err| {
+                panic!("解析 {} 的 Mach-O fat 头失败: {err}", path.display())
+            });
+            for arch in fat.arches() {
+                let data = arch.data(&*bytes).unwrap_or_else(|err| {
+                    panic!("读取 {} 的 Mach-O 架构失败: {err}", path.display())
+                });
+                let file = object::File::parse(data).unwrap_or_else(|err| {
+                    panic!("解析 {} 的 Mach-O 架构失败: {err}", path.display())
+                });
+                collect_object_imports(&file, path, true, &mut out);
+            }
+        }
+        Ok(object::FileKind::MachOFat64) => {
+            let fat = MachOFatFile64::parse(&*bytes).unwrap_or_else(|err| {
+                panic!("解析 {} 的 Mach-O fat 头失败: {err}", path.display())
+            });
+            for arch in fat.arches() {
+                let data = arch.data(&*bytes).unwrap_or_else(|err| {
+                    panic!("读取 {} 的 Mach-O 架构失败: {err}", path.display())
+                });
+                let file = object::File::parse(data).unwrap_or_else(|err| {
+                    panic!("解析 {} 的 Mach-O 架构失败: {err}", path.display())
+                });
+                collect_object_imports(&file, path, true, &mut out);
+            }
+        }
+        kind => {
+            let kind = kind
+                .unwrap_or_else(|err| panic!("无法识别 {} 的二进制格式: {err}", path.display()));
+            let file = object::File::parse(&*bytes).unwrap_or_else(|err| {
+                panic!("解析 {} 的 {kind:?} 符号表失败: {err}", path.display())
+            });
+            let strip_leading_underscore = file.format() == object::BinaryFormat::MachO;
+            collect_object_imports(&file, path, strip_leading_underscore, &mut out);
+        }
     }
-    if let Some(set) = pe_imported_symbols(&bytes) {
-        return set;
-    }
-    if let Some(set) = symbols_via_nm(path, is_macho(&bytes)) {
-        return set;
-    }
-    panic!(
-        "无法解析 {} 的动态未定义符号表（ELF / PE / nm 均失败）",
-        path.display()
-    );
+
+    out
 }

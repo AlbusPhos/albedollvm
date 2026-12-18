@@ -1,0 +1,1210 @@
+// SPDX-License-Identifier: MPL-2.0
+//
+// Copyright (c) 2026 AlbusPhos <owo.zzz@proton.me>
+//
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+// src/passes/affine_encoding.rs
+
+//! 模 `2^n` 仿射编码运算替换：为选中的标量整数值分配随机奇数乘数与偏移
+//! `E_K(x) = a*x + b (mod 2^n)`，在编码域内完成加减、乘、取反、移位与
+//! `icmp eq/ne` 等封闭运算；不支持的操作在边界处解码，PHI 保持明文并由
+//! 入边解码。配置见 `[affine_encoding]`，规则键 `affine_encoding`。
+
+use std::ffi::c_uint;
+
+use lib_unknown::rand::core::random_range;
+use llvm_pass::inkwell::builder::Builder;
+use llvm_pass::inkwell::types::IntType;
+use llvm_pass::inkwell::values::{AsValueRef, FunctionValue, InstructionValue, IntValue};
+use llvm_pass::llvm_sys::LLVMTypeKind;
+use llvm_pass::llvm_sys::core::{
+    LLVMConstIntGetZExtValue, LLVMCountIncoming, LLVMGetBasicBlockTerminator,
+    LLVMGetEntryBasicBlock, LLVMGetFirstInstruction, LLVMGetICmpPredicate, LLVMGetICmpSameSign,
+    LLVMGetIncomingBlock, LLVMGetIncomingValue, LLVMGetInstructionOpcode, LLVMGetInstructionParent,
+    LLVMGetIntTypeWidth, LLVMGetNSW, LLVMGetNUW, LLVMGetNextInstruction, LLVMGetNumOperandBundles,
+    LLVMGetNumOperands, LLVMGetNumSuccessors, LLVMGetOperand, LLVMGetSuccessor, LLVMGetTypeKind,
+    LLVMIsAArgument, LLVMIsAConstant, LLVMIsAConstantInt, LLVMIsAInstruction,
+    LLVMReplaceAllUsesWith, LLVMSetOperand, LLVMTypeOf,
+};
+use llvm_pass::llvm_sys::prelude::{LLVMBasicBlockRef, LLVMValueRef};
+use llvm_pass::llvm_sys::{LLVMIntPredicate, LLVMOpcode};
+use llvm_pass::{InstructionExt, ModulePass, ModuleRef, PreservedAnalyses};
+use rustc_hash::{FxHashMap, FxHashSet};
+
+use crate::utils::conf::CONFIG;
+use crate::utils::conf::affine_encoding::AffineEncodingConfig;
+use crate::utils::conf::target_func::{FuncSymbol, PassRule, TargetDecision};
+use crate::utils::ir_utils::{
+    AffineKey, MAX_AFFINE_BIT_WIDTH, block_has_token, block_is_blocked,
+    function_has_enum_attribute, is_blocking_terminator, is_landing_pad_block, mod_add, mod_mul,
+    mod_neg, mod_sub, width_mask,
+};
+use crate::{pdebug, pinfo};
+
+pub const PASS_NAME: &str = "AffineEncoding";
+/// `target_func` 规则键统一 snake_case；与日志展示用 [`PASS_NAME`] 解耦。
+const RULE_NAME: &str = "affine_encoding";
+
+fn pct_hit(pct: u8) -> bool {
+    pct > 0 && random_range(1..=100u8) <= pct
+}
+
+fn raw_key(raw: LLVMValueRef) -> usize {
+    raw as usize
+}
+
+fn is_instruction(raw: LLVMValueRef) -> bool {
+    !unsafe { LLVMIsAInstruction(raw) }.is_null()
+}
+
+fn is_argument(raw: LLVMValueRef) -> bool {
+    !unsafe { LLVMIsAArgument(raw) }.is_null()
+}
+
+fn is_constant(raw: LLVMValueRef) -> bool {
+    !unsafe { LLVMIsAConstant(raw) }.is_null()
+}
+
+fn int_type_info<'ctx>(raw: LLVMValueRef) -> Option<(IntType<'ctx>, u32)> {
+    let ty = unsafe { LLVMTypeOf(raw) };
+    if ty.is_null() || unsafe { LLVMGetTypeKind(ty) } != LLVMTypeKind::LLVMIntegerTypeKind {
+        return None;
+    }
+    let width = unsafe { LLVMGetIntTypeWidth(ty) } as u32;
+    Some((unsafe { IntType::new(ty) }, width))
+}
+
+fn is_eligible_width(width: u32, cfg: &AffineEncodingConfig) -> bool {
+    (2..=MAX_AFFINE_BIT_WIDTH).contains(&width) && (width as usize) >= cfg.min_bitwidth
+}
+
+fn constant_int_value(raw: LLVMValueRef, width: u32) -> Option<u64> {
+    if unsafe { LLVMIsAConstantInt(raw) }.is_null() {
+        return None;
+    }
+    Some(unsafe { LLVMConstIntGetZExtValue(raw) } & width_mask(width))
+}
+
+fn has_overflow_flags(raw: LLVMValueRef) -> bool {
+    unsafe { LLVMGetNUW(raw) != 0 || LLVMGetNSW(raw) != 0 }
+}
+
+/// 仅保留函数自身的可改写性判定；被跳过的函数不做任何修改。
+fn should_skip_function(tag: &str, func: FunctionValue<'_>, func_name: &str) -> bool {
+    if func.as_global_value().is_declaration() {
+        pdebug!(tag, "函数 {} 跳过: 只有声明, 没有函数体", func_name);
+        return true;
+    }
+    if func_name == "rust_eh_personality" {
+        pdebug!(tag, "函数 {} 跳过: EH personality 例程不编码", func_name);
+        return true;
+    }
+    if function_has_enum_attribute(func, "naked")
+        || function_has_enum_attribute(func, "returns_twice")
+    {
+        pdebug!(tag, "函数 {} 跳过: 含 naked/returns_twice 属性", func_name);
+        return true;
+    }
+    if func.count_basic_blocks() == 0 {
+        pdebug!(tag, "函数 {} 跳过: 没有任何基本块", func_name);
+        return true;
+    }
+    for bb in func.get_basic_blocks() {
+        if is_landing_pad_block(bb) || block_has_token(bb) || block_is_blocked(bb) {
+            pdebug!(
+                tag,
+                "函数 {} 跳过: 含 EH/funclet/musttail/受限终结符",
+                func_name
+            );
+            return true;
+        }
+        for inst in bb.get_instructions() {
+            if unsafe { LLVMGetNumOperandBundles(inst.as_value_ref()) } != 0 {
+                pdebug!(
+                    tag,
+                    "函数 {} 跳过: 含 operand bundle 调用（边界改写风险）",
+                    func_name
+                );
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn compute_rpo(func: FunctionValue<'_>) -> Vec<llvm_pass::inkwell::basic_block::BasicBlock<'_>> {
+    let Some(entry) = func.get_first_basic_block() else {
+        return Vec::new();
+    };
+    let mut visited: FxHashSet<usize> = FxHashSet::default();
+    let mut stack: Vec<(llvm_pass::inkwell::basic_block::BasicBlock<'_>, bool)> =
+        vec![(entry, false)];
+    let mut order = Vec::new();
+    while let Some((bb, done)) = stack.pop() {
+        let key = bb.as_mut_ptr() as usize;
+        if done {
+            order.push(bb);
+            continue;
+        }
+        if !visited.insert(key) {
+            continue;
+        }
+        stack.push((bb, true));
+        if let Some(term) = bb.get_terminator() {
+            let n = term.num_successors();
+            for i in 0..n {
+                if let Some(succ) = term.get_successor(i) {
+                    let succ_key = succ.as_mut_ptr() as usize;
+                    if !visited.contains(&succ_key) {
+                        stack.push((succ, false));
+                    }
+                }
+            }
+        }
+    }
+    order.reverse();
+    order
+}
+
+#[derive(Debug, Clone, Copy)]
+enum EncOperand<'ctx> {
+    Const(u64),
+    Var {
+        value: IntValue<'ctx>,
+        key: AffineKey,
+    },
+}
+
+struct FunctionRewriter<'a, 'ctx> {
+    builder: &'a Builder<'ctx>,
+    func: FunctionValue<'ctx>,
+    cfg: &'a AffineEncodingConfig,
+    encoded: FxHashMap<usize, AffineKey>,
+    decode_cache: FxHashMap<usize, LLVMValueRef>,
+    encode_cache: FxHashMap<(usize, AffineKey), LLVMValueRef>,
+    rekey_cache: FxHashMap<(usize, AffineKey), LLVMValueRef>,
+    rewrites: usize,
+    non_icmp_rewrites: usize,
+    modified: bool,
+}
+
+impl<'a, 'ctx> FunctionRewriter<'a, 'ctx> {
+    fn new(
+        builder: &'a Builder<'ctx>,
+        func: FunctionValue<'ctx>,
+        cfg: &'a AffineEncodingConfig,
+    ) -> Self {
+        Self {
+            builder,
+            func,
+            cfg,
+            encoded: FxHashMap::default(),
+            decode_cache: FxHashMap::default(),
+            encode_cache: FxHashMap::default(),
+            rekey_cache: FxHashMap::default(),
+            rewrites: 0,
+            non_icmp_rewrites: 0,
+            modified: false,
+        }
+    }
+
+    fn const_int(&self, ty: IntType<'ctx>, value: u64, width: u32) -> IntValue<'ctx> {
+        ty.const_int(value & width_mask(width), false)
+    }
+
+    fn int_value(&self, raw: LLVMValueRef) -> IntValue<'ctx> {
+        // SAFETY: 调用方已确认 raw 是整数标量 SSA 值。
+        unsafe { IntValue::new(raw) }
+    }
+
+    fn raw_inst(raw: LLVMValueRef) -> InstructionValue<'ctx> {
+        // SAFETY: 调用方保证 raw 是存活指令。
+        unsafe { InstructionValue::new(raw) }
+    }
+
+    fn position_before_raw(&self, anchor: LLVMValueRef) -> bool {
+        if anchor.is_null() || !is_instruction(anchor) {
+            return false;
+        }
+        let inst = Self::raw_inst(anchor);
+        self.builder.position_before(&inst);
+        true
+    }
+
+    fn first_after_phis(bb: LLVMBasicBlockRef) -> LLVMValueRef {
+        unsafe {
+            let mut inst = LLVMGetFirstInstruction(bb);
+            while !inst.is_null() && LLVMGetInstructionOpcode(inst) == LLVMOpcode::LLVMPHI {
+                inst = LLVMGetNextInstruction(inst);
+            }
+            if inst.is_null() {
+                LLVMGetBasicBlockTerminator(bb)
+            } else {
+                inst
+            }
+        }
+    }
+
+    fn entry_anchor(&self) -> LLVMValueRef {
+        unsafe {
+            let entry = LLVMGetEntryBasicBlock(self.func.as_value_ref());
+            if entry.is_null() {
+                return std::ptr::null_mut();
+            }
+            let mut inst = LLVMGetFirstInstruction(entry);
+            while !inst.is_null()
+                && matches!(
+                    LLVMGetInstructionOpcode(inst),
+                    LLVMOpcode::LLVMPHI | LLVMOpcode::LLVMAlloca
+                )
+            {
+                inst = LLVMGetNextInstruction(inst);
+            }
+            if inst.is_null() {
+                LLVMGetBasicBlockTerminator(entry)
+            } else {
+                inst
+            }
+        }
+    }
+
+    /// 计算在 `v` 定义之后插入指令的锚点（锚点之前的指令位置）。
+    fn anchor_after_value(&self, v: LLVMValueRef) -> Option<LLVMValueRef> {
+        if v.is_null() {
+            return None;
+        }
+        unsafe {
+            if is_instruction(v) {
+                if LLVMGetInstructionOpcode(v) == LLVMOpcode::LLVMPHI {
+                    let bb = LLVMGetInstructionParent(v);
+                    if bb.is_null() {
+                        return None;
+                    }
+                    let anchor = Self::first_after_phis(bb);
+                    return (!anchor.is_null()).then_some(anchor);
+                }
+                let next = LLVMGetNextInstruction(v);
+                return (!next.is_null()).then_some(next);
+            }
+            if is_argument(v) {
+                let anchor = self.entry_anchor();
+                return (!anchor.is_null()).then_some(anchor);
+            }
+        }
+        None
+    }
+
+    fn fallback_anchor(fallback: LLVMValueRef) -> Option<LLVMValueRef> {
+        (is_instruction(fallback) && !fallback.is_null()).then_some(fallback)
+    }
+
+    fn build_mul_const(
+        &self,
+        value: IntValue<'ctx>,
+        coeff: u64,
+        width: u32,
+        name: &str,
+    ) -> Option<IntValue<'ctx>> {
+        let coeff = coeff & width_mask(width);
+        if coeff == 0 {
+            return Some(self.const_int(value.get_type(), 0, width));
+        }
+        if coeff == 1 {
+            return Some(value);
+        }
+        let c = self.const_int(value.get_type(), coeff, width);
+        self.builder.build_int_mul(value, c, name).ok()
+    }
+
+    fn build_add_const(
+        &self,
+        value: IntValue<'ctx>,
+        offset: u64,
+        width: u32,
+        name: &str,
+    ) -> Option<IntValue<'ctx>> {
+        let offset = offset & width_mask(width);
+        if offset == 0 {
+            return Some(value);
+        }
+        let c = self.const_int(value.get_type(), offset, width);
+        self.builder.build_int_add(value, c, name).ok()
+    }
+
+    fn build_sub_const(
+        &self,
+        value: IntValue<'ctx>,
+        offset: u64,
+        width: u32,
+        name: &str,
+    ) -> Option<IntValue<'ctx>> {
+        let offset = offset & width_mask(width);
+        if offset == 0 {
+            return Some(value);
+        }
+        let c = self.const_int(value.get_type(), offset, width);
+        self.builder.build_int_sub(value, c, name).ok()
+    }
+
+    /// 构建 `Σ coeff_i * value_i + offset (mod 2^width)`。
+    fn build_linear(
+        &self,
+        ty: IntType<'ctx>,
+        width: u32,
+        terms: &[(IntValue<'ctx>, u64)],
+        offset: u64,
+        name: &str,
+    ) -> Option<IntValue<'ctx>> {
+        let mask = width_mask(width);
+        let mut acc: Option<IntValue<'ctx>> = None;
+        for &(value, coeff) in terms {
+            let coeff = coeff & mask;
+            if coeff == 0 {
+                continue;
+            }
+            let term = self.build_mul_const(value, coeff, width, &format!("{name}.term"))?;
+            acc = Some(match acc {
+                Some(prev) => self
+                    .builder
+                    .build_int_add(prev, term, &format!("{name}.sum"))
+                    .ok()?,
+                None => term,
+            });
+        }
+        let result = match acc {
+            Some(value) => value,
+            None => self.const_int(ty, 0, width),
+        };
+        self.build_add_const(result, offset, width, &format!("{name}.res"))
+    }
+
+    /// 为明文非恒定值生成编码值 `a*v + b`，并缓存。
+    fn encode_plain_raw(
+        &mut self,
+        raw: LLVMValueRef,
+        key: AffineKey,
+        width: u32,
+        fallback_before: LLVMValueRef,
+    ) -> Option<LLVMValueRef> {
+        if raw.is_null() || is_constant(raw) {
+            return None;
+        }
+        if self
+            .encoded
+            .get(&raw_key(raw))
+            .is_some_and(|existing| *existing == key)
+        {
+            return Some(raw);
+        }
+        let cache_key = (raw_key(raw), key);
+        if let Some(&cached) = self.encode_cache.get(&cache_key) {
+            return Some(cached);
+        }
+        let anchor = self
+            .anchor_after_value(raw)
+            .or_else(|| Self::fallback_anchor(fallback_before))?;
+        if !self.position_before_raw(anchor) {
+            return None;
+        }
+        let value = self.int_value(raw);
+        let ty = value.get_type();
+        let mut result = value;
+        if key.a != 1 {
+            let c = self.const_int(ty, key.a, width);
+            result = self.builder.build_int_mul(value, c, "ae.enc.mul").ok()?;
+        }
+        if key.b != 0 {
+            let c = self.const_int(ty, key.b, width);
+            result = self.builder.build_int_add(result, c, "ae.enc.add").ok()?;
+        }
+        let out_raw = result.as_value_ref();
+        self.encoded.insert(raw_key(out_raw), key);
+        self.encode_cache.insert(cache_key, out_raw);
+        Some(out_raw)
+    }
+
+    /// 将明文/已编码值统一转换为目标密钥；常量折叠为常量。
+    fn value_in_key(
+        &mut self,
+        raw: LLVMValueRef,
+        width: u32,
+        target: AffineKey,
+        fallback_before: LLVMValueRef,
+    ) -> Option<LLVMValueRef> {
+        if let Some(c) = constant_int_value(raw, width) {
+            let ty = unsafe { IntType::new(LLVMTypeOf(raw)) };
+            return Some(
+                self.const_int(ty, target.encode_const(c, width), width)
+                    .as_value_ref(),
+            );
+        }
+        if is_constant(raw) {
+            return None;
+        }
+        if let Some(src_key) = self.encoded.get(&raw_key(raw)).copied() {
+            if src_key == target {
+                return Some(raw);
+            }
+            return self.rekey_encoded_raw(raw, src_key, target, width, fallback_before);
+        }
+        self.encode_plain_raw(raw, target, width, fallback_before)
+    }
+
+    fn rekey_encoded_raw(
+        &mut self,
+        raw: LLVMValueRef,
+        src_key: AffineKey,
+        target: AffineKey,
+        width: u32,
+        fallback_before: LLVMValueRef,
+    ) -> Option<LLVMValueRef> {
+        if src_key == target {
+            return Some(raw);
+        }
+        let cache_key = (raw_key(raw), target);
+        if let Some(&cached) = self.rekey_cache.get(&cache_key) {
+            return Some(cached);
+        }
+        let p = src_key.ratio_to(target, width);
+        let offset = mod_sub(target.b, mod_mul(p, src_key.b, width), width);
+        let anchor = self
+            .anchor_after_value(raw)
+            .or_else(|| Self::fallback_anchor(fallback_before))?;
+        if !self.position_before_raw(anchor) {
+            return None;
+        }
+        let value = self.int_value(raw);
+        let ty = value.get_type();
+        if p == 1 && offset == 0 {
+            self.rekey_cache.insert(cache_key, raw);
+            return Some(raw);
+        }
+        let result = self.build_linear(ty, width, &[(value, p)], offset, "ae.rekey")?;
+        let out_raw = result.as_value_ref();
+        self.encoded.insert(raw_key(out_raw), target);
+        self.rekey_cache.insert(cache_key, out_raw);
+        Some(out_raw)
+    }
+
+    /// 为明文操作数准备编码形式；常量返回 `Const`。
+    fn prepare_operand(
+        &mut self,
+        raw: LLVMValueRef,
+        width: u32,
+        target: AffineKey,
+        fallback_before: LLVMValueRef,
+    ) -> Option<EncOperand<'ctx>> {
+        if let Some(c) = constant_int_value(raw, width) {
+            return Some(EncOperand::Const(c));
+        }
+        if is_constant(raw) {
+            return None;
+        }
+        if let Some(key) = self.encoded.get(&raw_key(raw)).copied() {
+            return Some(EncOperand::Var {
+                value: self.int_value(raw),
+                key,
+            });
+        }
+        let enc_raw = self.encode_plain_raw(raw, target, width, fallback_before)?;
+        let value = self.int_value(enc_raw);
+        Some(EncOperand::Var { value, key: target })
+    }
+
+    /// 将编码值解码回明文并缓存（插入在编码值定义之后）。
+    fn ensure_plain_raw(
+        &mut self,
+        raw: LLVMValueRef,
+        fallback_before: LLVMValueRef,
+    ) -> Option<LLVMValueRef> {
+        let Some(key) = self.encoded.get(&raw_key(raw)).copied() else {
+            return Some(raw);
+        };
+        if let Some(&cached) = self.decode_cache.get(&raw_key(raw)) {
+            return Some(cached);
+        }
+        let (ty, width) = int_type_info(raw)?;
+        let anchor = self
+            .anchor_after_value(raw)
+            .or_else(|| Self::fallback_anchor(fallback_before))?;
+        if !self.position_before_raw(anchor) {
+            return None;
+        }
+        let value = self.int_value(raw);
+        let mut result = self.build_sub_const(value, key.b, width, "ae.dec.sub")?;
+        if key.a_inv != 1 {
+            let c = self.const_int(ty, key.a_inv, width);
+            result = self.builder.build_int_mul(result, c, "ae.dec.mul").ok()?;
+        }
+        let plain = result.as_value_ref();
+        self.decode_cache.insert(raw_key(raw), plain);
+        self.modified = true;
+        Some(plain)
+    }
+
+    fn decode_operands_boundary(&mut self, raw: LLVMValueRef) {
+        let num_ops = unsafe { LLVMGetNumOperands(raw) };
+        for idx in 0..num_ops {
+            let idx = idx as c_uint;
+            let op = unsafe { LLVMGetOperand(raw, idx) };
+            if op.is_null() || !self.encoded.contains_key(&raw_key(op)) {
+                continue;
+            }
+            if let Some(plain) = self.ensure_plain_raw(op, raw)
+                && plain != op
+            {
+                unsafe { LLVMSetOperand(raw, idx, plain) };
+                self.modified = true;
+            }
+        }
+    }
+
+    fn choose_output_key(&self, width: u32, operands: &[LLVMValueRef]) -> AffineKey {
+        if !pct_hit(self.cfg.rekey_pct) {
+            for &op in operands {
+                if let Some(&key) = self.encoded.get(&raw_key(op))
+                    && is_eligible_width(width, self.cfg)
+                {
+                    return key;
+                }
+            }
+        }
+        AffineKey::random(width)
+    }
+
+    fn replace_with_encoded(&mut self, raw: LLVMValueRef, result: IntValue<'ctx>, key: AffineKey) {
+        let old_inst = Self::raw_inst(raw);
+        let old_name = old_inst
+            .get_name()
+            .and_then(|name| name.to_str().ok())
+            .unwrap_or("")
+            .to_owned();
+        let new_raw = result.as_value_ref();
+        if !old_name.is_empty() && new_raw != raw {
+            result.set_name(&old_name);
+        }
+        // SAFETY: raw 是当前函数内存活指令，new_raw 为同类型的新值。
+        unsafe { LLVMReplaceAllUsesWith(raw, new_raw) };
+        old_inst.erase_from_basic_block();
+        self.encoded.insert(raw_key(new_raw), key);
+        self.modified = true;
+        self.rewrites += 1;
+        self.non_icmp_rewrites += 1;
+    }
+
+    fn rewrite_add_sub(
+        &mut self,
+        raw: LLVMValueRef,
+        width: u32,
+        ty: IntType<'ctx>,
+        is_sub: bool,
+    ) -> bool {
+        let op0 = unsafe { LLVMGetOperand(raw, 0) };
+        let op1 = unsafe { LLVMGetOperand(raw, 1) };
+        let Some((_, w0)) = int_type_info(op0) else {
+            return false;
+        };
+        let Some((_, w1)) = int_type_info(op1) else {
+            return false;
+        };
+        if w0 != width || w1 != width {
+            return false;
+        }
+        if (is_constant(op0) && constant_int_value(op0, width).is_none())
+            || (is_constant(op1) && constant_int_value(op1, width).is_none())
+        {
+            return false;
+        }
+        let out_key = self.choose_output_key(width, &[op0, op1]);
+        let Some(op0_rep) = self.prepare_operand(op0, width, out_key, raw) else {
+            return false;
+        };
+        let Some(op1_rep) = self.prepare_operand(op1, width, out_key, raw) else {
+            return false;
+        };
+        if matches!(op0_rep, EncOperand::Const(_)) && matches!(op1_rep, EncOperand::Const(_)) {
+            return false;
+        }
+        let signs = if is_sub { [1i64, -1] } else { [1i64, 1] };
+        let mut terms: Vec<(IntValue<'ctx>, u64)> = Vec::new();
+        let mut offset = out_key.b;
+        for (rep, sign) in [(op0_rep, signs[0]), (op1_rep, signs[1])] {
+            match rep {
+                EncOperand::Const(c) => {
+                    let contribution = mod_mul(out_key.a, c, width);
+                    offset = if sign > 0 {
+                        mod_add(offset, contribution, width)
+                    } else {
+                        mod_sub(offset, contribution, width)
+                    };
+                }
+                EncOperand::Var { value, key } => {
+                    let p = key.ratio_to(out_key, width);
+                    let signed_p = if sign > 0 { p } else { mod_neg(p, width) };
+                    terms.push((value, signed_p));
+                    let p_b = mod_mul(p, key.b, width);
+                    offset = if sign > 0 {
+                        mod_sub(offset, p_b, width)
+                    } else {
+                        mod_add(offset, p_b, width)
+                    };
+                }
+            }
+        }
+        if terms.is_empty() {
+            return false;
+        }
+        if !self.position_before_raw(raw) {
+            return false;
+        }
+        let Some(result) = self.build_linear(ty, width, &terms, offset, "ae.addsub") else {
+            return false;
+        };
+        self.replace_with_encoded(raw, result, out_key);
+        true
+    }
+
+    fn rewrite_mul_const(
+        &mut self,
+        raw: LLVMValueRef,
+        width: u32,
+        ty: IntType<'ctx>,
+        var_raw: LLVMValueRef,
+        c: u64,
+    ) -> bool {
+        let c = c & width_mask(width);
+        if c == 0 || is_constant(var_raw) {
+            return false;
+        }
+        let out_key = self.choose_output_key(width, &[var_raw]);
+        let Some(rep) = self.prepare_operand(var_raw, width, out_key, raw) else {
+            return false;
+        };
+        let (value, q, offset) = match rep {
+            EncOperand::Const(_) => return false,
+            EncOperand::Var { value, key } => {
+                let q = mod_mul(mod_mul(out_key.a, c, width), key.a_inv, width);
+                let offset = mod_sub(out_key.b, mod_mul(q, key.b, width), width);
+                (value, q, offset)
+            }
+        };
+        if q == 0 {
+            return false;
+        }
+        if !self.position_before_raw(raw) {
+            return false;
+        }
+        let Some(result) = self.build_linear(ty, width, &[(value, q)], offset, "ae.mulc") else {
+            return false;
+        };
+        self.replace_with_encoded(raw, result, out_key);
+        true
+    }
+
+    fn rewrite_mul(&mut self, raw: LLVMValueRef, width: u32, ty: IntType<'ctx>) -> bool {
+        let op0 = unsafe { LLVMGetOperand(raw, 0) };
+        let op1 = unsafe { LLVMGetOperand(raw, 1) };
+        let Some((_, w0)) = int_type_info(op0) else {
+            return false;
+        };
+        let Some((_, w1)) = int_type_info(op1) else {
+            return false;
+        };
+        if w0 != width || w1 != width {
+            return false;
+        }
+        let c0 = constant_int_value(op0, width);
+        let c1 = constant_int_value(op1, width);
+        if c0.is_some() && c1.is_some() {
+            return false;
+        }
+        if let Some(c0) = c0 {
+            return self.rewrite_mul_const(raw, width, ty, op1, c0);
+        }
+        if let Some(c1) = c1 {
+            return self.rewrite_mul_const(raw, width, ty, op0, c1);
+        }
+        if is_constant(op0) || is_constant(op1) {
+            return false;
+        }
+        let out_key = self.choose_output_key(width, &[op0, op1]);
+        let Some(rep0) = self.prepare_operand(op0, width, out_key, raw) else {
+            return false;
+        };
+        let Some(rep1) = self.prepare_operand(op1, width, out_key, raw) else {
+            return false;
+        };
+        let (EncOperand::Var { value: v0, key: k0 }, EncOperand::Var { value: v1, key: k1 }) =
+            (rep0, rep1)
+        else {
+            return false;
+        };
+        if !self.position_before_raw(raw) {
+            return false;
+        }
+        let Some(t0) = self.build_sub_const(v0, k0.b, width, "ae.mul.sub0") else {
+            return false;
+        };
+        let Some(t1) = self.build_sub_const(v1, k1.b, width, "ae.mul.sub1") else {
+            return false;
+        };
+        let Some(product) = self.builder.build_int_mul(t0, t1, "ae.mul.prod").ok() else {
+            return false;
+        };
+        let q = mod_mul(mod_mul(out_key.a, k0.a_inv, width), k1.a_inv, width);
+        let Some(scaled) = self.build_mul_const(product, q, width, "ae.mul.scale") else {
+            return false;
+        };
+        let Some(result) = self.build_add_const(scaled, out_key.b, width, "ae.mul.res") else {
+            return false;
+        };
+        self.replace_with_encoded(raw, result, out_key);
+        true
+    }
+
+    fn rewrite_not(
+        &mut self,
+        raw: LLVMValueRef,
+        width: u32,
+        ty: IntType<'ctx>,
+        operand_raw: LLVMValueRef,
+    ) -> bool {
+        if is_constant(operand_raw) {
+            return false;
+        }
+        let out_key = self.choose_output_key(width, &[operand_raw]);
+        let Some(rep) = self.prepare_operand(operand_raw, width, out_key, raw) else {
+            return false;
+        };
+        match rep {
+            EncOperand::Const(_) => false,
+            EncOperand::Var { value, key } => {
+                let p = key.ratio_to(out_key, width);
+                let coeff = mod_neg(p, width);
+                let offset = mod_add(
+                    mod_add(out_key.b, mod_mul(p, key.b, width), width),
+                    mod_neg(out_key.a, width),
+                    width,
+                );
+                if !self.position_before_raw(raw) {
+                    return false;
+                }
+                let Some(result) =
+                    self.build_linear(ty, width, &[(value, coeff)], offset, "ae.not")
+                else {
+                    return false;
+                };
+                self.replace_with_encoded(raw, result, out_key);
+                true
+            }
+        }
+    }
+
+    fn rewrite_select(&mut self, raw: LLVMValueRef, width: u32) -> bool {
+        let cond = unsafe { LLVMGetOperand(raw, 0) };
+        let Some((_, cond_width)) = int_type_info(cond) else {
+            return false;
+        };
+        if cond_width != 1 {
+            return false;
+        }
+        if self.encoded.contains_key(&raw_key(cond)) {
+            return false;
+        }
+
+        let op_true = unsafe { LLVMGetOperand(raw, 1) };
+        let op_false = unsafe { LLVMGetOperand(raw, 2) };
+        let Some((_ty, w_true)) = int_type_info(op_true) else {
+            return false;
+        };
+        let Some((_, w_false)) = int_type_info(op_false) else {
+            return false;
+        };
+        if w_true != width || w_false != width {
+            return false;
+        }
+        if (is_constant(op_true) && constant_int_value(op_true, width).is_none())
+            || (is_constant(op_false) && constant_int_value(op_false, width).is_none())
+        {
+            return false;
+        }
+        let out_key = self.choose_output_key(width, &[op_true, op_false]);
+        let Some(enc_true) = self.value_in_key(op_true, width, out_key, raw) else {
+            return false;
+        };
+        let Some(enc_false) = self.value_in_key(op_false, width, out_key, raw) else {
+            return false;
+        };
+        unsafe {
+            LLVMSetOperand(raw, 1, enc_true);
+            LLVMSetOperand(raw, 2, enc_false);
+        }
+        self.encoded.insert(raw_key(raw), out_key);
+        self.modified = true;
+        self.rewrites += 1;
+        self.non_icmp_rewrites += 1;
+        true
+    }
+
+    fn rewrite_trunc(&mut self, raw: LLVMValueRef, result_width: u32) -> bool {
+        let src = unsafe { LLVMGetOperand(raw, 0) };
+        let Some((_, src_width)) = int_type_info(src) else {
+            return false;
+        };
+        if !is_eligible_width(src_width, self.cfg) || src_width <= result_width {
+            return false;
+        }
+        if is_constant(src) {
+            return false;
+        }
+        let src_key = if let Some(key) = self.encoded.get(&raw_key(src)).copied() {
+            key
+        } else {
+            let key = AffineKey::random(src_width);
+            let Some(enc_src) = self.encode_plain_raw(src, key, src_width, raw) else {
+                return false;
+            };
+            unsafe { LLVMSetOperand(raw, 0, enc_src) };
+            key
+        };
+        let out_key = src_key.truncated(result_width);
+        if out_key.a == 1 && out_key.b == 0 {
+            // 截断后的密钥恰为恒等映射：结果已经是明文，不再登记为编码值。
+            self.rewrites += 1;
+            self.non_icmp_rewrites += 1;
+            self.modified = true;
+            return true;
+        }
+        self.encoded.insert(raw_key(raw), out_key);
+        self.rewrites += 1;
+        self.non_icmp_rewrites += 1;
+        self.modified = true;
+        true
+    }
+
+    fn process_icmp(&mut self, raw: LLVMValueRef) {
+        if unsafe { LLVMGetICmpSameSign(raw) != 0 } {
+            self.decode_operands_boundary(raw);
+            return;
+        }
+        let pred = unsafe { LLVMGetICmpPredicate(raw) };
+        let is_eq_ne = matches!(
+            pred,
+            LLVMIntPredicate::LLVMIntEQ | LLVMIntPredicate::LLVMIntNE
+        );
+        if !is_eq_ne {
+            self.decode_operands_boundary(raw);
+            return;
+        }
+        let op0 = unsafe { LLVMGetOperand(raw, 0) };
+        let op1 = unsafe { LLVMGetOperand(raw, 1) };
+        let Some((ty, width)) = int_type_info(op0) else {
+            self.decode_operands_boundary(raw);
+            return;
+        };
+        let Some((_, width1)) = int_type_info(op1) else {
+            self.decode_operands_boundary(raw);
+            return;
+        };
+        if width1 != width || !is_eligible_width(width, self.cfg) {
+            self.decode_operands_boundary(raw);
+            return;
+        }
+        let key0 = self.encoded.get(&raw_key(op0)).copied();
+        let key1 = self.encoded.get(&raw_key(op1)).copied();
+        let Some(target_key) = key0.or(key1) else {
+            self.decode_operands_boundary(raw);
+            return;
+        };
+        if (is_constant(op0) && constant_int_value(op0, width).is_none())
+            || (is_constant(op1) && constant_int_value(op1, width).is_none())
+        {
+            self.decode_operands_boundary(raw);
+            return;
+        }
+        let Some(enc0) = self.value_in_key(op0, width, target_key, raw) else {
+            self.decode_operands_boundary(raw);
+            return;
+        };
+        let Some(enc1) = self.value_in_key(op1, width, target_key, raw) else {
+            self.decode_operands_boundary(raw);
+            return;
+        };
+        let _ = ty;
+        unsafe {
+            LLVMSetOperand(raw, 0, enc0);
+            LLVMSetOperand(raw, 1, enc1);
+        }
+        self.modified = true;
+        self.rewrites += 1;
+    }
+
+    fn process_instruction(&mut self, raw: LLVMValueRef) {
+        let opcode = unsafe { LLVMGetInstructionOpcode(raw) };
+        if opcode == LLVMOpcode::LLVMPHI {
+            return;
+        }
+        if opcode == LLVMOpcode::LLVMICmp {
+            self.process_icmp(raw);
+            return;
+        }
+        if self.non_icmp_rewrites >= self.cfg.max_replaced_insts {
+            self.decode_operands_boundary(raw);
+            return;
+        }
+        let result_info = int_type_info(raw);
+        if let Some((ty, width)) = result_info
+            && is_eligible_width(width, self.cfg)
+        {
+            let eligible_op = matches!(
+                opcode,
+                LLVMOpcode::LLVMAdd
+                    | LLVMOpcode::LLVMSub
+                    | LLVMOpcode::LLVMMul
+                    | LLVMOpcode::LLVMShl
+                    | LLVMOpcode::LLVMTrunc
+                    | LLVMOpcode::LLVMSelect
+                    | LLVMOpcode::LLVMXor
+            );
+            let has_checked_flags = matches!(
+                opcode,
+                LLVMOpcode::LLVMAdd
+                    | LLVMOpcode::LLVMSub
+                    | LLVMOpcode::LLVMMul
+                    | LLVMOpcode::LLVMShl
+                    | LLVMOpcode::LLVMTrunc
+            ) && has_overflow_flags(raw);
+            if eligible_op && pct_hit(self.cfg.encode_pct) && !has_checked_flags {
+                let changed = match opcode {
+                    LLVMOpcode::LLVMAdd => self.rewrite_add_sub(raw, width, ty, false),
+                    LLVMOpcode::LLVMSub => self.rewrite_add_sub(raw, width, ty, true),
+                    LLVMOpcode::LLVMMul => self.rewrite_mul(raw, width, ty),
+                    LLVMOpcode::LLVMShl => {
+                        let op1 = unsafe { LLVMGetOperand(raw, 1) };
+                        let shift = constant_int_value(op1, width);
+                        match shift {
+                            Some(shift) if (shift as u32) < width => {
+                                let coeff = (1u64 << (shift as u32)) & width_mask(width);
+                                let op0 = unsafe { LLVMGetOperand(raw, 0) };
+                                let Some((_, w0)) = int_type_info(op0) else {
+                                    return self.decode_operands_boundary(raw);
+                                };
+                                if w0 != width || is_constant(op0) {
+                                    false
+                                } else {
+                                    self.rewrite_mul_const(raw, width, ty, op0, coeff)
+                                }
+                            }
+                            _ => false,
+                        }
+                    }
+                    LLVMOpcode::LLVMTrunc => self.rewrite_trunc(raw, width),
+                    LLVMOpcode::LLVMSelect => self.rewrite_select(raw, width),
+                    LLVMOpcode::LLVMXor => {
+                        let op0 = unsafe { LLVMGetOperand(raw, 0) };
+                        let op1 = unsafe { LLVMGetOperand(raw, 1) };
+                        let all_ones = width_mask(width);
+                        if constant_int_value(op0, width) == Some(all_ones) {
+                            self.rewrite_not(raw, width, ty, op1)
+                        } else if constant_int_value(op1, width) == Some(all_ones) {
+                            self.rewrite_not(raw, width, ty, op0)
+                        } else {
+                            false
+                        }
+                    }
+                    _ => false,
+                };
+                if changed {
+                    return;
+                }
+            }
+        }
+        self.decode_operands_boundary(raw);
+    }
+
+    fn fix_phi_incoming(&mut self, phis: &[LLVMValueRef]) {
+        for &phi in phis {
+            unsafe {
+                let count = LLVMCountIncoming(phi);
+                for idx in 0..count {
+                    let value = LLVMGetIncomingValue(phi, idx);
+                    if value.is_null() || !self.encoded.contains_key(&raw_key(value)) {
+                        continue;
+                    }
+                    let pred = LLVMGetIncomingBlock(phi, idx);
+                    let fallback = if pred.is_null() {
+                        std::ptr::null_mut()
+                    } else {
+                        LLVMGetBasicBlockTerminator(pred)
+                    };
+                    let Some(plain) = self.ensure_plain_raw(value, fallback) else {
+                        continue;
+                    };
+                    if plain != value {
+                        LLVMSetOperand(phi, idx, plain);
+                        self.modified = true;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn rewrite_function<'ctx>(
+    func: FunctionValue<'ctx>,
+    cfg: &AffineEncodingConfig,
+    builder: &Builder<'ctx>,
+) -> (bool, usize) {
+    let blocks = compute_rpo(func);
+    let mut original_insts: Vec<LLVMValueRef> = Vec::new();
+    let mut phi_insts: Vec<LLVMValueRef> = Vec::new();
+    for bb in &blocks {
+        for inst in bb.get_instructions() {
+            let raw = inst.as_value_ref();
+            if unsafe { LLVMGetInstructionOpcode(raw) } != LLVMOpcode::LLVMPHI {
+                original_insts.push(raw);
+            }
+        }
+    }
+    // 收集函数全部块的 PHI（含不可达块），避免 RAUW 后将编码值遗漏在未处理的
+    // 不可达 PHI incoming 中。
+    for bb in func.get_basic_blocks() {
+        for inst in bb.get_instructions() {
+            let raw = inst.as_value_ref();
+            if unsafe { LLVMGetInstructionOpcode(raw) } == LLVMOpcode::LLVMPHI {
+                phi_insts.push(raw);
+            }
+        }
+    }
+    if original_insts.is_empty() {
+        return (false, 0);
+    }
+
+    let mut rewriter = FunctionRewriter::new(builder, func, cfg);
+    for raw in original_insts {
+        rewriter.process_instruction(raw);
+    }
+    rewriter.fix_phi_incoming(&phi_insts);
+
+    (rewriter.modified, rewriter.rewrites)
+}
+
+pub struct AffineEncodingPass;
+
+impl ModulePass for AffineEncodingPass {
+    fn name(&self) -> &str {
+        PASS_NAME
+    }
+
+    fn run(&mut self, module: &mut ModuleRef<'_>) -> PreservedAnalyses {
+        let tag = self.name();
+        let cfg = &CONFIG.affine_encoding;
+        if !cfg.enabled {
+            pdebug!(tag, module, "Pass 已在配置中禁用，跳过。");
+            return PreservedAnalyses::All;
+        }
+
+        let inkwell_module = module.as_inkwell();
+        let m = &*inkwell_module;
+        let ctx = m.get_context();
+        let builder = ctx.create_builder();
+
+        let mut eligible: Vec<(FunctionValue<'_>, String, AffineEncodingConfig)> = Vec::new();
+        for func in m.get_functions() {
+            let func_name = func.get_name().to_string_lossy().into_owned();
+            if should_skip_function(tag, func, &func_name) {
+                continue;
+            }
+            let inst_count: usize = func
+                .get_basic_blocks()
+                .iter()
+                .map(|bb| bb.get_instructions().count())
+                .sum();
+            let explicit_cfg = match CONFIG
+                .target_func
+                .decide_symbol(&FuncSymbol::new(&func_name), RULE_NAME)
+            {
+                TargetDecision::Skip => continue,
+                TargetDecision::Explicit { config } => Some(
+                    config
+                        .and_then(PassRule::as_affine_encoding)
+                        .map_or_else(|| cfg.clone(), |rule| rule.resolve(cfg)),
+                ),
+                TargetDecision::Abstain => None,
+            };
+            let skip_limit = explicit_cfg
+                .as_ref()
+                .map_or(cfg.skip_total_insts, |resolved| resolved.skip_total_insts);
+            if inst_count > skip_limit {
+                pdebug!(
+                    tag,
+                    "函数 {} 跳过: 指令总数 {} 超过上限 {}",
+                    func_name,
+                    inst_count,
+                    skip_limit
+                );
+                continue;
+            }
+            let effective_cfg = match explicit_cfg {
+                Some(resolved) => resolved,
+                None => {
+                    if !pct_hit(cfg.other_pct) {
+                        pdebug!(
+                            tag,
+                            "函数 {} 跳过: 未命中随机混淆概率 (当前配置 other_pct={}%)",
+                            func_name,
+                            cfg.other_pct
+                        );
+                        continue;
+                    }
+                    cfg.clone()
+                }
+            };
+            eligible.push((func, func_name, effective_cfg));
+        }
+
+        if eligible.is_empty() {
+            pdebug!(tag, module, "当前模块没有可处理的函数。");
+            return PreservedAnalyses::All;
+        }
+
+        let mut any_modified = false;
+        let mut modified_functions = 0usize;
+        let mut total_rewrites = 0usize;
+        for (func, func_name, effective_cfg) in eligible {
+            let (modified, rewrites) = rewrite_function(func, &effective_cfg, &builder);
+            if modified {
+                any_modified = true;
+            }
+            if rewrites > 0 {
+                pinfo!(
+                    tag,
+                    module,
+                    "函数 {} 完成仿射编码: {} 条指令进入编码域",
+                    func_name,
+                    rewrites
+                );
+                modified_functions += 1;
+                total_rewrites += rewrites;
+            } else {
+                pdebug!(tag, module, "函数 {} 未发生仿射编码", func_name);
+            }
+        }
+
+        if any_modified {
+            pinfo!(
+                tag,
+                module,
+                "仿射编码完成: {} 个函数, {} 条指令进入编码域",
+                modified_functions,
+                total_rewrites
+            );
+            PreservedAnalyses::None
+        } else {
+            PreservedAnalyses::All
+        }
+    }
+}

@@ -12,9 +12,10 @@
 
 use std::fmt::Write as _;
 
-/// 反反汇编模板临时工程额外依赖；`red-zone-safety` 必须固定启用。
+/// 反反汇编模板临时工程额外依赖；`red-zone-safety` 必须固定启用
+/// （在 x86_64 目标上保护 red zone，对其他架构无影响）。
 const ANTI_DISASSEMBLY_DEP: &str =
-    r#"anti-disassembly = { version = "0.1.0", features = ["red-zone-safety"] }"#;
+    r#"anti-disassembly = { version = "0.1.2", features = ["red-zone-safety"] }"#;
 
 /// 为每个注入点编译一个独立的随机模板函数，返回 IR 与对应函数符号名。
 ///
@@ -27,7 +28,7 @@ pub(crate) fn anti_disassembly_markers_ir(
     if specs.is_empty() {
         return Err("anti-disassembly 模板规格不能为空".to_owned());
     }
-    if !matches!(arch, "x86" | "x86_64") {
+    if !matches!(arch, "x86" | "x86_64" | "aarch64") {
         return Err(format!("anti-disassembly 不支持目标架构 '{arch}'"));
     }
 

@@ -8,11 +8,13 @@
 
 // src/utils/conf.rs
 
+pub mod affine_encoding;
 pub mod anti_disassembly;
 pub mod basic_block_split;
+pub mod control_flow_entanglement;
 pub mod control_flow_flattening;
 pub mod default_rules;
-pub mod instruction_substitute;
+pub mod mixed_boolean_arithmetic;
 pub mod remove_leak;
 pub mod resolve_declare;
 pub mod rust_remove_panic;
@@ -45,9 +47,11 @@ pub struct OllvmConfig {
     pub slice_obfuscation: slice_obfuscation::SliceObfuscationConfig,
     pub resolve_declare: resolve_declare::ResolveDeclareConfig,
     pub basic_block_split: basic_block_split::BasicBlockSplitConfig,
+    pub control_flow_entanglement: control_flow_entanglement::ControlFlowEntanglementConfig,
     pub control_flow_flattening: control_flow_flattening::ControlFlowFlatteningConfig,
     pub anti_disassembly: anti_disassembly::AntiDisassemblyConfig,
-    pub instruction_substitute: instruction_substitute::InstructionSubstituteConfig,
+    pub affine_encoding: affine_encoding::AffineEncodingConfig,
+    pub mixed_boolean_arithmetic: mixed_boolean_arithmetic::MixedBooleanArithmeticConfig,
 }
 
 impl OllvmConfig {
@@ -58,12 +62,13 @@ impl OllvmConfig {
         cfg.slice_obfuscation.finalize();
         cfg.resolve_declare.finalize();
         cfg.basic_block_split.finalize();
+        cfg.control_flow_entanglement.finalize();
         cfg.control_flow_flattening.finalize();
         cfg.anti_disassembly.finalize();
-        cfg.instruction_substitute.finalize();
-        let bbs_cfg = &cfg.basic_block_split;
+        cfg.affine_encoding.finalize();
+        cfg.mixed_boolean_arithmetic.finalize();
         let cff_cfg = &cfg.control_flow_flattening;
-        cfg.target_func.finalize(bbs_cfg, cff_cfg);
+        cfg.target_func.finalize(cff_cfg);
         cfg
     }
 
@@ -121,7 +126,7 @@ impl OllvmConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::conf::basic_block_split::PredLevel;
+    use crate::utils::conf::control_flow_entanglement::PredLevel;
     use crate::utils::conf::target_func::PassRule;
 
     #[test]
@@ -140,7 +145,7 @@ mod tests {
             [target_func.rules.passes.resolve_declare]
             level = 3
 
-            [target_func.rules.passes.basic_block_split]
+            [target_func.rules.passes.control_flow_entanglement]
             pred_level = "mixed"
 
             [[target_func.rules]]
@@ -169,12 +174,12 @@ mod tests {
             Some(PassRule::ResolveDeclare(rule)) => assert_eq!(rule.level, Some(3)),
             other => panic!("第一条规则的 resolve_declare 归属错误: {other:?}"),
         }
-        match first.passes.get("basic_block_split") {
-            Some(PassRule::BasicBlockSplit(rule)) => {
+        match first.passes.get("control_flow_entanglement") {
+            Some(PassRule::ControlFlowEntanglement(rule)) => {
                 assert_eq!(rule.pred_level, Some(PredLevel::Mixed));
-                assert_eq!(rule.max_added_blocks, None);
+                assert_eq!(rule.uncond_pct, None);
             }
-            other => panic!("第一条规则的 BasicBlockSplit 归属错误: {other:?}"),
+            other => panic!("第一条规则的 ControlFlowEntanglement 归属错误: {other:?}"),
         }
 
         let second = &cfg.target_func.rules[1];
@@ -185,7 +190,8 @@ mod tests {
         }
         match second.passes.get("basic_block_split") {
             Some(PassRule::BasicBlockSplit(rule)) => {
-                assert_eq!(rule.pred_level, None);
+                assert_eq!(rule.split_pct, None);
+                assert_eq!(rule.skip_total_blocks, None);
                 assert_eq!(rule.max_added_blocks, Some(7));
             }
             other => panic!("第二条规则的 BasicBlockSplit 归属错误: {other:?}"),
@@ -197,7 +203,7 @@ mod tests {
             Some(PassRule::ResolveDeclare(rule)) => assert_eq!(rule.level, Some(2)),
             other => panic!("第三条规则的内联 passes 解析错误: {other:?}"),
         }
-        assert!(!inline.passes.contains_key("basic_block_split"));
+        assert!(!inline.passes.contains_key("control_flow_entanglement"));
     }
 
     #[test]
@@ -219,9 +225,9 @@ mod tests {
             r#"
             [[target_func.rules]]
             func = "mixed"
-            passes = { resolve_declare = {} }
+            passes = { control_flow_entanglement = {} }
 
-            [target_func.rules.passes.basic_block_split]
+            [target_func.rules.passes.control_flow_entanglement]
             pred_level = "heavy"
             "#,
         );

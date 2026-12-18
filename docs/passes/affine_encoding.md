@@ -1,0 +1,104 @@
+# AffineEncoding (`ae`)
+
+模 `2^n` 仿射编码运算替换：为选中的标量整数值分配随机奇数乘数与偏移
+
+$$
+E_K(x) = a x + b \pmod{2^n},\qquad K=(a,b)
+$$
+
+其中 $a$ 为奇数，存在模逆 $a^{-1}$。Pass 在编码域内完成封闭运算，在不支持的操作和观测边界处插入解码，并在 PHI 入边保持明文语义。
+
+函数选择复用 `target_func` 规则引擎（规则键 `affine_encoding`）；未命中任何规则时按 `other_pct` 抽样。`-C passes` 长名为 `affine_encoding`，短名为 `ae`。
+
+## 配置
+
+```toml
+[affine_encoding]
+enabled = true
+other_pct = 30
+skip_total_insts = 20000
+max_replaced_insts = 4096
+min_bitwidth = 8
+encode_pct = 80
+rekey_pct = 50
+```
+
+| 字段 | 类型 | 默认值 | 说明 |
+|---|---|---:|---|
+| `enabled` | `bool` | `true` | 关闭时输出跳过日志并返回 |
+| `other_pct` | `u8` | `30` | 未命中 `target_func` 规则的函数参与编码的概率（`0..=100`，越界截断） |
+| `skip_total_insts` | `usize` | `20000` | 函数原始指令总数超过该值时整函数跳过（安全阀）；`0` 表示跳过所有非空函数 |
+| `max_replaced_insts` | `usize` | `4096` | 单函数最大指令替换数（最多替换的非 `icmp eq/ne` 原始指令数，`icmp` 不计入该预算）；达到后其余指令按边界解码处理（`icmp eq/ne` 仍可在已编码操作数上做编码域比较改写）；`0` 修正为 `1` |
+| `min_bitwidth` | `usize` | `8` | 参与编码的最小整数位宽；下限修正为 `2`，当前支持最大位宽 `64` |
+| `encode_pct` | `u8` | `80` | 候选指令进入编码域的概率（`0..=100`，越界截断） |
+| `rekey_pct` | `u8` | `50` | 新密钥生成概率（`0..=100`，越界截断）；未命中时优先继承首个已编码操作数的密钥 |
+
+全局配置与规则覆盖配置均启用 `deny_unknown_fields`，未列出的字段会导致解析失败；旧字段 `max_total_insts` 已重命名为 `skip_total_insts`（`0` 表示跳过所有非空函数）。
+
+## 与 `target_func` 的配合
+
+- 规则键：`affine_encoding`
+- 显式包含：强制编码匹配函数（绕过 `other_pct`）；
+- `exclude = true`：跳过匹配函数；
+- 未命中规则（`Abstain`）：按 `other_pct` 抽样；
+- 规则内可覆盖 `skip_total_insts`、`max_replaced_insts`、`min_bitwidth`、`encode_pct`、`rekey_pct`；`enabled` 与 `other_pct` 只能放在全局 `[affine_encoding]`。
+
+```toml
+[[target_func.rules]]
+func = "sensitive_fn"
+passes = { affine_encoding = { encode_pct = 100, rekey_pct = 100 } }
+exclude = false
+```
+
+## 编码域公式
+
+对输入密钥 $K_i=(a_i,b_i)$、输出密钥 $K_o=(a_o,b_o)$，令 $p_i=a_o a_i^{-1}$、$q=a_o a_1^{-1}a_2^{-1}$：
+
+| 运算 | 编码域改写 |
+|---|---|
+| 常量/编码/解码 | $E_{K_o}(c)=a_o c+b_o$；$D_{K_i}(u_i)=a_i^{-1}(u_i-b_i)$ |
+| 重编码 $K_i \to K_o$ | $p_i u_i + (b_o-p_i b_i)$ |
+| 加法 | $p_1 u_1+p_2 u_2+(b_o-p_1 b_1-p_2 b_2)$ |
+| 减法 | $p_1 u_1-p_2 u_2+(b_o-p_1 b_1+p_2 b_2)$ |
+| 乘常量 $c$ | $q u_1+(b_o-q b_1)$，$q=a_o c a_1^{-1}$ |
+| 一般乘法 | $q(u_1-b_1)(u_2-b_2)+b_o$ |
+| 按位取反 `xor x, -1` | $-p_1 u_1+(p_1 b_1+b_o-a_o)$ |
+| 常量左移 `shl x, c` | 当 $c<n$ 时等价于乘 $2^c$，套用乘常量公式 |
+| `icmp eq/ne` | 同一密钥直接比较；常量替换为 $E_K(c)$；结果保持明文 `i1` |
+| `select` | 条件保持明文，两个数据分支重编码到输出密钥后执行 `select` |
+| `trunc` | 目标密钥取源密钥低位兼容值 $a_m=a_n\bmod 2^m$、$b_m=b_n\bmod 2^m$，直接截断已编码值 |
+| `phi` | PHI 保持明文；编码值在入边解码：优先插在编码值定义指令之后（紧随定义、支配所有使用者），无法取得后继指令时回退到前驱终结符之前 |
+
+所有系数与编码常量在编译期折叠；中间指令使用 `ae.*` 命名，被替换的原始指令保留原名。
+
+## 跳过的形态
+
+- 声明函数、无基本块函数、指令数超过 `skip_total_insts` 的函数；
+- 含 `naked` / `returns_twice` 属性、`rust_eh_personality`、EH/funclet/`musttail`/受限终结符或 operand bundle 调用的函数；
+- 位宽不在 `min_bitwidth..=64` 的标量整数指令；
+- 向量、指针、浮点、`i1` 值（`i1` 比较结果保持明文）；
+- 带 `nsw` / `nuw` 标志的加减乘、移位与 `trunc` 指令（保持原指令并按边界解码操作数）；`trunc` 若保留旧标志作用在编码操作数上会错误引入 poison；
+- 带 `samesign` 标志的 `icmp`（保持原指令与标志，按边界解码操作数，避免编码改变符号位后产生错误 poison）；
+- 未命中 `encode_pct` 抽样的可编码运算/转换候选，或达到 `max_replaced_insts` 后的非 `icmp eq/ne` 指令（`icmp eq/ne` 只要存在已编码操作数仍按编码域比较改写）。
+
+## 边界与不支持操作
+
+以下操作不满足模 `2^n` 仿射封闭性，Pass 会在其操作数上插入解码，结果保持明文；若结果后续用于编码指令，再按需插入编码：
+
+- `and` / `or` / `xor`（除 `xor x, -1` 取反外）；
+- 变量移位、`lshr` / `ashr`、除法 / 取余；
+- `icmp` 大小比较（`ult/slt/...`）；
+- `zext` / `sext`、`freeze`、指针相关转换；
+- 普通调用、`load` / `store`、原子操作、内联汇编与 intrinsic、`switch` 条件等按边界解码操作数；`invoke` 或任意带 operand bundle 的指令所在函数会整函数跳过。
+
+## 管线与保留分析
+
+在 `-C passes=affine_encoding` / `-C passes=ae` 回调中挂载为 `ModulePass`，不追加额外原生清理 Pass。可使用 `-C passes=mba,ae` 等组合与 `MixedBooleanArithmetic` 叠加。任意函数发生指令改写或转换插入时返回 `PreservedAnalyses::None`，否则返回 `PreservedAnalyses::All`。
+
+## 日志与统计契约
+
+- 禁用：`Pass 已在配置中禁用，跳过。`
+- 函数完成：`函数 <name> 完成仿射编码: <N> 条指令进入编码域`
+- 函数未编码：`函数 <name> 未发生仿射编码`
+- 汇总：`仿射编码完成: <F> 个函数, <N> 条指令进入编码域`
+- 跳过原因（声明/空函数/属性/EH/指令超限/概率未命中）均输出 `DEBUG` 日志。

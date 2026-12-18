@@ -8,54 +8,85 @@
 
 // src/passes/basic_block_split.rs
 
-//! 基本块切分混淆：长基本块随机切分，切分边由不透明谓词桩守卫；
-//! 假分支插入克隆纯指令的垃圾块并汇回真实后继。
-
-use std::collections::BTreeMap;
+//! 基本块切分混淆：将长基本块随机切分为多个子块并留下无条件 `br`；
+//! 不透明谓词守卫与假边构造由 `control_flow_entanglement` 负责。
 
 use lib_unknown::rand::core::{random, random_range};
-use llvm_pass::inkwell::IntPredicate;
 use llvm_pass::inkwell::basic_block::BasicBlock;
-use llvm_pass::inkwell::builder::Builder;
-use llvm_pass::inkwell::context::ContextRef;
-use llvm_pass::inkwell::module::Linkage;
-use llvm_pass::inkwell::types::{BasicType, IntType};
-use llvm_pass::inkwell::values::{
-    AsValueRef, BasicValue, BasicValueEnum, FunctionValue, GlobalValue, InstructionValue, IntValue,
-    Operand, PointerValue,
-};
-use llvm_pass::llvm_sys::core::{
-    LLVMGetInstructionOpcode, LLVMGetTailCallKind, LLVMGetTypeKind, LLVMSetAlignment,
-    LLVMSetVolatile, LLVMTypeOf,
-};
-use llvm_pass::llvm_sys::{LLVMOpcode, LLVMTailCallKind, LLVMTypeKind};
+use llvm_pass::inkwell::values::{AsValueRef, FunctionValue, InstructionValue};
+use llvm_pass::llvm_sys::core::LLVMGetInstructionOpcode;
 use llvm_pass::{BasicBlockExt, InstructionExt, ModulePass, ModuleRef, PreservedAnalyses};
 
 use crate::utils::conf::CONFIG;
-use crate::utils::conf::basic_block_split::{BasicBlockSplitConfig, PredLevel};
+use crate::utils::conf::basic_block_split::BasicBlockSplitConfig;
 use crate::utils::conf::target_func::{FuncSymbol, PassRule, TargetDecision};
-use crate::utils::ir_utils::{
-    BbsPredicateTier, LinkOptions, PREDICATES, link_ir_to_module, predicates_ir,
-};
+use crate::utils::ir_utils::{block_is_blocked, function_has_enum_attribute, is_landing_pad_block};
 use crate::*;
 
 pub const PASS_NAME: &str = "BasicBlockSplit";
 /// `target_func` 规则键统一 snake_case；与日志展示用 [`PASS_NAME`] 解耦。
 const RULE_NAME: &str = "basic_block_split";
-/// ghost_state 全局量名。
-const GHOST_STATE_NAME: &str = "__llvm_ghost_state";
 
-/// 将 `total` 条指令随机切成若干段（每段至少 `min_segment`），返回累计切分点。
-fn plan_split_positions(total: usize, desired_cuts: usize, min_segment: usize) -> Vec<usize> {
-    let max_segments = total / min_segment;
+/// 每个切分子段的最小指令数（结构不变量，不作为配置暴露）。
+const MIN_SEGMENT_INSTS: usize = 2;
+/// 基本块参与切分所需最小指令数（至少能切出两段并留有余量；不含 PHI/dbg/alloca 与终结符）。
+const MIN_BLOCK_INSTS: usize = 2 * MIN_SEGMENT_INSTS + 1;
+
+/// 按 `split_pct` 计算单函数目标新增块预算（向上取整）。
+fn target_budget(max_added_blocks: usize, split_pct: u8) -> usize {
+    if max_added_blocks == 0 || split_pct == 0 {
+        return 0;
+    }
+    let pct = usize::from(split_pct.min(100));
+    max_added_blocks.saturating_mul(pct).div_ceil(100)
+}
+
+/// 由块指令数推导的凹曲线目标刀数：
+/// `ceil(sqrt(ceil(len / MIN_SEGMENT_INSTS))) - 1`，随块增大增速递减。
+fn curve_target_cuts(inst_len: usize) -> usize {
+    let units = inst_len.div_ceil(MIN_SEGMENT_INSTS);
+    if units == 0 {
+        return 0;
+    }
+    let mut segments = units.isqrt();
+    if segments * segments < units {
+        segments += 1;
+    }
+    segments.saturating_sub(1)
+}
+
+/// 按已有降序候选块规划每个块的切分刀数：
+/// 先按曲线与块容量得到目标刀数，再受目标预算硬上限约束。
+fn plan_cuts_for_blocks<I>(block_lens: I, max_added_blocks: usize, split_pct: u8) -> Vec<usize>
+where
+    I: IntoIterator<Item = usize>,
+{
+    let mut remaining = target_budget(max_added_blocks, split_pct);
+    block_lens
+        .into_iter()
+        .map(|len| {
+            if remaining == 0 {
+                return 0;
+            }
+            let cap = (len / MIN_SEGMENT_INSTS).saturating_sub(1);
+            let cuts = cap.min(curve_target_cuts(len)).min(remaining);
+            remaining -= cuts;
+            cuts
+        })
+        .collect()
+}
+
+/// 将 `total` 条指令随机切成若干段（每段至少 `MIN_SEGMENT_INSTS`），返回累计切分点。
+fn plan_split_positions(total: usize, desired_cuts: usize) -> Vec<usize> {
+    let max_segments = total / MIN_SEGMENT_INSTS;
     let max_cuts = max_segments.saturating_sub(1);
     let actual_cuts = desired_cuts.min(max_cuts);
     if actual_cuts == 0 {
         return Vec::new();
     }
     let segments = actual_cuts + 1;
-    let mut lengths = vec![min_segment; segments];
-    let mut extra = total - segments * min_segment;
+    let mut lengths = vec![MIN_SEGMENT_INSTS; segments];
+    let mut extra = total - segments * MIN_SEGMENT_INSTS;
     while extra > 0 {
         let idx = random_range(0..segments);
         lengths[idx] += 1;
@@ -81,6 +112,12 @@ fn should_skip_function<'ctx>(tag: &str, func: FunctionValue<'ctx>, func_name: &
         pdebug!(tag, "函数 {} 跳过: EH personality 例程不可切分", func_name);
         return true;
     }
+    if function_has_enum_attribute(func, "naked")
+        || function_has_enum_attribute(func, "returns_twice")
+    {
+        pdebug!(tag, "函数 {} 跳过: 含 naked/returns_twice 属性", func_name);
+        return true;
+    }
     if func.count_basic_blocks() == 0 {
         pdebug!(tag, "函数 {} 跳过: 没有任何基本块", func_name);
         return true;
@@ -89,21 +126,21 @@ fn should_skip_function<'ctx>(tag: &str, func: FunctionValue<'ctx>, func_name: &
     false
 }
 
-/// 按有效配置检查函数块数是否超过 `max_total_blocks`。
-fn exceeds_max_total_blocks<'ctx>(
+/// 检查函数原始块数是否超过 `skip_total_blocks` 安全阈值。
+fn exceeds_skip_total_blocks<'ctx>(
     tag: &str,
     func: FunctionValue<'ctx>,
     func_name: &str,
-    max_total_blocks: usize,
+    skip_total_blocks: usize,
 ) -> bool {
     let block_count = func.count_basic_blocks() as usize;
-    if block_count > max_total_blocks {
+    if block_count > skip_total_blocks {
         pdebug!(
             tag,
             "函数 {} 跳过: 块数 {} 超过上限 {}",
             func_name,
             block_count,
-            max_total_blocks
+            skip_total_blocks
         );
         return true;
     }
@@ -111,58 +148,11 @@ fn exceeds_max_total_blocks<'ctx>(
     false
 }
 
-/// EH / 间接跳转终结符：所在块不参与切分。
-fn is_blocking_terminator(opcode: LLVMOpcode) -> bool {
-    matches!(
-        opcode,
-        LLVMOpcode::LLVMInvoke
-            | LLVMOpcode::LLVMCatchSwitch
-            | LLVMOpcode::LLVMCleanupRet
-            | LLVMOpcode::LLVMCatchRet
-            | LLVMOpcode::LLVMResume
-            | LLVMOpcode::LLVMIndirectBr
-            | LLVMOpcode::LLVMCallBr
-    )
-}
-
-/// 单块是否被排除（token 型指令、musttail 调用或 EH/间接跳转终结符）。
-fn block_is_blocked(bb: BasicBlock<'_>) -> bool {
-    for inst in bb.get_instructions() {
-        let inst_ref = inst.as_value_ref();
-        // SAFETY: inst 是块内存活指令。
-        if unsafe { LLVMGetTypeKind(LLVMTypeOf(inst_ref)) } == LLVMTypeKind::LLVMTokenTypeKind {
-            return true;
-        }
-        // SAFETY: 同上；musttail 要求调用后紧跟 ret，在块内切分可能破坏该相邻关系。
-        if unsafe { LLVMGetInstructionOpcode(inst_ref) } == LLVMOpcode::LLVMCall
-            && unsafe { LLVMGetTailCallKind(inst_ref) }
-                == LLVMTailCallKind::LLVMTailCallKindMustTail
-        {
-            return true;
-        }
-    }
-    matches!(
-        bb.get_terminator()
-            // SAFETY: terminator 是块内仍存活的指令（若有）。
-            .map(|t| unsafe { LLVMGetInstructionOpcode(t.as_value_ref()) }),
-        Some(op) if is_blocking_terminator(op)
-    )
-}
-
 /// 收集可切分块（按指令数降序）。切分点为 `[start, terminator)` 范围内的累计下标。
-fn collect_splittable_blocks<'ctx>(
-    func: FunctionValue<'ctx>,
-    cfg: &BasicBlockSplitConfig,
-) -> Vec<(BasicBlock<'ctx>, Vec<InstructionValue<'ctx>>)> {
+fn collect_splittable_blocks(func: FunctionValue) -> Vec<(BasicBlock, Vec<InstructionValue>)> {
     let mut candidates = Vec::new();
     for bb in func.get_basic_blocks() {
-        let is_landing_pad = matches!(
-            // SAFETY: get_first_instruction 返回块内仍存活的指令（若有）。
-            bb.get_first_instruction()
-                .map(|inst| unsafe { LLVMGetInstructionOpcode(inst.as_value_ref()) }),
-            Some(LLVMOpcode::LLVMLandingPad)
-        );
-        if is_landing_pad || block_is_blocked(bb) {
+        if is_landing_pad_block(bb) || block_is_blocked(bb) {
             continue;
         }
         let Some(start) = bb.first_non_phi_or_dbg_or_alloca() else {
@@ -184,7 +174,7 @@ fn collect_splittable_blocks<'ctx>(
             }
             insts.push(inst);
         }
-        if insts.len() >= cfg.min_block_insts {
+        if insts.len() >= MIN_BLOCK_INSTS {
             candidates.push((bb, insts));
         }
     }
@@ -192,378 +182,26 @@ fn collect_splittable_blocks<'ctx>(
     candidates
 }
 
-/// 安全克隆池的 opcode 白名单（纯运算/比较/类型转换）。
-fn is_cloneable_opcode(opcode: LLVMOpcode) -> bool {
-    matches!(
-        opcode,
-        LLVMOpcode::LLVMAdd
-            | LLVMOpcode::LLVMFAdd
-            | LLVMOpcode::LLVMSub
-            | LLVMOpcode::LLVMFSub
-            | LLVMOpcode::LLVMMul
-            | LLVMOpcode::LLVMFMul
-            | LLVMOpcode::LLVMUDiv
-            | LLVMOpcode::LLVMSDiv
-            | LLVMOpcode::LLVMFDiv
-            | LLVMOpcode::LLVMURem
-            | LLVMOpcode::LLVMSRem
-            | LLVMOpcode::LLVMFRem
-            | LLVMOpcode::LLVMShl
-            | LLVMOpcode::LLVMLShr
-            | LLVMOpcode::LLVMAShr
-            | LLVMOpcode::LLVMAnd
-            | LLVMOpcode::LLVMOr
-            | LLVMOpcode::LLVMXor
-            | LLVMOpcode::LLVMICmp
-            | LLVMOpcode::LLVMFCmp
-            | LLVMOpcode::LLVMTrunc
-            | LLVMOpcode::LLVMZExt
-            | LLVMOpcode::LLVMSExt
-            | LLVMOpcode::LLVMFPToUI
-            | LLVMOpcode::LLVMFPToSI
-            | LLVMOpcode::LLVMUIToFP
-            | LLVMOpcode::LLVMSIToFP
-            | LLVMOpcode::LLVMFPTrunc
-            | LLVMOpcode::LLVMFPExt
-            | LLVMOpcode::LLVMPtrToInt
-            | LLVMOpcode::LLVMBitCast
-    )
-}
-
-/// 收集安全可克隆指令（白名单 opcode 且无抛出/副作用）。
-fn build_safe_pool(func: FunctionValue) -> Vec<InstructionValue> {
-    let mut pool = Vec::new();
-    for bb in func.get_basic_blocks() {
-        for inst in bb.get_instructions() {
-            if inst.is_terminator() {
-                continue;
-            }
-            // SAFETY: inst 存活于本函数 IR 中。
-            let opcode = unsafe { LLVMGetInstructionOpcode(inst.as_value_ref()) };
-            if !is_cloneable_opcode(opcode) {
-                continue;
-            }
-            if inst.may_throw() || inst.may_have_side_effects() {
-                continue;
-            }
-            pool.push(inst);
-        }
-    }
-    pool
-}
-
-/// 取得或创建模块级 ghost_state 全局量（i32，随机初值）。
-fn get_or_create_ghost_state<'ctx>(
-    module: &llvm_pass::inkwell::module::Module<'ctx>,
-    ctx: ContextRef<'ctx>,
-) -> GlobalValue<'ctx> {
-    if let Some(ghost_state) = module.get_global(GHOST_STATE_NAME) {
-        return ghost_state;
-    }
-    let i32_ty = ctx.i32_type();
-    let ghost_state = module.add_global(i32_ty, None, GHOST_STATE_NAME);
-    ghost_state.set_linkage(Linkage::Internal);
-    ghost_state.set_alignment(4);
-    let init = i32_ty.const_int(u64::from(random::<u32>()), false);
-    ghost_state.set_initializer(&init);
-    ghost_state
-}
-
-/// volatile 加载 ghost_state，避免常量折叠。
-fn load_ghost_state<'ctx>(
-    builder: &Builder<'ctx>,
-    i32_ty: IntType<'ctx>,
-    ghost_state: GlobalValue<'ctx>,
-) -> IntValue<'ctx> {
-    let ptr: PointerValue<'ctx> = ghost_state.as_pointer_value();
-    let loaded = builder
-        .build_load(i32_ty, ptr, "bbs.ghost_state")
-        .expect("build_load ghost_state")
-        .into_int_value();
-    // SAFETY: loaded 是刚由 builder 生成并插入当前块的 load 指令。
-    unsafe {
-        LLVMSetVolatile(loaded.as_value_ref(), 1);
-        LLVMSetAlignment(loaded.as_value_ref(), 4);
-    }
-    loaded
-}
-
-/// 按层级配置从已链接的谓词桩中抽取一个。
-fn pick_predicate_fn<'ctx>(
-    cfg: &BasicBlockSplitConfig,
-    pred_fns: &[FunctionValue<'ctx>],
-) -> FunctionValue<'ctx> {
-    let tier = match cfg.pred_level {
-        PredLevel::Fast => BbsPredicateTier::Fast,
-        PredLevel::Medium => BbsPredicateTier::Medium,
-        PredLevel::Heavy => BbsPredicateTier::Heavy,
-        // 与 lib-unknown-opaque 宏 opaque_true! 默认权重一致（4:2:1）
-        PredLevel::Mixed => match random_range(0..7u32) {
-            0..=3 => BbsPredicateTier::Fast,
-            4..=5 => BbsPredicateTier::Medium,
-            _ => BbsPredicateTier::Heavy,
-        },
-    };
-    let candidates: Vec<usize> = PREDICATES
-        .iter()
-        .enumerate()
-        .filter(|(_, spec)| spec.tier == tier)
-        .map(|(idx, _)| idx)
-        .collect();
-    pred_fns[candidates[random_range(0..candidates.len())]]
-}
-
-/// 守卫边插入的共享上下文。
-struct GuardContext<'a, 'ctx> {
-    ctx: ContextRef<'ctx>,
-    builder: &'a Builder<'ctx>,
-    cfg: &'a BasicBlockSplitConfig,
-    ghost_state: GlobalValue<'ctx>,
-    pool: &'a [InstructionValue<'ctx>],
-    pred_fns: &'a [FunctionValue<'ctx>],
-}
-
-/// 在 `prev` 与 `real_next` 之间插入不透明谓词守卫边与垃圾块，返回垃圾块数。
-fn insert_opaque_guarded_edge<'ctx>(
-    g: &GuardContext<'_, 'ctx>,
-    func: FunctionValue<'ctx>,
-    prev: BasicBlock<'ctx>,
-    real_next: BasicBlock<'ctx>,
-    suffix: &str,
-) -> usize {
-    let ctx = g.ctx;
-    let builder = g.builder;
-    let cfg = g.cfg;
-    let ghost_state = g.ghost_state;
-    let pool = g.pool;
-    let pred_fns = g.pred_fns;
-    let i32_ty = ctx.i32_type();
-    let i64_ty = ctx.i64_type();
-    let ghost_ptr: PointerValue<'ctx> = ghost_state.as_pointer_value();
-
-    if let Some(term) = prev.get_terminator() {
-        term.erase_from_basic_block();
-    }
-
-    let num_bogus = random_range(cfg.bogus_min..=cfg.bogus_max);
-    let mut bogus_blocks: Vec<BasicBlock<'ctx>> = Vec::with_capacity(num_bogus);
-    let mut layout_anchor = prev;
-    for i in 0..num_bogus {
-        let bogus = ctx.append_basic_block(func, &format!("bbs.bogus{suffix}_{i}"));
-        let _ = bogus.move_after(layout_anchor);
-        layout_anchor = bogus;
-        bogus_blocks.push(bogus);
-    }
-
-    builder.position_at_end(prev);
-    let ghost_val = load_ghost_state(builder, i32_ty, ghost_state);
-    let x = builder
-        .build_xor(
-            ghost_val,
-            i32_ty.const_int(u64::from(random::<u32>()), false),
-            "bbs.x",
-        )
-        .expect("xor ghost_state");
-    let x64 = builder
-        .build_int_z_extend(x, i64_ty, "bbs.x64")
-        .expect("zext ghost_state to i64");
-    let pred_fn = pick_predicate_fn(cfg, pred_fns);
-    let call = builder
-        .build_call(pred_fn, &[x64.into()], "bbs.pred")
-        .expect("call opaque predicate");
-    let result = call.try_as_basic_value().unwrap_basic().into_int_value();
-    let cond = builder
-        .build_int_compare(
-            IntPredicate::NE,
-            result,
-            result.get_type().const_zero(),
-            "bbs.pred.cmp",
-        )
-        .expect("predicate cmp");
-    if random_range(0..2u32) == 0 {
-        builder
-            .build_conditional_branch(cond, bogus_blocks[0], real_next)
-            .expect("guarded branch");
-    } else {
-        builder
-            .build_conditional_branch(cond, real_next, bogus_blocks[0])
-            .expect("guarded branch");
-    }
-
-    for (i, &bogus) in bogus_blocks.iter().enumerate() {
-        builder.position_at_end(bogus);
-        let ghost_val = load_ghost_state(builder, i32_ty, ghost_state);
-
-        // SAFETY: ghost_val 是刚生成的存活 load 值。
-        let i32_ty_ptr = unsafe { LLVMTypeOf(ghost_val.as_value_ref()) } as usize;
-        let mut locals: BTreeMap<usize, Vec<BasicValueEnum<'ctx>>> = BTreeMap::new();
-        locals.entry(i32_ty_ptr).or_default().push(ghost_val.into());
-
-        let bogus_inst_count = random_range(3..=8usize);
-        if !pool.is_empty() {
-            for j in 0..bogus_inst_count {
-                let orig = pool[random_range(0..pool.len())];
-                let num_ops = orig.get_num_operands();
-                let mut new_ops: Vec<BasicValueEnum<'ctx>> = Vec::with_capacity(num_ops as usize);
-                let mut can_build = true;
-                for op_idx in 0..num_ops {
-                    let Some(Operand::Value(op_val)) = orig.get_operand(op_idx) else {
-                        can_build = false;
-                        break;
-                    };
-                    // SAFETY: op_val 来自存活原指令的操作数。
-                    let op_ty_ptr = unsafe { LLVMTypeOf(op_val.as_value_ref()) } as usize;
-                    if let Some(vars) = locals.get(&op_ty_ptr)
-                        && !vars.is_empty()
-                    {
-                        new_ops.push(vars[random_range(0..vars.len())]);
-                        continue;
-                    }
-                    match op_val {
-                        BasicValueEnum::IntValue(iv) => {
-                            let cst: IntValue<'ctx> =
-                                iv.get_type().const_int(random::<u64>() % 100, false);
-                            locals.entry(op_ty_ptr).or_default().push(cst.into());
-                            new_ops.push(cst.into());
-                        }
-                        BasicValueEnum::FloatValue(fv) => {
-                            let cst = fv.get_type().const_float(1.0);
-                            locals.entry(op_ty_ptr).or_default().push(cst.into());
-                            new_ops.push(cst.into());
-                        }
-                        _ => {
-                            can_build = false;
-                            break;
-                        }
-                    }
-                }
-                if !can_build || new_ops.len() != num_ops as usize {
-                    continue;
-                }
-                let cloned = orig.explicit_clone();
-                // 类型分桶保证操作数类型一致；仍显式检查，避免残留原操作数引用未支配值。
-                let mut operands_ok = true;
-                for (k, op) in new_ops.iter().enumerate() {
-                    operands_ok &= cloned.set_operand(k as u32, *op);
-                }
-                if !operands_ok {
-                    cloned.erase_from_basic_block();
-                    continue;
-                }
-                builder.insert_instruction(&cloned, Some(&format!("bbs.gbg.{i}_{j}")));
-                // SAFETY: cloned 是存活指令；白名单 opcode 结果必为基本值类型。
-                let result_ty_ptr = unsafe { LLVMTypeOf(cloned.as_value_ref()) } as usize;
-                let cloned_val = unsafe { BasicValueEnum::new(cloned.as_value_ref()) };
-                locals.entry(result_ty_ptr).or_default().push(cloned_val);
-            }
-        }
-
-        // 回写 ghost_state，防止垃圾指令链被 DCE。
-        let final_val: IntValue<'ctx> = match locals.get(&i32_ty_ptr).and_then(|vars| vars.last()) {
-            Some(BasicValueEnum::IntValue(v)) => *v,
-            _ => ghost_val,
-        };
-        let mixed = builder
-            .build_xor(
-                final_val,
-                i32_ty.const_int(u64::from(random::<u32>()), false),
-                "bbs.garbage.end",
-            )
-            .expect("xor garbage tail");
-        let store = builder
-            .build_store(ghost_ptr, mixed)
-            .expect("store ghost_state");
-        let _ = store.set_volatile(true);
-        // SAFETY: store 是刚由 builder 生成的存活 store 指令。
-        unsafe {
-            LLVMSetAlignment(store.as_value_ref(), 4);
-        }
-
-        let next_bogus = bogus_blocks.get(i + 1).copied();
-        match next_bogus {
-            Some(next) => match random_range(0..3u32) {
-                0 => {
-                    builder.build_unconditional_branch(next).expect("bogus br");
-                }
-                1 => {
-                    let fake = builder
-                        .build_int_compare(
-                            IntPredicate::EQ,
-                            mixed,
-                            i32_ty.const_int(u64::from(random::<u32>() % 256), false),
-                            "bbs.gbg.cond",
-                        )
-                        .expect("bogus cmp");
-                    builder
-                        .build_conditional_branch(fake, next, real_next)
-                        .expect("bogus condbr");
-                }
-                _ => {
-                    let fake = builder
-                        .build_int_compare(
-                            IntPredicate::UGT,
-                            mixed,
-                            i32_ty.const_int(u64::from(random::<u32>() % 128), false),
-                            "bbs.gbg.cond2",
-                        )
-                        .expect("bogus cmp");
-                    builder
-                        .build_conditional_branch(fake, real_next, next)
-                        .expect("bogus condbr");
-                }
-            },
-            None => match random_range(0..3u32) {
-                0 => {
-                    builder
-                        .build_unconditional_branch(real_next)
-                        .expect("bogus br");
-                }
-                1 => {
-                    // 末尾垃圾块不得自环，否则可能永远等不到相等值而死循环。
-                    let fake = builder
-                        .build_int_compare(
-                            IntPredicate::EQ,
-                            mixed,
-                            i32_ty.const_int(u64::from(random::<u32>() & 0xFF), false),
-                            "bbs.gbg.cond",
-                        )
-                        .expect("bogus cmp");
-                    builder
-                        .build_conditional_branch(fake, real_next, real_next)
-                        .expect("bogus condbr");
-                }
-                _ => {
-                    let num_cases = random_range(1..=4usize);
-                    let mut cases: Vec<(IntValue<'ctx>, BasicBlock<'ctx>)> =
-                        Vec::with_capacity(num_cases);
-                    let mut used_cases: Vec<u64> = Vec::with_capacity(num_cases);
-                    while cases.len() < num_cases {
-                        let value = random::<u64>() % 1024;
-                        if used_cases.contains(&value) {
-                            continue;
-                        }
-                        used_cases.push(value);
-                        cases.push((i32_ty.const_int(value, false), real_next));
-                    }
-                    builder
-                        .build_switch(mixed, real_next, &cases)
-                        .expect("bogus switch");
-                }
-            },
-        }
-    }
-
-    num_bogus
-}
-
-/// 预规划的函数；候选块与克隆池在任何修改前算好，便于后置谓词桩链接。
+/// 预规划的函数；候选块在任何修改前算好。
 struct PlannedFunction<'ctx> {
     func: FunctionValue<'ctx>,
     name: String,
-    force: bool,
     cfg: BasicBlockSplitConfig,
-    pool: Vec<InstructionValue<'ctx>>,
     candidates: Vec<(BasicBlock<'ctx>, Vec<InstructionValue<'ctx>>)>,
+}
+
+/// 判断该函数是否至少存在一次可行切分，避免无意义的函数遍历。
+fn planned_may_split(planned: &PlannedFunction<'_>) -> bool {
+    if planned.candidates.is_empty() {
+        return false;
+    }
+    if target_budget(planned.cfg.max_added_blocks, planned.cfg.split_pct) == 0 {
+        return false;
+    }
+    planned
+        .candidates
+        .iter()
+        .any(|(_, insts)| insts.len() / MIN_SEGMENT_INSTS >= 2)
 }
 
 pub struct BasicBlockSplitPass;
@@ -582,7 +220,6 @@ impl ModulePass for BasicBlockSplitPass {
         }
 
         let inkwell_module = module.as_inkwell();
-        let ctx = inkwell_module.get_context();
 
         let mut eligible: Vec<PlannedFunction<'_>> = Vec::new();
         for func in inkwell_module.get_functions() {
@@ -590,126 +227,91 @@ impl ModulePass for BasicBlockSplitPass {
             if should_skip_function(tag, func, &func_name) {
                 continue;
             }
-            let (force, effective_cfg) = match CONFIG
+            let effective_cfg = match CONFIG
                 .target_func
                 .decide_symbol(&FuncSymbol::new(&func_name), RULE_NAME)
             {
                 TargetDecision::Skip => continue,
-                TargetDecision::Explicit { config } => {
-                    let effective_cfg = config
-                        .and_then(PassRule::as_basic_block_split)
-                        .map_or_else(|| cfg.clone(), |rule| rule.resolve(cfg));
-                    (true, effective_cfg)
+                TargetDecision::Explicit { config } => config
+                    .and_then(PassRule::as_basic_block_split)
+                    .map_or_else(|| cfg.clone(), |rule| rule.resolve(cfg)),
+                TargetDecision::Abstain => {
+                    if random_range(1..=100u8) > cfg.other_pct {
+                        pdebug!(tag, "函数 {} 跳过: 未命中 other_pct 抽样", func_name);
+                        continue;
+                    }
+                    cfg.clone()
                 }
-                TargetDecision::Abstain => (random_range(1..=100u8) <= cfg.other_pct, cfg.clone()),
             };
-            if exceeds_max_total_blocks(tag, func, &func_name, effective_cfg.max_total_blocks) {
+            if exceeds_skip_total_blocks(tag, func, &func_name, effective_cfg.skip_total_blocks) {
                 continue;
             }
-            let candidates = collect_splittable_blocks(func, &effective_cfg);
+            let candidates = collect_splittable_blocks(func);
             if candidates.is_empty() {
                 continue;
             }
             eligible.push(PlannedFunction {
                 func,
                 name: func_name,
-                force,
                 cfg: effective_cfg,
-                pool: build_safe_pool(func),
                 candidates,
             });
         }
-        let any_will_split = eligible
-            .iter()
-            .any(|p| p.force || p.cfg.mandatory_blocks > 0);
+        let any_will_split = eligible.iter().any(planned_may_split);
         if eligible.is_empty() || !any_will_split {
             pdebug!(tag, module, "当前模块没有可切分的函数。");
             return PreservedAnalyses::All;
         }
 
-        // 确实需要切分时才链接谓词桩，并在修改函数前一次解析全部符号。
-        let predicates_ready = (|| -> Result<Vec<FunctionValue<'_>>, String> {
-            let ir_text = predicates_ir()?;
-            link_ir_to_module(&inkwell_module, ir_text, LinkOptions::INTERNALIZE)
-                .map_err(|e| e.to_string())?;
-            let mut fns = Vec::with_capacity(PREDICATES.len());
-            for spec in PREDICATES {
-                match inkwell_module.get_function(spec.name) {
-                    Some(f) => fns.push(f),
-                    None => return Err(format!("谓词桩符号 {} 未在链接后的模块中找到", spec.name)),
-                }
-            }
-            Ok(fns)
-        })();
-        let pred_fns = match predicates_ready {
-            Ok(fns) => fns,
-            Err(err) => {
-                perror!(tag, module, "生成/链接不透明谓词桩失败: {}", err);
-                return PreservedAnalyses::All;
-            }
-        };
-
-        let ghost_state = get_or_create_ghost_state(&inkwell_module, ctx);
-        let builder = ctx.create_builder();
+        let mut any_modified = false;
         let suffix = format!("_{:x}", random::<u64>());
 
-        let mut any_modified = false;
         for planned in &eligible {
             let func = &planned.func;
             let func_name = &planned.name;
-            let force = planned.force;
             let planned_cfg = &planned.cfg;
-            let guard = GuardContext {
-                ctx,
-                builder: &builder,
-                cfg: planned_cfg,
-                ghost_state,
-                pool: &planned.pool,
-                pred_fns: &pred_fns,
-            };
             let candidates = &planned.candidates;
+            let budget = target_budget(planned_cfg.max_added_blocks, planned_cfg.split_pct);
+            let cuts_plan = plan_cuts_for_blocks(
+                candidates.iter().map(|(_, insts)| insts.len()),
+                planned_cfg.max_added_blocks,
+                planned_cfg.split_pct,
+            );
 
             let mut total_splits = 0usize;
             let mut added_blocks = 0usize;
             let mut func_modified = false;
+            let mut logged_budget = false;
 
-            for (cand_idx, (bb, insts)) in candidates.iter().enumerate() {
-                if added_blocks >= planned_cfg.max_added_blocks {
-                    pdebug!(
-                        tag,
-                        module,
-                        "函数 {} 已达新增块上限 {}, 停止切分",
-                        func_name,
-                        planned_cfg.max_added_blocks
-                    );
-                    break;
+            for ((bb, insts), desired_cuts) in candidates.iter().zip(cuts_plan) {
+                if desired_cuts == 0 {
+                    if !logged_budget && budget > 0 && added_blocks >= budget {
+                        pdebug!(
+                            tag,
+                            module,
+                            "函数 {} 已达目标新增块预算 {} (split_pct={}%), 停止切分",
+                            func_name,
+                            budget,
+                            planned_cfg.split_pct
+                        );
+                        logged_budget = true;
+                    }
+                    continue;
                 }
-                if !force && cand_idx >= planned_cfg.mandatory_blocks {
-                    break;
-                }
-
-                let desired = random_range(1..=planned_cfg.max_splits_per_block);
-                let positions =
-                    plan_split_positions(insts.len(), desired, planned_cfg.min_segment_insts);
+                let positions = plan_split_positions(insts.len(), desired_cuts);
                 if positions.is_empty() {
                     continue;
                 }
 
                 let mut cur = *bb;
                 for &pos in &positions {
-                    if added_blocks >= planned_cfg.max_added_blocks {
-                        break;
-                    }
                     if pos >= insts.len() {
                         continue;
                     }
                     let split_pt = insts[pos];
                     let next = cur.split_at(split_pt, &format!("bbs.split{suffix}.{total_splits}"));
                     total_splits += 1;
-                    let edge_suffix = format!("{suffix}.{total_splits}");
-                    let num_bogus =
-                        insert_opaque_guarded_edge(&guard, *func, cur, next, &edge_suffix);
-                    added_blocks += 1 + num_bogus;
+                    added_blocks += 1;
                     func_modified = true;
                     cur = next;
                 }
@@ -742,25 +344,65 @@ mod tests {
     use super::*;
 
     #[test]
+    fn target_budget_rounds_up_and_clamps() {
+        assert_eq!(target_budget(30, 100), 30);
+        assert_eq!(target_budget(30, 50), 15);
+        assert_eq!(target_budget(30, 33), 10);
+        assert_eq!(target_budget(30, 1), 1);
+        assert_eq!(target_budget(30, 0), 0);
+        assert_eq!(target_budget(0, 100), 0);
+        assert_eq!(target_budget(10, 150), 10);
+    }
+
+    #[test]
+    fn curve_target_cuts_is_monotonic_and_bounded() {
+        assert_eq!(curve_target_cuts(5), 1);
+        assert_eq!(curve_target_cuts(10), 2);
+        assert_eq!(curve_target_cuts(20), 3);
+        assert_eq!(curve_target_cuts(40), 4);
+        assert_eq!(curve_target_cuts(80), 6);
+        assert_eq!(curve_target_cuts(160), 8);
+        for len in MIN_BLOCK_INSTS..=2048 {
+            let cap = len / MIN_SEGMENT_INSTS - 1;
+            let cuts = curve_target_cuts(len);
+            assert!(
+                (1..=cap).contains(&cuts),
+                "len={len} 时曲线刀数 {cuts} 应落在 1..={cap}"
+            );
+        }
+    }
+
+    #[test]
+    fn plan_cuts_for_blocks_respects_budget_and_order() {
+        let lens = [40, 20, 10, 5];
+        assert_eq!(plan_cuts_for_blocks(lens, 30, 100), vec![4, 3, 2, 1]);
+        assert_eq!(plan_cuts_for_blocks(lens, 5, 100), vec![4, 1, 0, 0]);
+        assert_eq!(plan_cuts_for_blocks(lens, 10, 50), vec![4, 1, 0, 0]);
+        assert_eq!(plan_cuts_for_blocks(lens, 30, 1), vec![1, 0, 0, 0]);
+        assert_eq!(plan_cuts_for_blocks(lens, 30, 0), vec![0, 0, 0, 0]);
+        assert_eq!(plan_cuts_for_blocks(lens, 0, 100), vec![0, 0, 0, 0]);
+    }
+
+    #[test]
     fn plan_positions_respects_min_segment() {
         for _ in 0..50 {
-            let pos = plan_split_positions(5, 10, 2);
+            let pos = plan_split_positions(5, 10);
             assert_eq!(pos.len(), 1);
             assert!((2..=3).contains(&pos[0]));
         }
         // 指令不足一刀
-        assert!(plan_split_positions(3, 10, 2).is_empty());
-        assert!(plan_split_positions(0, 10, 2).is_empty());
-        // 大块：切点间隔至少 min_segment，尾段也至少 min_segment
+        assert!(plan_split_positions(3, 10).is_empty());
+        assert!(plan_split_positions(0, 10).is_empty());
+        // 大块：切点间隔至少 MIN_SEGMENT_INSTS，尾段也至少 MIN_SEGMENT_INSTS
         for _ in 0..50 {
-            let pos = plan_split_positions(100, 3, 2);
+            let pos = plan_split_positions(100, 3);
             assert_eq!(pos.len(), 3);
             let mut prev = 0;
             for &p in &pos {
-                assert!(p - prev >= 2);
+                assert!(p - prev >= MIN_SEGMENT_INSTS);
                 prev = p;
             }
-            assert!(100 - prev >= 2);
+            assert!(100 - prev >= MIN_SEGMENT_INSTS);
         }
     }
 }

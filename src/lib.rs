@@ -14,8 +14,9 @@ mod passes;
 mod utils;
 
 use crate::passes::{
-    anti_disassembly, basic_block_split, control_flow_flattening, instruction_substitute,
-    remove_leak, resolve_declare, rust_remove_panic, slice_obfuscation,
+    affine_encoding, anti_disassembly, basic_block_split, control_flow_entanglement,
+    control_flow_flattening, mixed_boolean_arithmetic, remove_leak, resolve_declare,
+    rust_remove_panic, slice_obfuscation,
 };
 use llvm_pass::*;
 
@@ -46,12 +47,20 @@ export_llvm_plugin! {
                 mpm.add_pass(basic_block_split::BasicBlockSplitPass);
                 true
             }
+            "control_flow_entanglement" | "cfe" => {
+                mpm.add_pass(control_flow_entanglement::ControlFlowEntanglementPass);
+                true
+            }
             "control_flow_flattening" | "cff" => {
                 mpm.add_pass(control_flow_flattening::ControlFlowFlatteningPass);
                 true
             }
-            "instruction_substitute" | "is" => {
-                mpm.add_pass(instruction_substitute::InstructionSubstitutePass);
+            "mixed_boolean_arithmetic" | "mba" => {
+                mpm.add_pass(mixed_boolean_arithmetic::MixedBooleanArithmeticPass);
+                true
+            }
+            "affine_encoding" | "ae" => {
+                mpm.add_pass(affine_encoding::AffineEncodingPass);
                 true
             }
             "anti_disassembly" | "ad" => {

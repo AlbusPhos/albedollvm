@@ -22,11 +22,18 @@ fn run() {
         other_pct = 100
     "#;
 
-    let (ir, logs) = common::run_opt("anti_disassembly", "anti_aarch64.ll", "ad,verify", toml);
+    let (ir, logs) = common::run_opt("anti_disassembly", "anti_unsupported.ll", "ad,verify", toml);
     assert!(
         logs.contains("不支持 anti-disassembly 注入"),
         "logs:\n{logs}"
     );
-    assert!(!ir.contains("asm sideeffect"), "非 x86 架构不应注入:\n{ir}");
+    assert!(
+        !ir.contains("asm sideeffect"),
+        "不支持的架构不应注入:\n{ir}"
+    );
+    assert!(
+        ir.contains("target triple = \"riscv64-unknown-linux-gnu\""),
+        "原目标三元组应保留:\n{ir}"
+    );
     assert!(ir.contains("@target_fn"));
 }

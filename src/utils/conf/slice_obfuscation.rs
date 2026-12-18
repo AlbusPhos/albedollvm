@@ -30,9 +30,6 @@ pub const MAX_STACK_BUDGET: usize = 64 * 1024;
 const fn default_level() -> u8 {
     1
 }
-const fn default_width() -> u8 {
-    DEFAULT_BIT_WIDTH
-}
 
 /// 可按机器端序零拷贝重解释为字节串的基元类型。
 pub trait ObfDataElement: Copy + Sized + 'static {
@@ -92,38 +89,27 @@ impl Default for SliceObfuscationConfig {
 
 /// `[[slice_obfuscation.rules]]`。
 #[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
 pub struct SliceRuleConfig {
-    #[serde(default)]
     pub name: String,
-    #[serde(default = "default_width")]
     pub width: u8,
     /// 精确字节长度；与 `min_len` / `max_len` 互斥。
-    #[serde(default)]
     pub len: Option<usize>,
-    #[serde(default)]
     pub min_len: Option<usize>,
-    #[serde(default)]
     pub max_len: Option<usize>,
     /// 匹配的 LLVM 模块名子串。
-    #[serde(default)]
     pub module: Option<String>,
     /// 子序列预筛（三选一）：字符串列表，按 `width` 编码为机器端序字节。
-    #[serde(default)]
     pub substr: Vec<String>,
     /// Base64 编码的原始字节子序列列表。
-    #[serde(default)]
     pub subb64: Vec<String>,
     /// 元素数组形式（整数或 `"0x..."`），按 `width` 展开。
-    #[serde(default, deserialize_with = "deserialize_u128_vec")]
+    #[serde(deserialize_with = "deserialize_u128_vec")]
     pub subarr: Vec<u128>,
-    #[serde(default)]
     pub regex: Option<String>,
     /// 要求以元素级 NUL 结尾。
-    #[serde(default)]
     pub with_nul: bool,
-    #[serde(default)]
     pub exclude: bool,
-    #[serde(default = "default_level")]
     pub level: u8,
 
     #[serde(skip)]
@@ -134,6 +120,30 @@ pub struct SliceRuleConfig {
     compiled_subbytes: Vec<Finder<'static>>,
     #[serde(skip)]
     compiled_regex: Option<BytesRegex>,
+}
+
+impl Default for SliceRuleConfig {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            width: DEFAULT_BIT_WIDTH,
+            len: None,
+            min_len: None,
+            max_len: None,
+            module: None,
+            substr: Vec::new(),
+            subb64: Vec::new(),
+            subarr: Vec::new(),
+            regex: None,
+            with_nul: false,
+            exclude: false,
+            level: default_level(),
+            effective_min_len: 0,
+            effective_max_len: None,
+            compiled_subbytes: Vec::new(),
+            compiled_regex: None,
+        }
+    }
 }
 
 impl SliceObfuscationConfig {

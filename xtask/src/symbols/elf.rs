@@ -180,13 +180,13 @@ fn resolver_can_resolve(symbol: &object::Symbol<'_, '_>) -> bool {
 
     let flags = symbol.flags();
     if let Some(visibility) = flags.elf_visibility()
-        && !matches!(visibility, 0 | 3)
+        && !matches!(visibility.0, 0 | 3)
     {
         // STV_DEFAULT = 0, STV_PROTECTED = 3
         return false;
     }
     if let SymbolFlags::Elf { st_info, .. } = flags
-        && !matches!(st_info >> 4, 1 | 2 | 10)
+        && !matches!(st_info.st_bind().0, 1 | 2 | 10)
     {
         // STB_GLOBAL = 1, STB_WEAK = 2, STB_GNU_UNIQUE = 10
         return false;

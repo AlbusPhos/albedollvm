@@ -1085,9 +1085,6 @@ impl ModulePass for ResolveDeclarePass {
                             // 保持 weak 以便链接器合并，但设为 hidden，避免出现在
                             // 最终二进制的 .dynsym 导出表中。
                             for name in MEM_BUILTIN_SYMBOLS {
-                                if std::env::var_os("OLLVM_TEMP_NO_HIDDEN").is_some() {
-                                    break;
-                                }
                                 if let Some(func) = m.get_function(name) {
                                     unsafe {
                                         LLVMSetVisibility(
@@ -1393,7 +1390,7 @@ impl ModulePass for ResolveDeclarePass {
         pinfo!(
             tag,
             module,
-            "动态导入解析完成：原地跳板 {} 个，指令级重写 {} 处引用，彻底移除 {} 个外部声明，保留 {} 个常量级引用声明。",
+            "动态导入解析完成：原地跳板 {} 个，指令级重写 {} 处引用，彻底移除 {} 个外部声明，保留 {} 个声明。",
             thunk_count,
             rewritten_uses,
             removed_decls,

@@ -35,9 +35,7 @@ fn run() {
         [control_flow_flattening]
         enabled = true
         other_pct = 100
-        splitmix64_weight = 0
-        xoshiro_weight = 100
-        cwg_weight = 0
+        dispatch = "xoshiro"
     "#;
 
     let (ir, logs) = common::run_opt("control_flow_flattening", "cff.ll", "cff,verify", toml);

@@ -3,14 +3,13 @@
 // Copyright (c) 2026 AlbusPhos <owo.zzz@proton.me>
 //
 // This Source Code Form is subject to the terms of the Mozilla Public
-// License, v. 2.0. If a copy of the Mozilla Public
-// License, v. 2.0. If a copy of the Mozilla Public
-// along with this program.  If not, see <https://www.gnu.org/licenses/>.
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 // tests/passes/basic_block_split/test_ir_max_blocks_skip.rs
 //
-// 场景：块数超过 max_total_blocks 的函数整函数跳过（此处 loopy 有 3 块，
-// 上限设 2）；块数不超限的函数正常切分。
+// 场景：可配置块数安全阈值 skip_total_blocks 生效：giant 共 513 个基本块，
+// 阈值 512 下整函数跳过；块数不超限的 normal 正常切分。
 
 #[path = "../../common/mod.rs"]
 mod common;
@@ -28,67 +27,29 @@ fn func_region<'a>(ir: &'a str, name: &str) -> &'a str {
 #[test]
 fn run() {
     let toml = r#"
-        [rust_toolchain]
-        toolchain = "__TEST_TOOLCHAIN__"
-
         [basic_block_split]
         enabled = true
         other_pct = 100
-        max_total_blocks = 2
+        split_pct = 100
+        skip_total_blocks = 512
     "#;
 
-    let (ir, _logs) = common::run_opt("basic_block_split", "bbs.ll", "bbs,verify", toml);
-
-    let loopy = func_region(&ir, "loopy");
-    assert!(
-        !loopy.contains("bbs.split"),
-        "块数超限的函数应整函数跳过:\n{loopy}"
+    let (ir, _logs) = common::run_opt(
+        "basic_block_split",
+        "bbs_many_blocks.ll",
+        "bbs,verify",
+        toml,
     );
 
-    let long_straight = func_region(&ir, "long_straight");
+    let giant = func_region(&ir, "giant");
     assert!(
-        long_straight.contains("bbs.split"),
-        "块数不超限的函数应正常切分:\n{long_straight}"
-    );
-}
-
-#[test]
-fn target_func_rule_overrides_apply_per_function() {
-    let toml = r#"
-        [rust_toolchain]
-        toolchain = "__TEST_TOOLCHAIN__"
-
-        [basic_block_split]
-        enabled = true
-        other_pct = 100
-        max_total_blocks = 512
-
-        [[target_func.rules]]
-        func = "loopy"
-        passes = { basic_block_split = { max_total_blocks = 2 } }
-
-        [[target_func.rules]]
-        func = "long_straight"
-        passes = { basic_block_split = { max_added_blocks = 0 } }
-    "#;
-
-    let (ir, _logs) = common::run_opt("basic_block_split", "bbs.ll", "bbs,verify", toml);
-
-    let loopy = func_region(&ir, "loopy");
-    assert!(
-        !loopy.contains("bbs.split"),
-        "规则覆盖 max_total_blocks = 2 应跳过 loopy:\n{loopy}"
+        !giant.contains("bbs.split"),
+        "块数超过 skip_total_blocks = 512 的函数应整函数跳过:\n{giant}"
     );
 
-    let long_straight = func_region(&ir, "long_straight");
+    let normal = func_region(&ir, "normal");
     assert!(
-        !long_straight.contains("bbs.split"),
-        "规则覆盖 max_added_blocks = 0 应阻止 long_straight 切分:\n{long_straight}"
-    );
-
-    let switch_phi = func_region(&ir, "switch_phi");
-    assert!(
-        switch_phi.contains("bbs.split"),
-        "未覆盖配置的函数应继续按全局配置切分:\n{switch_phi}"
+        normal.contains("bbs.split"),
+        "块数不超限的函数应正常切分:\n{normal}"
     );
 }

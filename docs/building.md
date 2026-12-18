@@ -13,8 +13,8 @@ Albedollvm 通过 Cargo 特性选择 LLVM 主版本，支持 LLVM 21 ~ 23，默�
 - 每次构建**必须且只能启用一个** `llvm*` 特性；同时启用多个或全部不启用都会在编译期得到明确错误。
 - `inkwell` 及与版本匹配的 `llvm-sys` 互操作层始终启用。
 - 当前绑定的 LLVM 主版本可通过 `llvm_pass::LLVM_VERSION_MAJOR` 获取。
-- 插件、宿主 `opt` / `rustc` 与 `[rust_toolchain] toolchain` 三者的 LLVM 主版本必须一致。
-- 使用 `stub_mem_builtins` 或 `basic_block_split` 的不透明谓词桩时，`[rust_toolchain] toolchain` 还需安装 `rust-src`。
+- 插件、宿主 `opt` / `rustc` 与 `[rust_toolchain] toolchain` 三者的 LLVM 主版本必须一致（该约束实际用于启用 rs2ir 的 Pass 及其运行期桩）。
+- 使用依赖 `rs2ir` 的 Pass（`slice_obfuscation`、`resolve_declare`、`control_flow_entanglement` 谓词桩、`control_flow_flattening` PRNG helper、`anti_disassembly` 模板）时，`[rust_toolchain] toolchain` 的 LLVM 主版本必须与插件一致；启用 `stub_mem_builtins` 或需要 `-Z build-std` 回退（如目标标准库未安装的交叉构建）时，还需在该工具链安装 `rust-src`。
 
 ## 构建命令
 
@@ -40,9 +40,9 @@ LLVM_SYS_221_PREFIX=/opt/llvm-22 \
 `.github/workflows/ci.yml` 在 push / pull request 到 `main` 时执行以下验证（不含发布）：
 
 - `rustfmt` 格式检查与 `symbols` 资产校验；
-- LLVM 21 ~ 23 全矩阵的 `cargo check --all-targets` 与 `clippy -D warnings`；
-- LLVM 21 ~ 23 的完整测试矩阵：安装与 LLVM 主版本匹配的 Rust 工具链及 `rust-src`，运行全部单元测试、IR 测试、Cargo 端到端测试与 Linux / macOS → Windows 交叉编译测试（Linux 任务安装 `wine` / `wine64` 与 `gcc-mingw-w64-x86-64`，macOS 任务安装 Homebrew `mingw-w64`、Rosetta 2 与 Gcenx Wine）；
-- 所有 push（含 `main`）与 PR 的提交信息包含 `[TEST_PASSES pass1,pass2]` 时，仅运行对应 Pass 的集成测试；无标记或手动触发仍执行全量测试；
+- LLVM 21 ~ 23 的矩阵化 `cargo check --all-targets` 与 `clippy -D warnings`（Linux 覆盖 LLVM 21/22/23；Windows 仅 LLVM 21-link；macOS 仅 LLVM 21）；
+- 平台测试矩阵：Linux 覆盖 LLVM 21/22/23，Windows 仅 LLVM 21 且只运行 `cargo test --lib`（加载型 IR / Cargo e2e 测试因双 LLVM 实例限制跳过），macOS 覆盖 LLVM 23；安装与 LLVM 主版本匹配的 Rust 工具链及 `rust-src`，Linux / macOS 另运行 Cargo 端到端测试与 Linux / macOS → Windows 交叉编译测试（Linux 任务安装 `wine` / `wine64` 与 `gcc-mingw-w64-x86-64`，macOS 任务安装 Homebrew `mingw-w64`、Rosetta 2 与 Gcenx Wine）；
+- 所有 push（含 `main`）与 PR 的提交信息包含 `[TEST_PASSES pass1,pass2]` 时，Linux/macOS 仅运行对应 Pass 的集成测试；定向模式下 Windows 不运行测试（仅非定向模式运行 `--lib`）；无标记或手动触发执行全量测试；
 - MSRV `1.92` + LLVM 23 的 `cargo check`，以及 LLVM 23 下的 `cargo doc -D warnings`。
 
 本地分级验证命令、工具链探测规则与测试体系见 [CONTRIBUTING.md](../CONTRIBUTING.md) 与 [testing.md](testing.md)。

@@ -23,14 +23,11 @@
 - ELF 扫描 `lib-unknown-sys` 的 `SYSTEM_DIRS`（`/lib*`、`/usr/lib*` 及各
   multiarch 目录），只收录 resolver 能成功返回的符号：过滤 TLS、地址 0、
   hidden/internal 可见性以及非 `GLOBAL/WEAK/GNU_UNIQUE` binding。
-- Mach-O 默认只扫描 resolver auto-open 的 `usr/lib` / `usr/lib/system`；
+- Mach-O 默认扫描 resolver auto-open 目录 `usr/lib`、`usr/lib/system`、`System/Cryptexes/OS/usr/lib`、`Library/Apple/usr/lib`；
   需要放宽到 Frameworks 时显式加 `--macos-frameworks`。`.tbd` 只收
   `symbols` / `weak-def-symbols`，跳过 `thread-local-symbols`。
 - COFF 同时收录 `_foo@12` 等 32 位修饰名，供 `alt_name()` 回退匹配。
 - 生成时按 `deny-exact.txt` / `deny-prefixes.txt` 剔除条目。
-
-> 迁移到资产化维护时 `macho.symbols` 为空；首次
-> `.github/workflows/symbols.yml` 运行会从 macOS SDK 补全。
 
 ## 格式
 

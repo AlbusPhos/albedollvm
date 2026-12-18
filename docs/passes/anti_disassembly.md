@@ -3,7 +3,7 @@
 通过 [`anti-disassembly`](https://crates.io/crates/anti-disassembly) 过程宏编译反反汇编内联汇编模板函数，并在选定函数的入口块及可选中间基本块中注入对模板函数的调用；随后由原生 LLVM `AlwaysInlinerPass` 将模板内联到调用点，再由 `GlobalDCEPass` 清理已无引用的 internal 模板函数。
 
 > [!IMPORTANT]
-> 本 Pass 当前仅支持 `x86_64` 与 `x86` 目标架构；其他架构会记录警告并跳过，不修改 IR。
+> 本 Pass 支持 `x86_64`、`x86` 与 `aarch64` 目标架构（LLVM 的 `arm64-*` 三元组别名也映射为 `aarch64`）；其他架构会记录警告并跳过，不修改 IR。
 
 ## 效果展示
 
@@ -43,7 +43,7 @@ asm_garbage = 2
 | `asm_count` | `u8` | `1` | 传给 `anti_disassembly!(count = ...)` 的每个注入点 gadget 数量，允许范围 `1..=8` |
 | `asm_garbage` | `u8` | `2` | 传给 `anti_disassembly!(garbage = ...)` 的垃圾字节基准大小，允许范围 `1..=64` |
 
-`red-zone-safety` 是临时模板工程的固定编译特性，不能通过配置关闭。
+`red-zone-safety` 是临时模板工程的固定编译特性，不能通过配置关闭（在 `x86_64` 目标上保护 red zone，对其他架构无影响）。
 
 
 ## 与 `target_func` 的配合
@@ -94,7 +94,7 @@ asm_garbage = 16
 - `musttail` 调用：入口注入可正常进行（位于 `musttail call` 之前，不破坏与 `ret` 的相邻关系）；包含 `musttail` 的中间块仍跳过；
 - 跳过首条指令为 `landingpad`、含 token 型指令的块；
 - 跳过以 `catchswitch` / `cleanupret` / `catchret` / `resume` / `indirectbr` / `callbr` 终结的块；
-- 每个注入点对应一次独立的 `anti_disassembly!` 宏展开模板，避免所有位置复用同一份随机汇编；
+- 每个注入点对应一次独立的 `anti_disassembly!` 宏展开模板，避免所有位置复用同一份随机汇编；模板编译按目标三元组传入 `arch = "x86" | "x86_64" | "aarch64"`，`arm64-*` 三元组归一为 `aarch64`；
 - 模板函数链接后设为 `internal`，清除 `noinline` 并显式设置 `alwaysinline` 与 `nounwind`，同时移除临时函数自带的 `target-cpu` / `target-features` / `tune-cpu` 字符串属性，避免与宿主函数的属性不兼容导致 `AlwaysInliner` 拒绝内联。
 
 ## 原生管线
@@ -107,12 +107,12 @@ AntiDisassemblyPass
   → GlobalDCEPass
 ```
 
-`AlwaysInlinerPass` 内联模板函数并保留内联汇编的 `sideeffect`、`alignstack`、`inteldialect` 与约束字符串；`GlobalDCEPass` 清理已无引用的 internal 模板函数。测试或调试时可通过 `-C passes=ad,verify` 追加 LLVM verifier。
+`AlwaysInlinerPass` 内联模板函数并保留内联汇编的 `sideeffect`、`alignstack`、`inteldialect`（`x86` / `x86_64`）与约束字符串；`GlobalDCEPass` 清理已无引用的 internal 模板函数。测试或调试时可通过 `-C passes=ad,verify` 追加 LLVM verifier。
 
 ## 限制与注意事项
 
-- 仅支持 `x86` / `x86_64`，AArch64 等其他架构会跳过；
-- `anti_disassembly!` 会真实执行栈操作与内联汇编，固定使用 `red-zone-safety`；
+- 支持 `x86` / `x86_64` / `aarch64` 目标架构，RISC-V、ARM32 等其他架构会跳过；
+- `anti_disassembly!` 会真实执行栈操作与内联汇编，固定使用 `red-zone-safety`（`x86_64` red zone 保护）；
 - 入口注入发生在 LLVM IR 入口块；最终机器码中编译器仍可能在最前面生成函数 prologue，但注入会稳定位于入口区域、首条业务分支之前；
 - 入口块不满足安全条件（如 `landingpad` / token / `indirectbr` / `callbr` 入口）时整函数不注入，以保证“有注入即有关键入口保护”；`invoke` 与 `musttail` 入口已支持注入；
 - 模板函数按注入点数量在编译期生成，注入点较多时会增加编译时间与代码体积，建议通过 `insert_count_max`、`insert_pct` 与 `other_pct` 控制规模；

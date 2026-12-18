@@ -290,7 +290,19 @@ impl ModulePass for RustRemovePanicPass {
             })
             .collect();
 
-        if targets.is_empty() {
+        if targets.is_empty()
+            || !targets.iter().any(|&function| {
+                !function.as_global_value().is_declaration()
+                    || find_direct_call_site(function).is_some()
+            })
+        {
+            if !targets.is_empty() {
+                pdebug!(
+                    tag,
+                    module,
+                    "panic 相关目标均无函数体或直接调用点，无需改写"
+                );
+            }
             return PreservedAnalyses::All;
         }
 

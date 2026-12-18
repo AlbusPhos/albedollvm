@@ -12,10 +12,8 @@
 // 场景：效果验证——真实 Cargo 工程在 bbs 下编译并运行，
 // 直块/循环/match/递归的语义自检全部通过。
 //
-// 只用 target_func 把 atest 自身设为强制目标（other_pct 与 mandatory_blocks
-// 归零）：与本项目其它 Pass 的 e2e 策略一致，不把 std/core 等依赖纳入；
-// 全量 other_pct=100 作用于 build-std 的各 crate 时，macOS 上实测会因谓词桩
-// 链入早期模块而在启动期崩溃。
+// 只用 target_func 把 atest 自身设为强制目标（other_pct 归零）：
+// 与本项目其它 Pass 的 e2e 策略一致，不把 std/core 等依赖纳入。
 
 #[path = "../../common/mod.rs"]
 mod common;
@@ -30,8 +28,6 @@ fn run() {
         [basic_block_split]
         enabled = true
         other_pct = 0
-        mandatory_blocks = 0
-        pred_level = "mixed"
 
         [[target_func.rules]]
         path = ["atest"]

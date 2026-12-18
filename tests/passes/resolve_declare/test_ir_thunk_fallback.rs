@@ -61,7 +61,7 @@ fn run() {
         "跳板数量不匹配，日志:\n{logs}"
     );
     assert!(
-        logs.contains("彻底移除 6 个外部声明，保留 0 个常量级引用声明"),
+        logs.contains("彻底移除 6 个外部声明，保留 0 个声明"),
         "解析统计不匹配，日志:\n{logs}"
     );
     // 白名单闸门在抽样 / target_func 之后拦截：2 个 Mangled + 2 个非系统 C 符号

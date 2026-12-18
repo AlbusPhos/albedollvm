@@ -8,10 +8,12 @@
 
 // src/passes/mod.rs
 
+pub mod affine_encoding;
 pub mod anti_disassembly;
 pub mod basic_block_split;
+pub mod control_flow_entanglement;
 pub mod control_flow_flattening;
-pub mod instruction_substitute;
+pub mod mixed_boolean_arithmetic;
 pub mod remove_leak;
 pub mod resolve_declare;
 pub mod rust_remove_panic;
@@ -24,6 +26,10 @@ mod tests {
 
     #[test]
     fn module_pass_names_are_pascal_case() {
+        assert_eq!(
+            ModulePass::name(&affine_encoding::AffineEncodingPass),
+            "AffineEncoding"
+        );
         assert_eq!(
             ModulePass::name(&anti_disassembly::AntiDisassemblyPass),
             "AntiDisassembly"
@@ -46,12 +52,16 @@ mod tests {
             "BasicBlockSplit"
         );
         assert_eq!(
+            ModulePass::name(&control_flow_entanglement::ControlFlowEntanglementPass),
+            "ControlFlowEntanglement"
+        );
+        assert_eq!(
             ModulePass::name(&control_flow_flattening::ControlFlowFlatteningPass),
             "ControlFlowFlattening"
         );
         assert_eq!(
-            ModulePass::name(&instruction_substitute::InstructionSubstitutePass),
-            "InstructionSubstitute"
+            ModulePass::name(&mixed_boolean_arithmetic::MixedBooleanArithmeticPass),
+            "MixedBooleanArithmetic"
         );
     }
 }

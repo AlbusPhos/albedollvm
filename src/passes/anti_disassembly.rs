@@ -48,6 +48,8 @@ fn arch_from_triple(triple: &str) -> Option<&'static str> {
     match triple.split('-').next().unwrap_or("") {
         "x86_64" => Some("x86_64"),
         "x86" | "i386" | "i486" | "i586" | "i686" => Some("x86"),
+        // LLVM 在 Apple 平台使用 `arm64-*` 三元组别名表示 AArch64。
+        "aarch64" | "arm64" => Some("aarch64"),
         _ => None,
     }
 }
@@ -448,5 +450,22 @@ impl ModulePass for AntiDisassemblyPass {
             sites.len()
         );
         PreservedAnalyses::None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::arch_from_triple;
+
+    #[test]
+    fn arch_from_triple_maps_supported_arches() {
+        assert_eq!(arch_from_triple("x86_64-unknown-linux-gnu"), Some("x86_64"));
+        assert_eq!(arch_from_triple("i686-unknown-linux-gnu"), Some("x86"));
+        assert_eq!(
+            arch_from_triple("aarch64-unknown-linux-gnu"),
+            Some("aarch64")
+        );
+        assert_eq!(arch_from_triple("arm64-apple-darwin"), Some("aarch64"));
+        assert_eq!(arch_from_triple("riscv64-unknown-linux-gnu"), None);
     }
 }

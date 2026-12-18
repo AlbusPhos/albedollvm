@@ -6,7 +6,7 @@
 tests/passes/<pass>/test_<layer>_<scenario>.rs
 ```
 
-Cargo 目标名统一为 `<pass>_<layer>_<scenario>`；场景配置就近内联，公共 harness 位于 `tests/common/mod.rs`。规范性要求（测试命名、必选文件、`[[test]]` 注册、日志契约等）见 [CONTRIBUTING.md](../CONTRIBUTING.md)。
+Cargo 目标名统一为 `<pass>_<layer>_<scenario>`；场景配置就近内联，公共 harness 位于 `tests/common/mod.rs`。公共 harness 通过 `object` crate 统一解析 ELF / PE / Mach-O 编译产物的导入表（含 Mach-O fat），不依赖外部 `nm`。规范性要求（测试命名、必选文件、`[[test]]` 注册、日志契约等）见 [CONTRIBUTING.md](../CONTRIBUTING.md)。
 
 ## 测试分层
 
@@ -14,7 +14,7 @@ Cargo 目标名统一为 `<pass>_<layer>_<scenario>`；场景配置就近内联�
 |---|---|---|---|
 | IR 级 | `tests/passes/<pass>/demo_llvm_ir/` + `test_ir_*.rs` | 验证 IR 变换形态、跳过条件、配置开关；通过 `opt-<LLVM_VERSION_MAJOR>`（如 `opt-23`）加载插件运行指定 Pass | 每次改动 IR 生成或改写逻辑 |
 | Cargo 效果 | `demo_cargo/` + `test_cargo_e2e.rs` | 验证编译期与运行期可见效果（字符串擦除、运行期解密、panic 终止、导入表收敛、零导入等） | 每次改动用户可见功能 |
-| 交叉编译 | `demo_cargo/` + `test_cargo_cross_{linux,macos}_x86_64-pc-windows-gnu.rs` | 以 `x86_64-pc-windows-gnu` 交叉编译每个 Pass 的 demo，在 Linux / macOS 上通过 Wine 运行验证效果与运行期正确性，并做 PE 静态校验 | 改动 Cargo 构建、目标平台相关代码或 Pass 行为时 |
+| 交叉编译 | `demo_cargo/` + `test_cargo_cross_{linux,macos}_x86_64-pc-windows-gnu.rs` | 以 `x86_64-pc-windows-gnu` 交叉编译每个 Pass 的 demo，在 Linux / macOS 上通过 Wine 运行验证效果与运行期正确性；部分 Pass 另做 PE 静态断言 | 改动 Cargo 构建、目标平台相关代码或 Pass 行为时 |
 | 语义压测 | `tests/samples/poj_cargo` + `test_cargo_stress.rs` | 验证**不破坏程序语义**：控制流与 PHI、并发与 TLS、原子操作、FFI 与 C++ 桥接、内联汇编、SIMD、unwind、正则与压缩、本地 HTTP 服务 | 每次改动 Pass 本体或共享 `ir_utils` |
 
 - `demo_cargo` 是各 Pass 独立的最小 Cargo 工程，使用与所选 LLVM 版本匹配的 Rust 工具链（自动探测，可用 `OLLVM_TEST_TOOLCHAIN` 覆盖）+ `-Z build-std` 编译。
@@ -35,9 +35,9 @@ Cargo 目标名统一为 `<pass>_<layer>_<scenario>`；场景配置就近内联�
 每个 Pass 目录均提供两个目标为 `x86_64-pc-windows-gnu` 的交叉编译用例：
 
 - `test_cargo_cross_linux_x86_64-pc-windows-gnu.rs`（Cargo 目标名 `<pass>_cargo_cross_linux_x86_64_pc_windows_gnu`）：`#![cfg(target_os = "linux")]` 门控；构建 PE 后由 harness 自动通过 `wine` / `wine64` 运行，验证效果与运行期正确性。
-- `test_cargo_cross_macos_x86_64-pc-windows-gnu.rs`（Cargo 目标名 `<pass>_cargo_cross_macos_x86_64_pc_windows_gnu`）：`#![cfg(target_os = "macos")]` 门控；构建 PE 后同样由 harness 调用 Wine 运行，并保留 PE 静态效果断言。
-- harness 为非 Windows 宿主上的 `.exe` 自动选择 Wine；测试配置中的 `[rust_toolchain] target` 与构建 target 保持一致。
-- 各 Pass 验证内容与对应 `test_cargo_e2e.rs` 对齐：`remove_leak` / `slice_obfuscation` 检查 PE 中明文擦除与运行期解密，`rust_remove_panic` 检查 Wine 下的异常终止与无 panic 文本，`resolve_declare` 检查 PE 导入表差分与运行期 ABI 自检，`basic_block_split` 检查谓词桩链接与完整语义自检，`anti_disassembly` 检查 x86 / x86_64 模板注入后的运行期语义，`control_flow_flattening` 检查平坦化后的递归 / 循环 / 多线程语义自检与 PRNG helper 的 Windows 链接，`instruction_substitute` 检查 MBA 替换与常量分裂后的完整语义自检。
+- `test_cargo_cross_macos_x86_64-pc-windows-gnu.rs`（Cargo 目标名 `<pass>_cargo_cross_macos_x86_64_pc_windows_gnu`）：`#![cfg(target_os = "macos")]` 门控；构建 PE 后同样由 harness 调用 Wine 运行，部分用例另保留 PE 静态效果断言。
+- harness 为非 Windows 宿主上的 `.exe` 自动选择 Wine；跨目标构建由 harness 注入 `OLLVM_TEST_TARGET` 保证 rs2ir 目标一致（使用自有 TOML 的用例也应保持 `[rust_toolchain] target` 与构建 target 一致）。
+- 各 Pass 验证内容与对应 `test_cargo_e2e.rs` 对齐：`remove_leak` / `slice_obfuscation` 检查 PE 中明文擦除与运行期解密，`rust_remove_panic` 检查 Wine 下的异常终止与无 panic 文本，`resolve_declare` 检查 PE 导入表差分与运行期 ABI 自检，`basic_block_split` 检查纯切分语义自检，`control_flow_entanglement` 检查谓词桩链接与完整语义自检，`anti_disassembly` 检查 x86_64 交叉构建下的运行期语义（AArch64 模板编译与 IR 注入由 `test_ir_aarch64` 覆盖），`control_flow_flattening` 检查平坦化后的递归 / 循环 / 多线程语义自检与 PRNG helper 的 Windows 链接，`mixed_boolean_arithmetic` 检查纯 MBA 标量/向量替换后的完整语义自检，`affine_encoding` 检查仿射编码与边界解码后的完整语义自检。
 - 跨目标运行时，测试 harness 会向 `rs2ir` 注入与本次构建一致的 `OLLVM_TEST_TARGET`；若目标工具链未安装对应目标标准库，`rs2ir` 会自动回退到 `-Z build-std`（`allocator = "std"` 时含 `std`），仅需 `rust-src`。
 - 本机依赖：
   - Linux：Wine 与 MinGW-w64 交叉链接器，例如 Debian / Ubuntu：
@@ -51,9 +51,9 @@ Cargo 目标名统一为 `<pass>_<layer>_<scenario>`；场景配置就近内联�
 
 ## 工具链自动探测与 LLVM 版本
 
-> 项目支持范围为 LLVM 21 ~ 23。`resolve_declare` / `slice_obfuscation` / `anti_disassembly` 的测试会调用 `rs2ir`，其临时工程依赖要求 Rust 1.92+；LLVM 21 ~ 23 都有满足条件的匹配工具链，因此三版均可运行完整测试。`slice_obfuscation` 压测按 `module` 规则混淆样例自身的全部常量数组，避免 `other_pct = 100` 全量抽样在大依赖（如 `gimli`）上触发数分钟的单次 IR 合成。
+> 项目支持范围为 LLVM 21 ~ 23。`resolve_declare` / `slice_obfuscation` / `anti_disassembly` / `control_flow_entanglement` / `control_flow_flattening` 的测试会调用 `rs2ir`，其临时工程依赖要求 Rust 1.92+；LLVM 21 ~ 23 都有满足条件的匹配工具链，因此三版均可运行完整测试。`slice_obfuscation` 压测按 `module` 规则混淆样例自身的全部常量数组，避免 `other_pct = 100` 全量抽样在大依赖（如 `gimli`）上触发数分钟的单次 IR 合成。
 
-工具链自动探测优先使用 `OLLVM_TEST_TOOLCHAIN`（会校验 LLVM 主版本）；未设置时通过 `rustup toolchain list` 枚举本机工具链，按 `tests/common/toolchain.rs` 的 LLVM ↔ Rust 规则表排序，再用 `rustc -vV` 实测裁决。匹配 LLVM 但缺少 `rust-src` 时，纯 IR 测试仍可运行；Cargo 端到端测试会在启动前给出 `rustup component add rust-src` 的安装提示。
+工具链自动探测优先使用 `OLLVM_TEST_TOOLCHAIN`（会校验 LLVM 主版本）；未设置时通过 `rustup toolchain list` 枚举本机工具链，按 `tests/common/toolchain.rs` 的 LLVM ↔ Rust 规则表排序，再用 `rustc -vV` 实测裁决。匹配 LLVM 但缺少 `rust-src` 时，不触发 `rs2ir` / `-Z build-std` 的纯 IR 测试仍可运行；需要 `rust-src` 的场景（`stub_mem_builtins`、`-Z build-std` 回退与 Cargo 端到端测试）会给出 `rustup component add rust-src` 的安装提示。
 
 ## 常用命令
 

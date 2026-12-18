@@ -20,7 +20,7 @@ LLVM 主版本通过互斥 Cargo 特性选择（必须且只能启用一个）�
 
 - 插件、宿主 `rustc` 与 `opt-<major>` 的 LLVM 主版本必须一致，当前绑定版本见 `llvm_pass::LLVM_VERSION_MAJOR`；非标准 LLVM 安装路径需同时指定 `LLVM_CONFIG_PATH` 与对应 `LLVM_SYS_*_PREFIX`（示例见 [docs/building.md](docs/building.md)）。
 - 构建：`cargo build --release`（默认 llvm23）；切换版本用 `--no-default-features --features llvm<XX>`；Windows 使用 `llvm*-link` 特性。
-- `rs2ir`（`stub_mem_builtins`、不透明谓词桩）与全部 Cargo 端到端测试需要匹配工具链安装 `rust-src`；缺组件时测试会提前失败并提示 `rustup component add rust-src`。纯 IR 测试不依赖匹配工具链与 `rust-src`。
+- `rs2ir` 被 `slice_obfuscation`、`resolve_declare`、`control_flow_entanglement`（谓词桩）、`control_flow_flattening`（PRNG helper）、`anti_disassembly`（模板）使用，要求 `[rust_toolchain] toolchain` 的 LLVM 主版本与插件一致；`stub_mem_builtins` 与需要 `-Z build-std` 回退的场景（全部 Cargo 端到端测试固定使用 `-Z build-std`）还要求匹配工具链安装 `rust-src`，缺组件时测试会提前失败并提示 `rustup component add rust-src`。未包含 `__TEST_TOOLCHAIN__` 占位符的纯 IR 测试不依赖匹配工具链；包含占位符的 IR 测试在展开配置时会探测并要求存在 LLVM 主版本匹配的工具链（其中调用 `rs2ir` 且触发 `-Z build-std` 回退的用例同样需要 `rust-src`）。
 - 工具链探测：`OLLVM_TEST_TOOLCHAIN` 优先级最高并校验 LLVM 主版本；未设置时由 `tests/common/toolchain.rs` 自动探测。
 - 平台限制：macOS **不要**设全局 `DYLD_LIBRARY_PATH`（`build.rs` 已写 LLVM rpath，避免干扰宿主 rustc）；Windows 插件以 `llvm21-link` 静态链接形成 LLVM 双实例，加载型测试（`opt` IR、Cargo e2e）不可行，仅可跑 `--lib`，完整测试请在 WSL2 中进行。
 - Linux → Windows 交叉编译运行测试依赖 `wine` / `wine64` 与 MinGW-w64 链接器 `x86_64-w64-mingw32-gcc`（Debian / Ubuntu：`sudo apt-get install -y wine wine64 gcc-mingw-w64-x86-64`）；macOS → Windows 交叉编译测试依赖 Homebrew `mingw-w64` 与 Gcenx 提供的 x86_64 Wine（Homebrew 的 `wine-stable` cask 自 2026-09-01 起因 Gatekeeper 校验失败被禁用，`--no-quarantine` 已移除），Apple Silicon 还需 Rosetta 2。两类用例的目标三元组均为 `x86_64-pc-windows-gnu`，非对应平台通过文件级 `#![cfg(...)]` 跳过；CI Linux 任务安装 Wine / MinGW-w64，macOS 任务安装 `mingw-w64`、Rosetta 2 与 Gcenx Wine。
@@ -30,12 +30,12 @@ LLVM 主版本通过互斥 Cargo 特性选择（必须且只能启用一个）�
 | 层级 | 命令 | 依赖 |
 |---|---|---|
 | L0 | `cargo fmt --all -- --check`；`cargo xtask symbols check`；`cargo test -p xtask --locked`；`cargo clippy -p xtask --all-targets --locked -- -D warnings` | stable |
-| L1 | `cargo check --all-targets --no-default-features --features llvm<XX> --locked`；`cargo clippy --all-targets --no-default-features --features llvm<XX> -- -D warnings`；`RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --no-default-features --features llvm23 --locked` | LLVM `<XX>` |
+| L1 | `cargo check --all-targets --no-default-features --features llvm<XX> --locked`；`cargo clippy --all-targets --no-default-features --features llvm<XX> --locked -- -D warnings`；`RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --no-default-features --features llvm23 --locked` | LLVM `<XX>` |
 | L2 | `cargo test --test <pass>_<layer>_<scenario>` | 按用例层 |
 | L3 | `OLLVM_TEST_TOOLCHAIN=<钉版> cargo test --no-default-features --features llvm<XX> --locked` | 匹配工具链 + `rust-src` |
 
 - CI 在 push / PR 到 `main` 时执行 `fmt`、`symbols`、LLVM 21~23 的 `check` + `clippy`、完整测试矩阵、MSRV（`1.92.0` + `llvm23`）与 `docs`。
-- 所有 push（含 `main`）与 PR 的提交信息包含 `[TEST_PASSES pass1,pass2]` 时，`test` 矩阵只运行对应 Pass 的集成测试（目录名或短名 `rl`/`rp`/`so`/`rd`/`bbs`/`cff`/`ad`/`is`）；无标记或手动触发仍运行全量测试，定向模式不运行 `--lib` 与 `tests/toolchain_rules.rs`。本地预览：`cargo xtask ci-test-plan --message "[TEST_PASSES <pass>]"`。
+- 所有 push（含 `main`）与 PR 的提交信息包含 `[TEST_PASSES pass1,pass2]` 时，`test` 矩阵只运行对应 Pass 的集成测试（目录名或短名 `rl`/`rp`/`so`/`rd`/`bbs`/`cfe`/`cff`/`ad`/`mba`/`ae`）；无标记或手动触发仍运行全量测试，定向模式不运行 `--lib` 与 `tests/toolchain_rules.rs`。本地预览：`cargo xtask ci-test-plan --message "[TEST_PASSES <pass>]"`。
 - 测试调试：`cargo test --test <name> -- --nocapture`；`OLLVM_TEST_TARGET=<triple>` 覆盖目标三元组；插件日志级别由 harness 控制（IR 为 DEBUG，Cargo e2e 为 INFO）。
 
 ## 2. 新增 Pass 与测试落点
@@ -46,7 +46,7 @@ LLVM 主版本通过互斥 Cargo 特性选择（必须且只能启用一个）�
 
 | # | 位置 | 必须动作 |
 |---|---|---|
-| 1 | `src/passes/<pass>.rs` + `src/passes/mod.rs` | 实现 `ModulePass`；定义 `pub const PASS_NAME: &str` 并由 `name()` 返回；声明模块 |
+| 1 | `src/passes/<pass>.rs` + `src/passes/mod.rs` | 实现 `ModulePass`；定义 `PASS_NAME: &str`（可见性不限）并由 `name()` 返回；声明模块 |
 | 2 | `src/utils/conf/<pass>.rs` + `src/utils/conf.rs` | 配置结构体（`#[serde(default)]` + 手写 `Default`）；字段挂载到 `OllvmConfig`；有校验则实现 `finalize()` 并登记进 `OllvmConfig::load()` |
 | 3 | `tests/passes/<pass>/` | 建立独立测试目录（结构见 §2.2） |
 | 4 | `Cargo.toml` | 为每个测试文件显式注册 `[[test]]`，`name = <pass>_<layer>_<scenario>`，全局唯一 |
@@ -79,7 +79,7 @@ tests/passes/<pass>/
 │   ├── Cargo.lock
 │   └── src/main.rs
 ├── demo_llvm_ir/            # 最小 LLVM IR 样本（按场景拆文件）
-├── test_ir_disabled.rs      # 必选：禁用时跳过且 IR 保持不变
+├── test_ir_disabled.rs      # 推荐：禁用时跳过且 IR 保持不变（当前除 rust_remove_panic 外各 Pass 均提供）
 ├── test_ir_<scenario>.rs    # IR 级场景测试
 ├── test_cargo_e2e.rs        # 必选：demo_cargo 编译 + 运行期自检通过
 ├── test_cargo_cross_linux_x86_64-pc-windows-gnu.rs  # 可选：Linux 交叉编译 Windows + Wine 运行
@@ -96,7 +96,7 @@ tests/passes/<pass>/
    mod common;
    ```
    （顶层 `tests/toolchain_rules.rs` 使用 `#[path = "common/mod.rs"]`。）
-4. 场景配置 TOML 就近内联为 `r#"..."#`；需要探测工具链时填写 `toolchain = "__TEST_TOOLCHAIN__"` 占位符。harness 仅在检测到该占位符时探测本机工具链，保证纯 IR 测试在无匹配工具链的机器上仍可独立运行。
+4. 场景配置 TOML 就近内联为 `r#"..."#`；需要探测工具链时填写 `toolchain = "__TEST_TOOLCHAIN__"` 占位符。harness 仅在检测到该占位符时探测本机工具链，保证未使用 `rs2ir` 的纯 IR 测试在无匹配工具链的机器上仍可独立运行；包含占位符的 IR 测试会要求存在 LLVM 主版本匹配的工具链。
 5. IR 级测试统一调用 `common::run_opt("<pass>", "<sample>.ll", "<短名>,verify", toml)`；平台专属用例使用文件级门控（如 `#![cfg(target_os = "linux")]`）。
 6. 构建、运行与符号解析等公共能力统一调用 `tests/common/mod.rs`，禁止在单个测试文件内重复实现；同一配置组合必须保持固定 `suite_tag`，避免缓存失效导致重复编译标准库。
 7. `demo_cargo` 只写验证该 Pass 效果所需的最小代码；通用语言特性与运行时语义回归统一交给 `tests/samples/poj_cargo`。
@@ -121,7 +121,7 @@ path = "tests/passes/slice_obfuscation/test_cargo_e2e.rs"
 |---|---|---|
 | IR 级 | `demo_llvm_ir/` + `test_ir_*.rs` | 验证 IR 变换形态、跳过条件、配置开关 |
 | Cargo 效果 | `demo_cargo/` + `test_cargo_e2e.rs` | 验证编译期与运行期可见效果（擦除/解密、panic 终止、导入表收敛等） |
-| 交叉编译 | `demo_cargo/` + `test_cargo_cross_{linux,macos}_x86_64-pc-windows-gnu.rs` | 验证 Linux / macOS → Windows（`x86_64-pc-windows-gnu`）交叉编译，并通过 Wine 运行与 PE 静态校验 |
+| 交叉编译 | `demo_cargo/` + `test_cargo_cross_{linux,macos}_x86_64-pc-windows-gnu.rs` | 验证 Linux / macOS → Windows（`x86_64-pc-windows-gnu`）交叉编译，通过 Wine 运行；部分用例另做 PE 静态断言 |
 | 语义压测 | `tests/samples/poj_cargo` + `test_cargo_stress.rs` | 验证不破坏程序语义（控制流与 PHI、并发与 TLS、原子操作、FFI、内联汇编、SIMD、unwind、正则与压缩、本地 HTTP 服务） |
 
 - `poj_cargo` 使用 `gate` profile（`opt-level = 3` + fat LTO + 单 CGU + `panic = "unwind"`）；默认开启 `panic-probes`，剥离 panic 机制的 Pass（如 `rust_remove_panic`）压测时须通过 `--no-default-features` 关闭。
@@ -133,7 +133,7 @@ path = "tests/passes/slice_obfuscation/test_cargo_e2e.rs"
 
 ### 4.1 配置项
 
-- 配置结构体统一使用 `#[derive(Debug, Clone, Deserialize)] #[serde(default)]`，所有默认值写在手写 `impl Default` 中，不依赖 serde 字段级缺省函数。
+- 顶层 Pass 配置结构体统一使用 `#[derive(Debug, Clone, Deserialize)]` + `#[serde(default)]`（需要严格字段校验时加 `deny_unknown_fields`），默认值写在手写 `impl Default` 中；仅含 `Option` 字段的规则覆盖配置可 `#[derive(Default)]`；列表项规则配置（如 `SliceRuleConfig` / `LeakRuleConfig`）同样应使用结构级 `#[serde(default)]` + 手写 `Default`，禁止新增 serde 字段级缺省函数。
 - 参数校验与归一统一放在 `finalize(&mut self)`：**只 `pwarn!` 并就地修正**（截断或回退默认值），禁止 panic；当 `enabled == false` 时应提前返回。凡实现 `finalize()` 的配置模块，必须在 `OllvmConfig::load()` 的初始化链中显式调用。
 - 接入 `target_func` 规则引擎时：`exclude = true` 的排除规则优先于启用规则；未命中任何规则时返回 `Abstain`，交由 Pass 自身的 `other_pct` 概率参数决定；`scope` 支持 `any`（默认）/ `import` / `definition`；Pass 专有规则配置通过 `PassRule` 枚举包装并在 `TargetFuncConfig::finalize()` 中校验（例如 `resolve_declare.level` 有效范围 `0..=3`，越界值截断为 `3`）。
 - 概率类字段统一使用 `u8` 百分比并在 `finalize()` 中截断至 `100`；预算类字段需明确上限与作用域语义（单函数 / 单基本块 / 单控制流边）。
@@ -165,7 +165,7 @@ path = "tests/passes/slice_obfuscation/test_cargo_e2e.rs"
 
 | 阶段 | 目标与必备交付 | 合并验收 |
 |---|---|---|
-| 1 能实现 | 先编写 `demo_llvm_ir` 与 `demo_cargo` 锚定预期输入输出，再实现 Pass；完成 §2.1 全部落点与同步项；交付 `test_ir_disabled` + 至少一个 `test_ir_<scenario>` + `test_cargo_e2e`；配置仅暴露跑通核心路径所需的最小字段；CHANGELOG 只客观描述已实现效果，不承诺对抗强度或全语法覆盖 | 新增测试目标全绿；`fmt` 与 `clippy -D warnings` 零警告 |
+| 1 能实现 | 先编写 `demo_llvm_ir` 与 `demo_cargo` 锚定预期输入输出，再实现 Pass；完成 §2.1 全部落点与同步项；交付至少一个 `test_ir_<scenario>` + `test_cargo_e2e`（推荐同时提供 `test_ir_disabled`）；配置仅暴露跑通核心路径所需的最小字段；CHANGELOG 只客观描述已实现效果，不承诺对抗强度或全语法覆盖 | 新增测试目标全绿；`fmt` 与 `clippy -D warnings` 零警告 |
 | 2 稳定 | 交付 `test_cargo_stress`（`poj_cargo` 在 `gate` profile 下全部通过）；补齐边界 IR 用例（空/仅声明函数、复杂 PHI、`ConstantExpr`、共享常量、Comdat、WinEH funclet、变参、超大函数、`invoke`/`landingpad`、`musttail` 等）；至少在当前与另一 LLVM 主版本各跑一次全量测试，三特性 `check`/`clippy` 零警告且 `doc -D warnings` 通过；跳过形态写注释与文档；每个 Bug 修复配最小回归测试 | CI 全矩阵通过；无无理由 `#[allow]`、无遗留临时调试开关 |
 | 3 扩展 | 每轮只扩展一个正交维度（`level`、`other_pct`、预算上限、平台/符号覆盖、LLVM 主版本）；配置项变更同步默认值、`finalize()`、`ollvm.toml`、`docs/configuration.md`、`docs/passes/<pass>.md` 与 CHANGELOG（破坏性标 **BREAKING**）；符号扩展须写明数据源并通过 `cargo xtask symbols check`；LLVM 版本扩展须同步 Cargo 特性、`LLVM_SYS_*_PREFIX`、CI 矩阵与 `tests/common/toolchain.rs`；每轮完整重跑阶段 2 全部压测与边界用例，不得降低既有断言强度 | 阶段 2 全量回归通过 + 文档同步 |
 

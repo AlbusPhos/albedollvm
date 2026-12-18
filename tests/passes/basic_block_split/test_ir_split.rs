@@ -9,9 +9,9 @@
 // tests/passes/basic_block_split/test_ir_split.rs
 
 //
-// 场景：启用且概率 100% 时，长直块与循环块被切分并插入不透明谓词守卫边；
-// 按块门控下含 invoke 的函数仅 landingpad 块与 invoke 块本身不切分，其余块正常切分；
-// 过短函数不被切分；全程 verify 通过。
+// 场景：启用且概率 100% 时，长直块与循环块被纯切分（仅留下无条件 br，
+// 不链接谓词桩、不生成垃圾块）；按块门控下含 invoke 的函数仅 landingpad 块
+// 与 invoke 块本身不切分，其余块正常切分；过短函数不被切分；全程 verify 通过。
 
 #[path = "../../common/mod.rs"]
 mod common;
@@ -30,9 +30,6 @@ fn func_region<'a>(ir: &'a str, name: &str) -> &'a str {
 #[test]
 fn run() {
     let toml = r#"
-        [rust_toolchain]
-        toolchain = "__TEST_TOOLCHAIN__"
-
         [basic_block_split]
         enabled = true
         other_pct = 100
@@ -42,24 +39,21 @@ fn run() {
     assert!(logs.contains("BasicBlockSplit"), "logs:\n{logs}");
     assert!(logs.contains("共切分"), "应有切分统计日志:\n{logs}");
 
+    // 纯切分不得引入任何不透明谓词 / ghost 状态 / 克隆垃圾块。
     assert!(
-        ir.contains("@__llvm_ghost_state"),
-        "应创建 ghost_state 全局量:\n{ir}"
+        !ir.contains("load volatile i32"),
+        "纯切分不应创建 state 全局量:\n{ir}"
     );
-    assert!(ir.contains("_llvm_pred_"), "应链接不透明谓词桩:\n{ir}");
+    assert!(
+        !ir.lines().any(|line| line.contains("call i1 @")),
+        "纯切分不应链接不透明谓词桩:\n{ir}"
+    );
+    assert!(!ir.contains("bbs.bogus"), "纯切分不应生成垃圾块:\n{ir}");
 
     let long_straight = func_region(&ir, "long_straight");
     assert!(
         long_straight.contains("bbs.split"),
         "长直块应被切分:\n{long_straight}"
-    );
-    assert!(
-        long_straight.contains("bbs.bogus"),
-        "应存在垃圾块:\n{long_straight}"
-    );
-    assert!(
-        long_straight.contains("call i1 @_llvm_pred_"),
-        "切分边应由谓词调用守卫:\n{long_straight}"
     );
 
     let loopy = func_region(&ir, "loopy");

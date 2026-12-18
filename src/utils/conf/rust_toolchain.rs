@@ -211,9 +211,9 @@ impl RustToolchainConfig {
             return false;
         };
         !segments.is_empty()
-            && segments
-                .iter()
-                .all(|segment| TARGET_DIR_SEGMENT_REGEX.is_match(segment))
+            && segments.iter().all(|segment| {
+                *segment != "." && *segment != ".." && TARGET_DIR_SEGMENT_REGEX.is_match(segment)
+            })
     }
 
     /// 校验是否为合法的分配器选项（`"talc"` | `"libc"` | `"std"`）
@@ -399,6 +399,27 @@ mod tests {
                 ..Default::default()
             };
             cfg.finalize();
+            assert_eq!(cfg.target_dir(), default_target_dir());
+        }
+
+        for dot_segment in [
+            "/tmp/..",
+            "/tmp/.",
+            "/var/cache/../outside",
+            "/../outside",
+            r"C:\cache\..\outside",
+            "C:/cache/./outside",
+            r"\\server\share\..\outside",
+        ] {
+            let mut cfg = RustToolchainConfig {
+                target_dir: dot_segment.to_owned(),
+                ..Default::default()
+            };
+            cfg.finalize();
+            assert!(
+                !RustToolchainConfig::is_valid_target_dir(dot_segment),
+                "应当拒绝含 . / .. 段的绝对路径: {dot_segment}"
+            );
             assert_eq!(cfg.target_dir(), default_target_dir());
         }
 

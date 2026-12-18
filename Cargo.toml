@@ -19,6 +19,37 @@ keywords = ["llvm", "hardening", "obfuscation", "rust"]
 [lib]
 crate-type = ["cdylib"]
 
+[dependencies]
+llvm-pass = { version = "0.4.2", default-features = false, features = ["inkwell"] }
+lib-unknown = { version = "0.8.1", features = ["default"]}
+rustc-demangle = "0.1"
+regex = "1"
+log = "0.4"
+serde = { version = "1.0", features = ["derive"] }
+toml = "1"
+symbolic-demangle = "13.9.0"
+symbolic-common = "13.9.0"
+dashmap = "6"
+rustc-hash = "2"
+base64 = "0.23"
+memchr = "2"
+lz4_flex = { version = "0.14", default-features = false, features = ["std", "safe-decode"] }
+
+
+[dev-dependencies]
+object = { version = "0.41", default-features = false, features = ["read", "std"] }
+
+
+[build-dependencies]
+lz4_flex = { version = "0.14", default-features = false, features = ["std", "safe-encode"] }
+
+
+[profile.release]
+debug = 0
+lto = true
+codegen-units = 1
+
+
 
 # 测试按 Pass 分组维护：tests/passes/<pass>/test_<layer>_<scenario>.rs
 # 约定：一个测试文件只包含一个 `#[test] fn run()`，目标名 = <pass>_<layer>_<scenario>。
@@ -110,6 +141,10 @@ name = "rust_remove_panic_ir_exit"
 path = "tests/passes/rust_remove_panic/test_ir_exit.rs"
 
 [[test]]
+name = "rust_remove_panic_ir_indirect_only"
+path = "tests/passes/rust_remove_panic/test_ir_indirect_only.rs"
+
+[[test]]
 name = "rust_remove_panic_cargo_e2e"
 path = "tests/passes/rust_remove_panic/test_cargo_e2e.rs"
 
@@ -170,10 +205,6 @@ name = "basic_block_split_ir_target_skip"
 path = "tests/passes/basic_block_split/test_ir_target_skip.rs"
 
 [[test]]
-name = "basic_block_split_ir_predicates_survive_optimize"
-path = "tests/passes/basic_block_split/test_ir_predicates_survive_optimize.rs"
-
-[[test]]
 name = "basic_block_split_cargo_e2e"
 path = "tests/passes/basic_block_split/test_cargo_e2e.rs"
 
@@ -190,12 +221,110 @@ name = "basic_block_split_ir_max_blocks_skip"
 path = "tests/passes/basic_block_split/test_ir_max_blocks_skip.rs"
 
 [[test]]
+name = "basic_block_split_ir_budget_split_pct"
+path = "tests/passes/basic_block_split/test_ir_budget_split_pct.rs"
+
+[[test]]
+name = "basic_block_split_ir_target_func_budget_split_pct"
+path = "tests/passes/basic_block_split/test_ir_target_func_budget_split_pct.rs"
+
+[[test]]
+name = "basic_block_split_ir_target_func_max_blocks_skip"
+path = "tests/passes/basic_block_split/test_ir_target_func_max_blocks_skip.rs"
+
+[[test]]
 name = "basic_block_split_cargo_cross_linux_x86_64_pc_windows_gnu"
 path = "tests/passes/basic_block_split/test_cargo_cross_linux_x86_64-pc-windows-gnu.rs"
 
 [[test]]
 name = "basic_block_split_cargo_cross_macos_x86_64_pc_windows_gnu"
 path = "tests/passes/basic_block_split/test_cargo_cross_macos_x86_64-pc-windows-gnu.rs"
+
+# ---- control_flow_entanglement ----
+
+[[test]]
+name = "control_flow_entanglement_ir_disabled"
+path = "tests/passes/control_flow_entanglement/test_ir_disabled.rs"
+
+[[test]]
+name = "control_flow_entanglement_ir_entangle"
+path = "tests/passes/control_flow_entanglement/test_ir_entangle.rs"
+
+[[test]]
+name = "control_flow_entanglement_ir_phi_target"
+path = "tests/passes/control_flow_entanglement/test_ir_phi_target.rs"
+
+[[test]]
+name = "control_flow_entanglement_ir_side_effects"
+path = "tests/passes/control_flow_entanglement/test_ir_side_effects.rs"
+
+[[test]]
+name = "control_flow_entanglement_ir_real_block_pct"
+path = "tests/passes/control_flow_entanglement/test_ir_real_block_pct.rs"
+
+[[test]]
+name = "control_flow_entanglement_ir_predicates_survive_optimize"
+path = "tests/passes/control_flow_entanglement/test_ir_predicates_survive_optimize.rs"
+
+[[test]]
+name = "control_flow_entanglement_ir_target_skip"
+path = "tests/passes/control_flow_entanglement/test_ir_target_skip.rs"
+
+[[test]]
+name = "control_flow_entanglement_ir_max_blocks_skip"
+path = "tests/passes/control_flow_entanglement/test_ir_max_blocks_skip.rs"
+
+[[test]]
+name = "control_flow_entanglement_ir_topology"
+path = "tests/passes/control_flow_entanglement/test_ir_topology.rs"
+
+[[test]]
+name = "control_flow_entanglement_ir_real_target_phi"
+path = "tests/passes/control_flow_entanglement/test_ir_real_target_phi.rs"
+
+[[test]]
+name = "control_flow_entanglement_ir_gating"
+path = "tests/passes/control_flow_entanglement/test_ir_gating.rs"
+
+[[test]]
+name = "control_flow_entanglement_ir_cond_br_pct_independent"
+path = "tests/passes/control_flow_entanglement/test_ir_cond_br_pct_independent.rs"
+
+[[test]]
+name = "control_flow_entanglement_ir_cond_br"
+path = "tests/passes/control_flow_entanglement/test_ir_cond_br.rs"
+
+[[test]]
+name = "control_flow_entanglement_ir_switch"
+path = "tests/passes/control_flow_entanglement/test_ir_switch.rs"
+
+[[test]]
+name = "control_flow_entanglement_ir_invoke"
+path = "tests/passes/control_flow_entanglement/test_ir_invoke.rs"
+
+[[test]]
+name = "control_flow_entanglement_ir_twin"
+path = "tests/passes/control_flow_entanglement/test_ir_twin.rs"
+
+[[test]]
+name = "control_flow_entanglement_ir_self_loop_fake_target"
+path = "tests/passes/control_flow_entanglement/test_ir_self_loop_fake_target.rs"
+
+[[test]]
+name = "control_flow_entanglement_cargo_e2e"
+path = "tests/passes/control_flow_entanglement/test_cargo_e2e.rs"
+
+[[test]]
+name = "control_flow_entanglement_cargo_stress"
+path = "tests/passes/control_flow_entanglement/test_cargo_stress.rs"
+
+[[test]]
+name = "control_flow_entanglement_cargo_cross_linux_x86_64_pc_windows_gnu"
+path = "tests/passes/control_flow_entanglement/test_cargo_cross_linux_x86_64-pc-windows-gnu.rs"
+
+[[test]]
+name = "control_flow_entanglement_cargo_cross_macos_x86_64_pc_windows_gnu"
+path = "tests/passes/control_flow_entanglement/test_cargo_cross_macos_x86_64-pc-windows-gnu.rs"
 
 # ---- anti_disassembly ----
 
@@ -206,6 +335,10 @@ path = "tests/passes/anti_disassembly/test_ir_disabled.rs"
 [[test]]
 name = "anti_disassembly_ir_inject"
 path = "tests/passes/anti_disassembly/test_ir_inject.rs"
+
+[[test]]
+name = "anti_disassembly_ir_aarch64"
+path = "tests/passes/anti_disassembly/test_ir_aarch64.rs"
 
 [[test]]
 name = "anti_disassembly_ir_extra_sites"
@@ -262,6 +395,30 @@ name = "control_flow_flattening_ir_gating"
 path = "tests/passes/control_flow_flattening/test_ir_gating.rs"
 
 [[test]]
+name = "control_flow_flattening_ir_unsupported"
+path = "tests/passes/control_flow_flattening/test_ir_unsupported.rs"
+
+[[test]]
+name = "control_flow_flattening_ir_fix_stack_iters"
+path = "tests/passes/control_flow_flattening/test_ir_fix_stack_iters.rs"
+
+[[test]]
+name = "control_flow_flattening_ir_helper_decls"
+path = "tests/passes/control_flow_flattening/test_ir_helper_decls.rs"
+
+[[test]]
+name = "control_flow_flattening_ir_helper_partial"
+path = "tests/passes/control_flow_flattening/test_ir_helper_partial.rs"
+
+[[test]]
+name = "control_flow_flattening_ir_switch_zero"
+path = "tests/passes/control_flow_flattening/test_ir_switch_zero.rs"
+
+[[test]]
+name = "control_flow_flattening_ir_post_opt"
+path = "tests/passes/control_flow_flattening/test_ir_post_opt.rs"
+
+[[test]]
 name = "control_flow_flattening_cargo_e2e"
 path = "tests/passes/control_flow_flattening/test_cargo_e2e.rs"
 
@@ -277,43 +434,121 @@ path = "tests/passes/control_flow_flattening/test_cargo_cross_linux_x86_64-pc-wi
 name = "control_flow_flattening_cargo_cross_macos_x86_64_pc_windows_gnu"
 path = "tests/passes/control_flow_flattening/test_cargo_cross_macos_x86_64-pc-windows-gnu.rs"
 
-# ---- instruction_substitute ----
+# ---- affine_encoding ----
 
 [[test]]
-name = "instruction_substitute_ir_substitute"
-path = "tests/passes/instruction_substitute/test_ir_substitute.rs"
+name = "affine_encoding_ir_affine"
+path = "tests/passes/affine_encoding/test_ir_affine.rs"
 
 [[test]]
-name = "instruction_substitute_ir_disabled"
-path = "tests/passes/instruction_substitute/test_ir_disabled.rs"
+name = "affine_encoding_ir_disabled"
+path = "tests/passes/affine_encoding/test_ir_disabled.rs"
 
 [[test]]
-name = "instruction_substitute_ir_target_skip"
-path = "tests/passes/instruction_substitute/test_ir_target_skip.rs"
+name = "affine_encoding_ir_target_skip"
+path = "tests/passes/affine_encoding/test_ir_target_skip.rs"
 
 [[test]]
-name = "instruction_substitute_ir_edge_forms"
-path = "tests/passes/instruction_substitute/test_ir_edge_forms.rs"
+name = "affine_encoding_ir_max_insts"
+path = "tests/passes/affine_encoding/test_ir_max_insts.rs"
 
 [[test]]
-name = "instruction_substitute_ir_max_insts"
-path = "tests/passes/instruction_substitute/test_ir_max_insts.rs"
+name = "affine_encoding_ir_flags"
+path = "tests/passes/affine_encoding/test_ir_flags.rs"
 
 [[test]]
-name = "instruction_substitute_cargo_e2e"
-path = "tests/passes/instruction_substitute/test_cargo_e2e.rs"
+name = "affine_encoding_ir_rewrite_budget"
+path = "tests/passes/affine_encoding/test_ir_rewrite_budget.rs"
 
 [[test]]
-name = "instruction_substitute_cargo_stress"
-path = "tests/passes/instruction_substitute/test_cargo_stress.rs"
+name = "affine_encoding_ir_target_func_max_insts"
+path = "tests/passes/affine_encoding/test_ir_target_func_max_insts.rs"
 
 [[test]]
-name = "instruction_substitute_cargo_cross_linux_x86_64_pc_windows_gnu"
-path = "tests/passes/instruction_substitute/test_cargo_cross_linux_x86_64-pc-windows-gnu.rs"
+name = "affine_encoding_cargo_e2e"
+path = "tests/passes/affine_encoding/test_cargo_e2e.rs"
 
 [[test]]
-name = "instruction_substitute_cargo_cross_macos_x86_64_pc_windows_gnu"
-path = "tests/passes/instruction_substitute/test_cargo_cross_macos_x86_64-pc-windows-gnu.rs"
+name = "affine_encoding_cargo_stress"
+path = "tests/passes/affine_encoding/test_cargo_stress.rs"
+
+[[test]]
+name = "affine_encoding_cargo_cross_linux_x86_64_pc_windows_gnu"
+path = "tests/passes/affine_encoding/test_cargo_cross_linux_x86_64-pc-windows-gnu.rs"
+
+[[test]]
+name = "affine_encoding_cargo_cross_macos_x86_64_pc_windows_gnu"
+path = "tests/passes/affine_encoding/test_cargo_cross_macos_x86_64-pc-windows-gnu.rs"
+
+# ---- mixed_boolean_arithmetic ----
+
+[[test]]
+name = "mixed_boolean_arithmetic_ir_mba"
+path = "tests/passes/mixed_boolean_arithmetic/test_ir_mba.rs"
+
+[[test]]
+name = "mixed_boolean_arithmetic_ir_disabled"
+path = "tests/passes/mixed_boolean_arithmetic/test_ir_disabled.rs"
+
+[[test]]
+name = "mixed_boolean_arithmetic_ir_target_skip"
+path = "tests/passes/mixed_boolean_arithmetic/test_ir_target_skip.rs"
+
+[[test]]
+name = "mixed_boolean_arithmetic_ir_max_insts"
+path = "tests/passes/mixed_boolean_arithmetic/test_ir_max_insts.rs"
+
+[[test]]
+name = "mixed_boolean_arithmetic_ir_max_replaced_insts"
+path = "tests/passes/mixed_boolean_arithmetic/test_ir_max_replaced_insts.rs"
+
+[[test]]
+name = "mixed_boolean_arithmetic_ir_freezes_undef"
+path = "tests/passes/mixed_boolean_arithmetic/test_ir_freezes_undef.rs"
+
+[[test]]
+name = "mixed_boolean_arithmetic_ir_flag_refinement"
+path = "tests/passes/mixed_boolean_arithmetic/test_ir_flag_refinement.rs"
+
+[[test]]
+name = "mixed_boolean_arithmetic_ir_flag_refinement_disabled"
+path = "tests/passes/mixed_boolean_arithmetic/test_ir_flag_refinement_disabled.rs"
+
+[[test]]
+name = "mixed_boolean_arithmetic_ir_simd"
+path = "tests/passes/mixed_boolean_arithmetic/test_ir_simd.rs"
+
+[[test]]
+name = "mixed_boolean_arithmetic_ir_simd_disabled"
+path = "tests/passes/mixed_boolean_arithmetic/test_ir_simd_disabled.rs"
+
+[[test]]
+name = "mixed_boolean_arithmetic_ir_simd_gated"
+path = "tests/passes/mixed_boolean_arithmetic/test_ir_simd_gated.rs"
+
+[[test]]
+name = "mixed_boolean_arithmetic_ir_target_func_max_insts"
+path = "tests/passes/mixed_boolean_arithmetic/test_ir_target_func_max_insts.rs"
+
+[[test]]
+name = "mixed_boolean_arithmetic_ir_target_func_min_bitwidth"
+path = "tests/passes/mixed_boolean_arithmetic/test_ir_target_func_min_bitwidth.rs"
+
+[[test]]
+name = "mixed_boolean_arithmetic_cargo_e2e"
+path = "tests/passes/mixed_boolean_arithmetic/test_cargo_e2e.rs"
+
+[[test]]
+name = "mixed_boolean_arithmetic_cargo_stress"
+path = "tests/passes/mixed_boolean_arithmetic/test_cargo_stress.rs"
+
+[[test]]
+name = "mixed_boolean_arithmetic_cargo_cross_linux_x86_64_pc_windows_gnu"
+path = "tests/passes/mixed_boolean_arithmetic/test_cargo_cross_linux_x86_64-pc-windows-gnu.rs"
+
+[[test]]
+name = "mixed_boolean_arithmetic_cargo_cross_macos_x86_64_pc_windows_gnu"
+path = "tests/passes/mixed_boolean_arithmetic/test_cargo_cross_macos_x86_64-pc-windows-gnu.rs"
 
 # ---- test harness ----
 
@@ -331,30 +566,3 @@ llvm23 = ["llvm-pass/llvm23"]
 llvm21-link = ["llvm-pass/llvm21-link"]
 llvm22-link = ["llvm-pass/llvm22-link"]
 llvm23-link = ["llvm-pass/llvm23-link"]
-
-
-[dependencies]
-llvm-pass = { version = "0.4.1", default-features = false, features = ["inkwell"] }
-lib-unknown = { version = "0.8.1", features = ["default"]}
-rustc-demangle = "0.1"
-regex = "1"
-log = "0.4"
-serde = { version = "1.0", features = ["derive"] }
-toml = "1"
-symbolic-demangle = "13.9.0"
-symbolic-common = "13.9.0"
-dashmap = "6"
-rustc-hash = "2"
-base64 = "0.23"
-memchr = "2"
-lz4_flex = { version = "0.13", default-features = false, features = ["std", "safe-decode"] }
-
-
-[build-dependencies]
-lz4_flex = { version = "0.13", default-features = false, features = ["std", "safe-encode"] }
-
-
-[profile.release]
-debug = 0
-lto = true
-codegen-units = 1

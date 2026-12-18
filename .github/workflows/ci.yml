@@ -113,7 +113,7 @@ jobs:
         run: cargo check --all-targets --no-default-features --features "${{ matrix.cargo_feature }}" --locked
 
       - name: clippy
-        run: cargo clippy --all-targets --no-default-features --features "${{ matrix.cargo_feature }}" -- -D warnings
+        run: cargo clippy --all-targets --no-default-features --features "${{ matrix.cargo_feature }}" --locked -- -D warnings
 
   # 解析提交信息中的 [TEST_PASSES ...]：所有 push 与 pull_request 均接受定向标记；
   # 无标记或手动触发时执行全量测试。

@@ -9,7 +9,7 @@
 // tests/passes/control_flow_flattening/test_ir_splitmix64.rs
 
 //
-// 场景：权重强制 SplitMix64，确认对应 helper 族被链接、调用并生成诱饵 case。
+// 场景：dispatch 指定 SplitMix64，确认对应 helper 族被链接、调用并生成诱饵 case。
 
 #[path = "../../common/mod.rs"]
 mod common;
@@ -24,13 +24,11 @@ fn run() {
         [control_flow_flattening]
         enabled = true
         other_pct = 0
-        splitmix64_weight = 100
-        xoshiro_weight = 0
-        cwg_weight = 0
+        dispatch = "splitmix64"
 
         [[target_func.rules]]
         func = "loopy"
-        passes = { control_flow_flattening = { decoy_cases = 2 } }
+        passes = { control_flow_flattening = { decoy_cases_pct = 50 } }
         exclude = false
     "#;
 

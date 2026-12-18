@@ -36,7 +36,7 @@ fn run() {
 
     // `ptrtoint (ptr @sym to i64)` 必须被重建为运行期 ptrtoint。
     assert!(
-        logs.contains("指令级重写 1 处引用，彻底移除 0 个外部声明，保留 1 个常量级引用声明"),
+        logs.contains("指令级重写 1 处引用，彻底移除 0 个外部声明，保留 1 个声明"),
         "extern_weak ConstantExpr 未被重建，日志:\n{logs}"
     );
     assert!(

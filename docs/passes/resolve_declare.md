@@ -7,7 +7,7 @@
 ```toml
 [resolve_declare]
 enabled = true
-other_level = 1
+other_level = 0
 other_pct = 100
 stub_mem_builtins = false
 resolve_math_intrinsics = false
@@ -18,10 +18,9 @@ resolve_math_intrinsics = false
 | `enabled` | `bool` | `true` | 关闭时输出跳过日志并返回 |
 | `other_level` | `u8` | `0` | 未命中 `target_func` 规则时的默认混淆等级：`0` = `obfstr`，`1..=3` = `obfstr2`，越界截断 |
 | `other_pct` | `u8` | `100` | 未命中 `target_func` 规则时的默认抽样概率，越界截断至 `100` |
-| `stub_mem_builtins` | `bool` | `false` | 将工具链 `rust-src` 中的 `compiler_builtins::mem` 编译为 LLVM IR，作为 hidden weak 定义注入每个 CGU（Windows 暂不启用）；需要 nightly + `rust-src` |
+| `stub_mem_builtins` | `bool` | `false` | 将工具链 `rust-src` 中的 `compiler_builtins::mem` 编译为 LLVM IR，作为 hidden weak 定义注入每个 CGU（Windows 暂不启用；若模块已定义 `memcpy` / `memmove` / `memset` / `memcmp` / `bcmp` / `strlen` 任一符号则跳过注入）；需要 nightly + `rust-src` |
 | `resolve_math_intrinsics` | `bool` | `false` | 将 `llvm.pow` 等数学内建提升为普通 `libm` 动态解析导入 |
 
-> 当前配置模型中没有 `[resolve_declare] enable_builtins` 字段（历史文档中的该键会被 TOML 解析器忽略）。符号选择完全由 `target_func` 规则、抽样与系统库白名单共同决定。
 
 ## 符号选择顺序
 
@@ -35,7 +34,7 @@ resolve_math_intrinsics = false
 4. 形态过滤：跳过 `dso_local` 外部声明，以及 `hidden` / `protected` 可见性声明。
 5. 计算最终等级 `effective_level(rule_level)`，并截断到 `0..=3`。
 
-因此仅存在于静态归档、自定义库、TLS 或 Mangled 声明中的符号不会被改写。注意：如果 `ZSTD_*`、`BZ2_*`、`sqlite3_*` 等库已作为系统共享库安装且 resolver 能解析到，它们也会在白名单中并被放行。
+因此仅存在于静态归档、自定义库、TLS 或 Mangled 声明中的符号不会被改写。白名单内容取决于各平台资产实际扫描到的系统库：当前 ELF 资产包含 `ZSTD_*` / `BZ2_*`，但不含 `sqlite3_*`；Mach-O / COFF 资产包含 `sqlite3_*`。因此仅当目标平台的系统库白名单资产收录了对应导出时，这些库的符号才会被放行。
 
 ## 改写方式与失败处理
 
@@ -47,7 +46,7 @@ resolve_math_intrinsics = false
   - 同一动态符号名同时存在强弱声明时，按「符号名 + 失败策略」拆分为独立解析桩，互不污染。
 - 解析桩自身的依赖、延迟加载槽（`__imp_load_*`）、未命中白名单 / 规则排除 / 抽样未命中的声明保持原静态导入语义，不做改写。
 - 改写过程中会剥离可处理的 `ConstantExpr`、处理 PHI 与 EH funclet；仍残留常量级 / 元数据级静态引用的声明会保留，避免非法 IR 或 ThinLTO 崩溃。
-- 完成后输出统计日志：原地跳板数、指令级重写引用数、彻底移除的声明数、保留的常量级引用声明数。
+- 完成后输出统计日志：原地跳板数、指令级重写引用数、彻底移除的声明数、保留的声明数（包含解析桩自依赖保护、常量级引用及其他无法指令级移除的声明）。
 
 ## 系统库白名单与零导入
 

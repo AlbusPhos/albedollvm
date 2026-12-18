@@ -11,9 +11,8 @@
 //
 // 场景：压测——挂载 `bbs` 编译并运行公共压测样例，全部检查项必须通过。
 //
-// 只用 target_func 规则把样例自身工程的函数设为强制目标，other_pct 与
-// mandatory_blocks 均归零：依赖 crate 全量 Abstain 且不强制，借此验证
-// “无切分时不链接谓词桩”的短路路径，并避免全依赖切分把构建时间打爆。
+// 只用 target_func 规则把样例自身工程的函数设为强制目标，other_pct 归零：
+// 依赖 crate 全量 Abstain 且不参与抽样，避免全依赖切分把构建时间打爆。
 
 #[path = "../../common/mod.rs"]
 mod common;
@@ -28,7 +27,6 @@ fn run() {
         [basic_block_split]
         enabled = true
         other_pct = 0
-        mandatory_blocks = 0
 
         [[target_func.rules]]
         path = ["poj_cargo"]

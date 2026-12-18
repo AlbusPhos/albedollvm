@@ -9,7 +9,7 @@
 // tests/passes/control_flow_flattening/test_ir_cwg.rs
 
 //
-// 场景：达到 15 基本块门槛时权重强制 Cwg64，确认对应 helper 全家桶被链接与调用。
+// 场景：dispatch 指定 Cwg64，确认对应 helper 全家桶被链接与调用；规则级 dispatch 可覆盖为 Xoshiro。
 
 #[path = "../../common/mod.rs"]
 mod common;
@@ -34,9 +34,7 @@ fn run() {
         [control_flow_flattening]
         enabled = true
         other_pct = 0
-        splitmix64_weight = 0
-        xoshiro_weight = 0
-        cwg_weight = 100
+        dispatch = "cwg"
 
         [[target_func.rules]]
         func = "many_blocks"
@@ -45,11 +43,7 @@ fn run() {
 
         [[target_func.rules]]
         func = "loopy"
-        passes = { control_flow_flattening = {
-            splitmix64_weight = 0,
-            xoshiro_weight = 100,
-            cwg_weight = 0,
-        } }
+        passes = { control_flow_flattening = { dispatch = "xoshiro" } }
         exclude = false
     "#;
 

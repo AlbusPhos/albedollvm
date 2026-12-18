@@ -25,9 +25,7 @@ fn run() {
         [control_flow_flattening]
         enabled = true
         other_pct = 0
-        splitmix64_weight = 0
-        xoshiro_weight = 100
-        cwg_weight = 0
+        dispatch = "xoshiro"
 
         [[target_func.rules]]
         path = ["atest"]

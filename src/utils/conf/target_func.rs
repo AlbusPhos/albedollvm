@@ -6,7 +6,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-// src/utils/conf/func.rs
+// src/utils/conf/target_func.rs
 
 // 函数名匹配与 Pass 目标选择决策。
 
@@ -23,12 +23,16 @@ use serde::{Deserialize, Deserializer};
 use symbolic_demangle::Demangle;
 
 use super::TAG;
+use super::affine_encoding::AffineEncodingRuleConfig;
 use super::anti_disassembly::AntiDisassemblyRuleConfig;
 use super::basic_block_split::{BasicBlockSplitConfig, BasicBlockSplitRuleConfig};
+use super::control_flow_entanglement::{
+    ControlFlowEntanglementConfig, ControlFlowEntanglementRuleConfig,
+};
 use super::control_flow_flattening::{
     ControlFlowFlatteningConfig, ControlFlowFlatteningRuleConfig,
 };
-use super::instruction_substitute::InstructionSubstituteRuleConfig;
+use super::mixed_boolean_arithmetic::MixedBooleanArithmeticRuleConfig;
 use super::resolve_declare::ResolveDeclareRuleConfig;
 use crate::{pdebug, pwarn};
 
@@ -36,9 +40,11 @@ const MAX_PATH_SEGMENTS: usize = 64;
 const SUPPORTED_PASS_NAMES: &[&str] = &[
     "resolve_declare",
     "basic_block_split",
+    "control_flow_entanglement",
     "control_flow_flattening",
     "anti_disassembly",
-    "instruction_substitute",
+    "mixed_boolean_arithmetic",
+    "affine_encoding",
 ];
 
 /// 规则键（snake_case）到日志展示名（PascalCase）的映射。
@@ -50,9 +56,11 @@ fn pass_display_name(pass_name: &str) -> &str {
         "slice_obfuscation" => "SliceObfuscation",
         "resolve_declare" => "ResolveDeclare",
         "basic_block_split" => "BasicBlockSplit",
+        "control_flow_entanglement" => "ControlFlowEntanglement",
         "control_flow_flattening" => "ControlFlowFlattening",
         "anti_disassembly" => "AntiDisassembly",
-        "instruction_substitute" => "InstructionSubstitute",
+        "mixed_boolean_arithmetic" => "MixedBooleanArithmetic",
+        "affine_encoding" => "AffineEncoding",
         other => other,
     }
 }
@@ -443,9 +451,11 @@ pub struct TargetFuncConfig {
 pub enum PassRule {
     ResolveDeclare(ResolveDeclareRuleConfig),
     BasicBlockSplit(BasicBlockSplitRuleConfig),
+    ControlFlowEntanglement(ControlFlowEntanglementRuleConfig),
     ControlFlowFlattening(ControlFlowFlatteningRuleConfig),
     AntiDisassembly(AntiDisassemblyRuleConfig),
-    InstructionSubstitute(InstructionSubstituteRuleConfig),
+    MixedBooleanArithmetic(MixedBooleanArithmeticRuleConfig),
+    AffineEncoding(AffineEncodingRuleConfig),
 }
 
 impl PassRule {
@@ -454,9 +464,11 @@ impl PassRule {
         match self {
             Self::ResolveDeclare(_) => "resolve_declare",
             Self::BasicBlockSplit(_) => "basic_block_split",
+            Self::ControlFlowEntanglement(_) => "control_flow_entanglement",
             Self::ControlFlowFlattening(_) => "control_flow_flattening",
             Self::AntiDisassembly(_) => "anti_disassembly",
-            Self::InstructionSubstitute(_) => "instruction_substitute",
+            Self::MixedBooleanArithmetic(_) => "mixed_boolean_arithmetic",
+            Self::AffineEncoding(_) => "affine_encoding",
         }
     }
 
@@ -465,9 +477,11 @@ impl PassRule {
         match self {
             Self::ResolveDeclare(cfg) => Some(cfg),
             Self::BasicBlockSplit(_)
+            | Self::ControlFlowEntanglement(_)
             | Self::ControlFlowFlattening(_)
             | Self::AntiDisassembly(_)
-            | Self::InstructionSubstitute(_) => None,
+            | Self::MixedBooleanArithmetic(_)
+            | Self::AffineEncoding(_) => None,
         }
     }
 
@@ -476,9 +490,24 @@ impl PassRule {
         match self {
             Self::BasicBlockSplit(cfg) => Some(cfg),
             Self::ResolveDeclare(_)
+            | Self::ControlFlowEntanglement(_)
             | Self::ControlFlowFlattening(_)
             | Self::AntiDisassembly(_)
-            | Self::InstructionSubstitute(_) => None,
+            | Self::MixedBooleanArithmetic(_)
+            | Self::AffineEncoding(_) => None,
+        }
+    }
+
+    #[inline]
+    pub fn as_control_flow_entanglement(&self) -> Option<&ControlFlowEntanglementRuleConfig> {
+        match self {
+            Self::ControlFlowEntanglement(cfg) => Some(cfg),
+            Self::ResolveDeclare(_)
+            | Self::BasicBlockSplit(_)
+            | Self::ControlFlowFlattening(_)
+            | Self::AntiDisassembly(_)
+            | Self::MixedBooleanArithmetic(_)
+            | Self::AffineEncoding(_) => None,
         }
     }
 
@@ -488,8 +517,10 @@ impl PassRule {
             Self::ControlFlowFlattening(cfg) => Some(cfg),
             Self::ResolveDeclare(_)
             | Self::BasicBlockSplit(_)
+            | Self::ControlFlowEntanglement(_)
             | Self::AntiDisassembly(_)
-            | Self::InstructionSubstitute(_) => None,
+            | Self::MixedBooleanArithmetic(_)
+            | Self::AffineEncoding(_) => None,
         }
     }
 
@@ -499,34 +530,48 @@ impl PassRule {
             Self::AntiDisassembly(cfg) => Some(cfg),
             Self::ResolveDeclare(_)
             | Self::BasicBlockSplit(_)
+            | Self::ControlFlowEntanglement(_)
             | Self::ControlFlowFlattening(_)
-            | Self::InstructionSubstitute(_) => None,
+            | Self::MixedBooleanArithmetic(_)
+            | Self::AffineEncoding(_) => None,
         }
     }
 
     #[inline]
-    pub fn as_instruction_substitute(&self) -> Option<&InstructionSubstituteRuleConfig> {
+    pub fn as_mixed_boolean_arithmetic(&self) -> Option<&MixedBooleanArithmeticRuleConfig> {
         match self {
-            Self::InstructionSubstitute(cfg) => Some(cfg),
+            Self::MixedBooleanArithmetic(cfg) => Some(cfg),
             Self::ResolveDeclare(_)
             | Self::BasicBlockSplit(_)
+            | Self::ControlFlowEntanglement(_)
             | Self::ControlFlowFlattening(_)
-            | Self::AntiDisassembly(_) => None,
+            | Self::AntiDisassembly(_)
+            | Self::AffineEncoding(_) => None,
         }
     }
 
-    fn finalize(
-        &mut self,
-        rule_index: usize,
-        bbs_cfg: &BasicBlockSplitConfig,
-        cff_cfg: &ControlFlowFlatteningConfig,
-    ) {
+    #[inline]
+    pub fn as_affine_encoding(&self) -> Option<&AffineEncodingRuleConfig> {
+        match self {
+            Self::AffineEncoding(cfg) => Some(cfg),
+            Self::ResolveDeclare(_)
+            | Self::BasicBlockSplit(_)
+            | Self::ControlFlowEntanglement(_)
+            | Self::ControlFlowFlattening(_)
+            | Self::AntiDisassembly(_)
+            | Self::MixedBooleanArithmetic(_) => None,
+        }
+    }
+
+    fn finalize(&mut self, rule_index: usize, cff_cfg: &ControlFlowFlatteningConfig) {
         match self {
             Self::ResolveDeclare(cfg) => cfg.finalize(rule_index),
-            Self::BasicBlockSplit(cfg) => cfg.finalize(bbs_cfg, rule_index),
+            Self::BasicBlockSplit(cfg) => cfg.finalize(rule_index),
+            Self::ControlFlowEntanglement(cfg) => cfg.finalize(rule_index),
             Self::ControlFlowFlattening(cfg) => cfg.finalize(rule_index),
             Self::AntiDisassembly(cfg) => cfg.finalize(rule_index),
-            Self::InstructionSubstitute(cfg) => cfg.finalize(rule_index),
+            Self::MixedBooleanArithmetic(cfg) => cfg.finalize(rule_index),
+            Self::AffineEncoding(cfg) => cfg.finalize(rule_index),
         }
     }
 }
@@ -558,15 +603,21 @@ where
                     "basic_block_split" => {
                         PassRule::BasicBlockSplit(map.next_value::<BasicBlockSplitRuleConfig>()?)
                     }
+                    "control_flow_entanglement" => PassRule::ControlFlowEntanglement(
+                        map.next_value::<ControlFlowEntanglementRuleConfig>()?,
+                    ),
                     "control_flow_flattening" => PassRule::ControlFlowFlattening(
                         map.next_value::<ControlFlowFlatteningRuleConfig>()?,
                     ),
                     "anti_disassembly" => {
                         PassRule::AntiDisassembly(map.next_value::<AntiDisassemblyRuleConfig>()?)
                     }
-                    "instruction_substitute" => PassRule::InstructionSubstitute(
-                        map.next_value::<InstructionSubstituteRuleConfig>()?,
+                    "mixed_boolean_arithmetic" => PassRule::MixedBooleanArithmetic(
+                        map.next_value::<MixedBooleanArithmeticRuleConfig>()?,
                     ),
+                    "affine_encoding" => {
+                        PassRule::AffineEncoding(map.next_value::<AffineEncodingRuleConfig>()?)
+                    }
                     _ => {
                         return Err(de::Error::unknown_field(&key, SUPPORTED_PASS_NAMES));
                     }
@@ -593,11 +644,7 @@ pub enum TargetDecision<'a> {
 }
 
 impl TargetFuncConfig {
-    pub(super) fn finalize(
-        &mut self,
-        bbs_cfg: &BasicBlockSplitConfig,
-        cff_cfg: &ControlFlowFlatteningConfig,
-    ) {
+    pub(super) fn finalize(&mut self, cff_cfg: &ControlFlowFlatteningConfig) {
         self.rules.retain_mut(|rule| {
             if rule.func.as_deref().is_some_and(|f| f.trim().is_empty()) {
                 rule.func = None;
@@ -630,7 +677,7 @@ impl TargetFuncConfig {
                     );
                     continue;
                 }
-                pass_rule.finalize(rule_index, bbs_cfg, cff_cfg);
+                pass_rule.finalize(rule_index, cff_cfg);
             }
         }
     }
@@ -1338,7 +1385,7 @@ impl ParsedSym {
 mod tests {
     use super::*;
     use crate::utils::conf::anti_disassembly::AntiDisassemblyConfig;
-    use crate::utils::conf::basic_block_split::PredLevel;
+    use crate::utils::conf::control_flow_entanglement::PredLevel;
 
     fn rule(path: &[&str], func: Option<&str>) -> TargetFuncRule {
         TargetFuncRule {
@@ -1712,21 +1759,15 @@ mod tests {
             [[rules]]
             func = "tuned"
             passes = { basic_block_split = {
-                max_total_blocks = 64,
-                min_block_insts = 8,
-                min_segment_insts = 3,
-                max_splits_per_block = 4,
                 max_added_blocks = 12,
-                bogus_min = 2,
-                bogus_max = 4,
-                pred_level = "heavy",
+                split_pct = 40,
+                skip_total_blocks = 64,
             } }
 
             [[rules]]
             func = "partial"
             passes = { basic_block_split = {
-                max_added_blocks = 50,
-                pred_level = "mixed",
+                split_pct = 25,
             } }
             "#,
         )
@@ -1741,18 +1782,12 @@ mod tests {
             panic!("tuned 应命中 BasicBlockSplit 规则: {decision:?}");
         };
         let resolved = rule_cfg.resolve(&base);
-        assert_eq!(resolved.max_total_blocks, 64);
-        assert_eq!(resolved.min_block_insts, 8);
-        assert_eq!(resolved.min_segment_insts, 3);
-        assert_eq!(resolved.max_splits_per_block, 4);
         assert_eq!(resolved.max_added_blocks, 12);
-        assert_eq!(resolved.bogus_min, 2);
-        assert_eq!(resolved.bogus_max, 4);
-        assert_eq!(resolved.pred_level, PredLevel::Heavy);
+        assert_eq!(resolved.split_pct, 40);
+        assert_eq!(resolved.skip_total_blocks, 64);
         // 全局字段和未覆盖字段保持不变。
         assert_eq!(resolved.enabled, base.enabled);
         assert_eq!(resolved.other_pct, base.other_pct);
-        assert_eq!(resolved.mandatory_blocks, base.mandatory_blocks);
 
         let decision = cfg.decide("partial", "basic_block_split");
         let TargetDecision::Explicit {
@@ -1762,11 +1797,74 @@ mod tests {
             panic!("partial 应命中 BasicBlockSplit 规则: {decision:?}");
         };
         let resolved = rule_cfg.resolve(&base);
-        assert_eq!(resolved.max_added_blocks, 50);
+        assert_eq!(resolved.max_added_blocks, base.max_added_blocks);
+        assert_eq!(resolved.split_pct, 25);
+        assert_eq!(resolved.skip_total_blocks, base.skip_total_blocks);
+    }
+
+    #[test]
+    fn test_control_flow_entanglement_rule_overrides_and_partial_fallback() {
+        let cfg: TargetFuncConfig = toml::from_str(
+            r#"
+            [[rules]]
+            func = "tuned"
+            passes = { control_flow_entanglement = {
+                skip_total_blocks = 64,
+                uncond_pct = 80,
+                pred_level = "heavy",
+                real_block_pct = 50,
+                cond_br_pct = 60,
+                switch_pct = 50,
+                invoke_pct = 30,
+                twin_pct = 25,
+            } }
+
+            [[rules]]
+            func = "partial"
+            passes = { control_flow_entanglement = {
+                pred_level = "mixed",
+            } }
+            "#,
+        )
+        .expect("ControlFlowEntanglement 规则配置应当成功解析");
+
+        let base = ControlFlowEntanglementConfig::default();
+        let decision = cfg.decide("tuned", "control_flow_entanglement");
+        let TargetDecision::Explicit {
+            config: Some(PassRule::ControlFlowEntanglement(rule_cfg)),
+        } = decision
+        else {
+            panic!("tuned 应命中 ControlFlowEntanglement 规则: {decision:?}");
+        };
+        let resolved = rule_cfg.resolve(&base);
+        assert_eq!(resolved.skip_total_blocks, 64);
+        assert_eq!(resolved.uncond_pct, 80);
+        assert_eq!(resolved.pred_level, PredLevel::Heavy);
+        assert_eq!(resolved.real_block_pct, 50);
+        assert_eq!(resolved.cond_br_pct, 60);
+        assert_eq!(resolved.switch_pct, 50);
+        assert_eq!(resolved.invoke_pct, 30);
+        assert_eq!(resolved.twin_pct, 25);
+        // 全局字段和未覆盖字段保持不变。
+        assert_eq!(resolved.enabled, base.enabled);
+        assert_eq!(resolved.other_pct, base.other_pct);
+
+        let decision = cfg.decide("partial", "control_flow_entanglement");
+        let TargetDecision::Explicit {
+            config: Some(PassRule::ControlFlowEntanglement(rule_cfg)),
+        } = decision
+        else {
+            panic!("partial 应命中 ControlFlowEntanglement 规则: {decision:?}");
+        };
+        let resolved = rule_cfg.resolve(&base);
         assert_eq!(resolved.pred_level, PredLevel::Mixed);
-        assert_eq!(resolved.max_total_blocks, base.max_total_blocks);
-        assert_eq!(resolved.min_block_insts, base.min_block_insts);
-        assert_eq!(resolved.bogus_max, base.bogus_max);
+        assert_eq!(resolved.skip_total_blocks, base.skip_total_blocks);
+        assert_eq!(resolved.real_block_pct, base.real_block_pct);
+        assert_eq!(resolved.uncond_pct, base.uncond_pct);
+        assert_eq!(resolved.cond_br_pct, base.cond_br_pct);
+        assert_eq!(resolved.switch_pct, base.switch_pct);
+        assert_eq!(resolved.invoke_pct, base.invoke_pct);
+        assert_eq!(resolved.twin_pct, base.twin_pct);
     }
 
     #[test]
@@ -1777,7 +1875,7 @@ mod tests {
             func = "multi"
             passes = {
                 resolve_declare = { level = 2 },
-                basic_block_split = { pred_level = "medium" },
+                control_flow_entanglement = { pred_level = "medium" },
             }
             "#,
         )
@@ -1791,14 +1889,14 @@ mod tests {
             }
         );
 
-        let bbs_rule = PassRule::BasicBlockSplit(BasicBlockSplitRuleConfig {
+        let cfe_rule = PassRule::ControlFlowEntanglement(ControlFlowEntanglementRuleConfig {
             pred_level: Some(PredLevel::Medium),
-            ..BasicBlockSplitRuleConfig::default()
+            ..ControlFlowEntanglementRuleConfig::default()
         });
         assert_eq!(
-            cfg.decide("multi", "basic_block_split"),
+            cfg.decide("multi", "control_flow_entanglement"),
             TargetDecision::Explicit {
-                config: Some(&bbs_rule)
+                config: Some(&cfe_rule)
             }
         );
         assert_eq!(
@@ -1861,6 +1959,16 @@ mod tests {
             "#,
             r#"
             [[rules]]
+            func = "legacy_bbs_field"
+            passes = { basic_block_split = { pred_level = "fast" } }
+            "#,
+            r#"
+            [[rules]]
+            func = "bad_cfe_field"
+            passes = { control_flow_entanglement = { other_pct = 100 } }
+            "#,
+            r#"
+            [[rules]]
             func = "old_key"
             passes = { BasicBlockSplit = {} }
             "#,
@@ -1876,8 +1984,38 @@ mod tests {
             "#,
             r#"
             [[rules]]
-            func = "bad_is_field"
-            passes = { instruction_substitute = { enabled = true } }
+            func = "bad_mba_field"
+            passes = { mixed_boolean_arithmetic = { enabled = true } }
+            "#,
+            r#"
+            [[rules]]
+            func = "removed_mba_field"
+            passes = { mixed_boolean_arithmetic = { const_pct = 35 } }
+            "#,
+            r#"
+            [[rules]]
+            func = "removed_mba_weight"
+            passes = { mixed_boolean_arithmetic = { add_xorand_weight = 50 } }
+            "#,
+            r#"
+            [[rules]]
+            func = "old_mba_key"
+            passes = { instruction_substitute = {} }
+            "#,
+            r#"
+            [[rules]]
+            func = "short_mba_key"
+            passes = { mba = {} }
+            "#,
+            r#"
+            [[rules]]
+            func = "bad_ae_field"
+            passes = { affine_encoding = { enabled = true } }
+            "#,
+            r#"
+            [[rules]]
+            func = "unknown_ae_field"
+            passes = { affine_encoding = { unknown_field = 1 } }
             "#,
         ] {
             assert!(
@@ -1924,10 +2062,7 @@ mod tests {
         assert_eq!(resolved.asm_count, 99);
         assert_eq!(resolved.asm_garbage, 0);
 
-        cfg.finalize(
-            &BasicBlockSplitConfig::default(),
-            &ControlFlowFlatteningConfig::default(),
-        );
+        cfg.finalize(&ControlFlowFlatteningConfig::default());
         let rule_cfg = cfg.rules[0]
             .passes
             .get("anti_disassembly")
@@ -1950,57 +2085,108 @@ mod tests {
     }
 
     #[test]
-    fn test_instruction_substitute_rule_config_and_finalize() {
+    fn test_mixed_boolean_arithmetic_rule_config_and_finalize() {
         let mut cfg: TargetFuncConfig = toml::from_str(
             r#"
             [[rules]]
-            func = "tuned_is"
-            passes = { instruction_substitute = {
-                max_total_insts = 0,
+            func = "tuned_mba"
+            passes = { mixed_boolean_arithmetic = {
+                skip_total_insts = 0,
+                max_replaced_insts = 0,
                 inst_pct = 150,
-                const_pct = 120,
                 min_bitwidth = 1,
-                sub_vianeg_weight = 7,
+                simd_enabled = false,
+                poison_refinement_enabled = false,
             } }
 
             [[rules]]
-            func = "wildcard_is"
+            func = "wildcard_mba"
             "#,
         )
-        .expect("instruction_substitute 规则配置应当成功解析");
+        .expect("mixed_boolean_arithmetic 规则配置应当成功解析");
 
         let base =
-            crate::utils::conf::instruction_substitute::InstructionSubstituteConfig::default();
-        let decision = cfg.decide("tuned_is", "instruction_substitute");
+            crate::utils::conf::mixed_boolean_arithmetic::MixedBooleanArithmeticConfig::default();
+        let decision = cfg.decide("tuned_mba", "mixed_boolean_arithmetic");
         let TargetDecision::Explicit {
-            config: Some(PassRule::InstructionSubstitute(rule_cfg)),
+            config: Some(PassRule::MixedBooleanArithmetic(rule_cfg)),
         } = decision
         else {
-            panic!("tuned_is 应命中 instruction_substitute 规则: {decision:?}");
+            panic!("tuned_mba 应命中 mixed_boolean_arithmetic 规则: {decision:?}");
         };
         let resolved = rule_cfg.resolve(&base);
-        assert_eq!(resolved.max_total_insts, 0);
+        assert_eq!(resolved.skip_total_insts, 0);
+        assert_eq!(resolved.max_replaced_insts, 0);
         assert_eq!(resolved.inst_pct, 150);
-        assert_eq!(resolved.const_pct, 120);
         assert_eq!(resolved.min_bitwidth, 1);
-        assert_eq!(resolved.sub_vianeg_weight, 7);
+        assert!(!resolved.simd_enabled);
+        assert!(!resolved.poison_refinement_enabled);
 
-        cfg.finalize(
-            &BasicBlockSplitConfig::default(),
-            &ControlFlowFlatteningConfig::default(),
-        );
+        cfg.finalize(&ControlFlowFlatteningConfig::default());
         let rule_cfg = cfg.rules[0]
             .passes
-            .get("instruction_substitute")
-            .and_then(PassRule::as_instruction_substitute)
-            .expect("存在 instruction_substitute 规则");
-        assert_eq!(rule_cfg.max_total_insts, Some(1));
+            .get("mixed_boolean_arithmetic")
+            .and_then(PassRule::as_mixed_boolean_arithmetic)
+            .expect("存在 mixed_boolean_arithmetic 规则");
+        assert_eq!(rule_cfg.skip_total_insts, Some(0));
+        assert_eq!(rule_cfg.max_replaced_insts, Some(1));
         assert_eq!(rule_cfg.inst_pct, Some(100));
-        assert_eq!(rule_cfg.const_pct, Some(100));
         assert_eq!(rule_cfg.min_bitwidth, Some(2));
-        assert_eq!(rule_cfg.sub_vianeg_weight, Some(7));
+        assert_eq!(rule_cfg.simd_enabled, Some(false));
+        assert_eq!(rule_cfg.poison_refinement_enabled, Some(false));
 
-        let decision = cfg.decide("wildcard_is", "instruction_substitute");
+        let decision = cfg.decide("wildcard_mba", "mixed_boolean_arithmetic");
+        assert_eq!(decision, TargetDecision::Explicit { config: None });
+    }
+
+    #[test]
+    fn test_affine_encoding_rule_config_and_finalize() {
+        let mut cfg: TargetFuncConfig = toml::from_str(
+            r#"
+            [[rules]]
+            func = "tuned_ae"
+            passes = { affine_encoding = {
+                skip_total_insts = 0,
+                max_replaced_insts = 0,
+                min_bitwidth = 1,
+                encode_pct = 150,
+                rekey_pct = 120,
+            } }
+
+            [[rules]]
+            func = "wildcard_ae"
+            "#,
+        )
+        .expect("affine_encoding 规则配置应当成功解析");
+
+        let base = crate::utils::conf::affine_encoding::AffineEncodingConfig::default();
+        let decision = cfg.decide("tuned_ae", "affine_encoding");
+        let TargetDecision::Explicit {
+            config: Some(PassRule::AffineEncoding(rule_cfg)),
+        } = decision
+        else {
+            panic!("tuned_ae 应命中 affine_encoding 规则: {decision:?}");
+        };
+        let resolved = rule_cfg.resolve(&base);
+        assert_eq!(resolved.skip_total_insts, 0);
+        assert_eq!(resolved.max_replaced_insts, 0);
+        assert_eq!(resolved.min_bitwidth, 1);
+        assert_eq!(resolved.encode_pct, 150);
+        assert_eq!(resolved.rekey_pct, 120);
+
+        cfg.finalize(&ControlFlowFlatteningConfig::default());
+        let rule_cfg = cfg.rules[0]
+            .passes
+            .get("affine_encoding")
+            .and_then(PassRule::as_affine_encoding)
+            .expect("存在 affine_encoding 规则");
+        assert_eq!(rule_cfg.skip_total_insts, Some(0));
+        assert_eq!(rule_cfg.max_replaced_insts, Some(1));
+        assert_eq!(rule_cfg.min_bitwidth, Some(2));
+        assert_eq!(rule_cfg.encode_pct, Some(100));
+        assert_eq!(rule_cfg.rekey_pct, Some(100));
+
+        let decision = cfg.decide("wildcard_ae", "affine_encoding");
         assert_eq!(decision, TargetDecision::Explicit { config: None });
     }
 
@@ -2013,24 +2199,26 @@ mod tests {
             passes = {
                 resolve_declare = { level = 9 },
                 basic_block_split = {
-                    min_segment_insts = 0,
-                    max_splits_per_block = 0,
-                    bogus_min = 0,
-                    bogus_max = 0,
+                    split_pct = 150,
+                },
+                control_flow_entanglement = {
+                    uncond_pct = 150,
+                    real_block_pct = 150,
+                    cond_br_pct = 150,
+                    switch_pct = 150,
+                    invoke_pct = 150,
+                    twin_pct = 150,
                 },
             }
 
             [[rules]]
-            func = "bogus_min"
-            passes = { basic_block_split = { bogus_min = 5 } }
+            func = "uncond_pct"
+            passes = { control_flow_entanglement = { uncond_pct = 35 } }
             "#,
         )
         .expect("规则配置应当成功解析");
 
-        cfg.finalize(
-            &BasicBlockSplitConfig::default(),
-            &ControlFlowFlatteningConfig::default(),
-        );
+        cfg.finalize(&ControlFlowFlatteningConfig::default());
 
         let clamp = &cfg.rules[0];
         let resolve = clamp
@@ -2045,17 +2233,25 @@ mod tests {
             .get("basic_block_split")
             .and_then(PassRule::as_basic_block_split)
             .expect("存在 BasicBlockSplit 规则");
-        assert_eq!(bbs.min_segment_insts, Some(1));
-        assert_eq!(bbs.max_splits_per_block, Some(1));
-        assert_eq!(bbs.bogus_min, Some(1));
-        assert_eq!(bbs.bogus_max, Some(1));
+        assert_eq!(bbs.split_pct, Some(100));
 
-        let bbs = cfg.rules[1]
+        let cfe = clamp
             .passes
-            .get("basic_block_split")
-            .and_then(PassRule::as_basic_block_split)
-            .expect("存在 BasicBlockSplit 规则");
-        assert_eq!(bbs.bogus_min, Some(5));
-        assert_eq!(bbs.bogus_max, Some(5));
+            .get("control_flow_entanglement")
+            .and_then(PassRule::as_control_flow_entanglement)
+            .expect("存在 ControlFlowEntanglement 规则");
+        assert_eq!(cfe.uncond_pct, Some(100));
+        assert_eq!(cfe.real_block_pct, Some(100));
+        assert_eq!(cfe.cond_br_pct, Some(100));
+        assert_eq!(cfe.switch_pct, Some(100));
+        assert_eq!(cfe.invoke_pct, Some(100));
+        assert_eq!(cfe.twin_pct, Some(100));
+
+        let cfe = cfg.rules[1]
+            .passes
+            .get("control_flow_entanglement")
+            .and_then(PassRule::as_control_flow_entanglement)
+            .expect("存在 ControlFlowEntanglement 规则");
+        assert_eq!(cfe.uncond_pct, Some(35));
     }
 }

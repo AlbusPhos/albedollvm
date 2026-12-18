@@ -35,14 +35,16 @@ Albedollvm 是一个以 `cdylib` 形式构建的 LLVM 树外 Pass 插件，通�
 | [`RustRemovePanic`](docs/passes/rust_remove_panic.md)（`rp`） | 移除 Rust panic 函数体与直接调用点，按配置终止进程 |
 | [`SliceObfuscation`](docs/passes/slice_obfuscation.md)（`so`） | 按规则匹配并混淆常量数组；`level = 0` 使用传统 `obfstr`，`1..=3` 使用 `obfstr2` |
 | [`ResolveDeclare`](docs/passes/resolve_declare.md)（`rd`） | 将外部函数 / 全局数据导入改写为零导入的动态符号解析桩 |
-| [`BasicBlockSplit`](docs/passes/basic_block_split.md)（`bbs`） | 将长基本块切分并以不透明谓词守卫，注入垃圾块破坏直块线性结构 |
+| [`BasicBlockSplit`](docs/passes/basic_block_split.md)（`bbs`） | 纯结构切分：将长基本块随机切分为多个子块并留下无条件 `br` |
+| [`ControlFlowEntanglement`](docs/passes/control_flow_entanglement.md)（`cfe`） | 为无条件 / 条件 / `switch` / `invoke` 边生成不透明谓词守卫，假边指向真实块或克隆垃圾块，并支持运行期语义双胞胎分支（推荐 `bbs,cfe` 组合） |
 | [`ControlFlowFlattening`](docs/passes/control_flow_flattening.md)（`cff`） | 将函数改写为 PRNG 状态机分发器，函数外 helper 推进栈上 PRNG 状态 |
-| [`AntiDisassembly`](docs/passes/anti_disassembly.md)（`ad`） | 通过 `anti_disassembly!` 模板注入反反汇编内联汇编（仅 x86 / x86_64） |
-| [`InstructionSubstitute`](docs/passes/instruction_substitute.md)（`is`） | 整数二元运算 / `eq`/`ne` 的 MBA 等价替换与 `ConstantInt` 常量分裂 |
+| [`AntiDisassembly`](docs/passes/anti_disassembly.md)（`ad`） | 通过 `anti_disassembly!` 模板注入反反汇编内联汇编（支持 x86 / x86_64 / AArch64） |
+| [`MixedBooleanArithmetic`](docs/passes/mixed_boolean_arithmetic.md)（`mba`） | 整数标量/SIMD 向量二元运算与 `eq`/`ne` 的纯 MBA 等价替换 |
+| [`AffineEncoding`](docs/passes/affine_encoding.md)（`ae`） | 模 $2^n$ 仿射编码运算替换，支持逐值重编码与 PHI 边界解码 |
 
 ## 快速开始
 
-要求：Rust `1.92+`；nightly 工具链（`-Z llvm-plugins`）；LLVM 21 ~ 23 与匹配的 `rust-src`（rs2ir / 端到端测试所需）。详见 [构建与 LLVM 版本](docs/building.md)。
+要求：Rust `1.92+`；nightly 工具链（`-Z llvm-plugins`）；LLVM 21 ~ 23，`rs2ir` 需要匹配的 Rust 工具链（`-Z build-std` 回退或端到端测试时还需 `rust-src`）。详见 [构建与 LLVM 版本](docs/building.md)。
 
 ```bash
 cargo build --release   # 默认 llvm23；其他版本用 --no-default-features --features llvm2x

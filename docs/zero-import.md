@@ -68,7 +68,7 @@ cargo +nightly build -Z build-std=std,panic_abort,core,alloc \
 
 ## 实测与注意事项
 
-- 在 `tests/passes/resolve_declare/demo_cargo`（严格模式使用 `demo_cargo_nostartfiles`）上实测：`nm -D` 无输出（零未定义动态符号），demo 的运行期自检正常通过。
+- 在 `tests/passes/resolve_declare/demo_cargo` 的 `allow_crt` 模式上实测：除 CRT / 链接器符号外的导入全部消除，demo 运行期自检正常通过；严格模式使用 `demo_cargo_nostartfiles` + 自定义 `_start`，实测 `nm -D` 无输出（零未定义动态符号）。
 - 自动加载会执行目标系统库的构造器 / `DllMain`；若部署要求严格“不改变模块集合”，应评估解析桩的 auto-open 行为。
 - 自定义 `_start` 绕过了 libc 启动流程，对依赖 `__environ` / `__libc_start_main` 初始化副作用的 std API 需逐项验证。
 - 符号白名单是符号选择的入口闸门，只有系统库白名单内的导出会进入后续规则 / 抽样；详见 [passes/resolve_declare.md](passes/resolve_declare.md) 与 [assets/symbols/README.md](../assets/symbols/README.md)。
