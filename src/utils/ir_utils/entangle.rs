@@ -819,10 +819,15 @@ fn synth_operand<'ctx>(
             };
             float_const_value(type_ref, value)
         }
-        LLVMTypeKind::LLVMVectorTypeKind
-        | LLVMTypeKind::LLVMScalableVectorTypeKind
-        | LLVMTypeKind::LLVMStructTypeKind
-        | LLVMTypeKind::LLVMArrayTypeKind => zero_const_value(type_ref),
+        LLVMTypeKind::LLVMVectorTypeKind | LLVMTypeKind::LLVMScalableVectorTypeKind => {
+            if matches!(role, OperandRole::NonZeroDivisor | OperandRole::SafeFloat) {
+                return None;
+            }
+            zero_const_value(type_ref)
+        }
+        LLVMTypeKind::LLVMStructTypeKind | LLVMTypeKind::LLVMArrayTypeKind => {
+            zero_const_value(type_ref)
+        }
         _ => None,
     }
 }

@@ -481,13 +481,13 @@ impl ModulePass for ControlFlowEntanglementPass {
                         }
                         replace_phi_predecessor(&builder, *normal, *block, tramp);
                         added_blocks += 1;
+                        func_modified = true;
                         let edge_suffix = format!("{site_suffix}.i");
                         if let Some(num_bogus) =
                             insert_opaque_guarded_edge(&guard, func, tramp, *normal, &edge_suffix)
                         {
                             guarded_edges += 1;
                             added_blocks += num_bogus;
-                            func_modified = true;
                         }
                     }
                     EdgeSite::Switch { block } => {
