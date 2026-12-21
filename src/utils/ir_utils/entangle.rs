@@ -28,11 +28,11 @@ use llvm_pass::inkwell::values::{
 };
 use llvm_pass::llvm_sys::core::{
     LLVMAddIncoming, LLVMBuildPhi, LLVMCanValueUseFastMathFlags, LLVMConstInt, LLVMConstNull,
-    LLVMConstReal, LLVMCountIncoming, LLVMDeleteInstruction, LLVMDisposeValueMetadataEntries,
-    LLVMGetAlignment, LLVMGetEntryBasicBlock, LLVMGetIncomingBlock, LLVMGetIncomingValue,
-    LLVMGetInstructionOpcode, LLVMGetInstructionParent, LLVMGetIntTypeWidth,
-    LLVMGetNumOperandBundles, LLVMGetNumOperands, LLVMGetOperand, LLVMGetSuccessor,
-    LLVMGetTailCallKind, LLVMGetTypeKind, LLVMGetUndef,
+    LLVMConstReal, LLVMConstVector, LLVMCountIncoming, LLVMDeleteInstruction,
+    LLVMDisposeValueMetadataEntries, LLVMGetAlignment, LLVMGetElementType, LLVMGetEntryBasicBlock,
+    LLVMGetIncomingBlock, LLVMGetIncomingValue, LLVMGetInstructionOpcode, LLVMGetInstructionParent,
+    LLVMGetIntTypeWidth, LLVMGetNumOperandBundles, LLVMGetNumOperands, LLVMGetOperand,
+    LLVMGetSuccessor, LLVMGetTailCallKind, LLVMGetTypeKind, LLVMGetUndef, LLVMGetVectorSize,
     LLVMInstructionGetAllMetadataOtherThanDebugLoc, LLVMIsAInstruction, LLVMReplaceAllUsesWith,
     LLVMSetAlignment, LLVMSetFastMathFlags, LLVMSetMetadata, LLVMSetNNeg, LLVMSetValueName2,
     LLVMSetVolatile, LLVMTypeOf, LLVMValueIsBasicBlock, LLVMValueMetadataEntriesGetKind,
@@ -808,14 +808,14 @@ enum OperandRole {
     Any,
     NonZeroDivisor,
     ShiftAmount,
-    SafeFloat,
+    /// 浮点除/取模的分母：必须为非零有限值。
+    NonZeroFloat,
+    /// 浮点转整数的源值：必须落在目标整数可表示范围内（取 0.0 始终合法）。
+    InRangeFloat,
 }
 
-/// 合成满足类型且定义良好的克隆操作数。
-///
-/// 指针统一指向模块内 scratch 缓冲区；整数使用已生成的局部值或随机常量；浮点使用有限常量；
-/// 聚合/向量使用零常量。除数、移位量、浮点转换输入走专用安全分支，避免 UB/poison。
-fn synth_operand<'ctx>(
+/// 合成标量操作数（指针/整数/浮点），按角色避开 UB/poison。
+fn synth_scalar_operand<'ctx>(
     type_ref: LLVMTypeRef,
     role: OperandRole,
     locals: &mut BTreeMap<usize, Vec<BasicValueEnum<'ctx>>>,
@@ -877,18 +877,59 @@ fn synth_operand<'ctx>(
             }
         }
         kind if is_float_type_kind(kind) => {
-            let value = if role == OperandRole::SafeFloat {
-                1.0
-            } else {
-                1.0 + f64::from(random::<u32>() % 100)
+            let value = match role {
+                OperandRole::NonZeroFloat => 1.0,
+                OperandRole::InRangeFloat => 0.0,
+                _ => 1.0 + f64::from(random::<u32>() % 100),
             };
             float_const_value(type_ref, value)
         }
-        LLVMTypeKind::LLVMVectorTypeKind
-        | LLVMTypeKind::LLVMScalableVectorTypeKind
-        | LLVMTypeKind::LLVMStructTypeKind
-        | LLVMTypeKind::LLVMArrayTypeKind => zero_const_value(type_ref),
         _ => None,
+    }
+}
+
+/// 合成满足类型且定义良好的克隆操作数。
+///
+/// 指针统一指向模块内 scratch 缓冲区；整数使用已生成的局部值或随机常量；浮点使用有限常量；
+/// 定长向量按标量逻辑逐 lane 合成 splat，避免对向量除/取模等角色生成零除数；
+/// 可扩展向量与聚合类型仅在无安全角色要求时使用零常量。
+fn synth_operand<'ctx>(
+    type_ref: LLVMTypeRef,
+    role: OperandRole,
+    locals: &mut BTreeMap<usize, Vec<BasicValueEnum<'ctx>>>,
+    scratch_ptr: Option<PointerValue<'ctx>>,
+) -> Option<BasicValueEnum<'ctx>> {
+    // SAFETY: type_ref 来自存活操作数。
+    let kind = unsafe { LLVMGetTypeKind(type_ref) };
+    match kind {
+        LLVMTypeKind::LLVMVectorTypeKind => {
+            // SAFETY: type_ref 是定长向量类型；按元素类型合成标量后 splat。
+            unsafe {
+                let elem_ty = LLVMGetElementType(type_ref);
+                if elem_ty.is_null() {
+                    return None;
+                }
+                // 向量常量元素必须是常量，不能复用 locals 中的运行期指令值。
+                let mut lane_locals: BTreeMap<usize, Vec<BasicValueEnum<'ctx>>> = BTreeMap::new();
+                let elem = synth_scalar_operand(elem_ty, role, &mut lane_locals, scratch_ptr)?;
+                let count = LLVMGetVectorSize(type_ref);
+                if count == 0 {
+                    return None;
+                }
+                let mut lanes = vec![elem.as_value_ref(); count as usize];
+                let raw = LLVMConstVector(lanes.as_mut_ptr(), count);
+                basic_value_from_raw(raw)
+            }
+        }
+        LLVMTypeKind::LLVMScalableVectorTypeKind => None,
+        LLVMTypeKind::LLVMStructTypeKind | LLVMTypeKind::LLVMArrayTypeKind => {
+            if role == OperandRole::Any {
+                zero_const_value(type_ref)
+            } else {
+                None
+            }
+        }
+        _ => synth_scalar_operand(type_ref, role, locals, scratch_ptr),
     }
 }
 
@@ -965,8 +1006,8 @@ fn clone_bogus_instruction<'ctx>(
             (LLVMOpcode::LLVMShl | LLVMOpcode::LLVMLShr | LLVMOpcode::LLVMAShr, 1) => {
                 OperandRole::ShiftAmount
             }
-            (LLVMOpcode::LLVMFDiv | LLVMOpcode::LLVMFRem, 1) => OperandRole::SafeFloat,
-            (LLVMOpcode::LLVMFPToUI | LLVMOpcode::LLVMFPToSI, 0) => OperandRole::SafeFloat,
+            (LLVMOpcode::LLVMFDiv | LLVMOpcode::LLVMFRem, 1) => OperandRole::NonZeroFloat,
+            (LLVMOpcode::LLVMFPToUI | LLVMOpcode::LLVMFPToSI, 0) => OperandRole::InRangeFloat,
             _ => OperandRole::Any,
         };
         let value = synth_operand(type_ref, role, locals, scratch_ptr)?;
