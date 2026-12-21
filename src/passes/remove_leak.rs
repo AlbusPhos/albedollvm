@@ -67,6 +67,13 @@ fn scrub_bytes<'a>(
                 continue;
             }
 
+            let match_len = match_end - match_pos;
+            if !rule.match_len_in_range(match_len) {
+                // 长度不满足时前移一位继续寻找下一处匹配，避免漏掉更短的匹配。
+                search_offset = match_pos.saturating_add(1);
+                continue;
+            }
+
             if !modified {
                 scratch_buf.clear();
                 scratch_buf.extend_from_slice(raw_bytes);

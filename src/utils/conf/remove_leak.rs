@@ -29,8 +29,6 @@ pub struct RemoveLeakConfig {
 
     #[serde(skip)]
     global_min_len: usize,
-    #[serde(skip)]
-    global_max_len: usize,
 }
 
 impl Default for RemoveLeakConfig {
@@ -40,7 +38,6 @@ impl Default for RemoveLeakConfig {
             enable_builtins: true,
             rules: Vec::new(),
             global_min_len: usize::MAX,
-            global_max_len: 0,
         }
     }
 }
@@ -49,7 +46,6 @@ impl RemoveLeakConfig {
     pub(super) fn finalize(&mut self) {
         if !self.enabled {
             self.global_min_len = usize::MAX;
-            self.global_max_len = 0;
             return;
         }
 
@@ -81,19 +77,12 @@ impl RemoveLeakConfig {
             .map(|r| r.min_len)
             .min()
             .unwrap_or(usize::MAX);
-        self.global_max_len = self
-            .rules
-            .iter()
-            .map(|r| r.max_len.unwrap_or(usize::MAX))
-            .max()
-            .unwrap_or(0);
     }
 
-    /// 全局长度快筛。
+    /// 全局长度快筛：`min_len` 约束匹配跨度，整串只需不短于最短匹配下界。
     #[inline]
     pub fn might_match_any(&self, bytes: &[u8]) -> bool {
-        let len = bytes.len();
-        len >= self.global_min_len && len <= self.global_max_len
+        bytes.len() >= self.global_min_len
     }
 
     /// 内置默认规则集
@@ -138,7 +127,7 @@ impl RemoveLeakConfig {
 
         builtins.push(LeakRuleConfig::new(
             "RustPanicAndBacktrace",
-            11,
+            6, // 最短匹配 ".llvm." (6) / "punycode{}" (10)
             None,
             vec![
                 "panicked at".to_owned(),
@@ -158,7 +147,7 @@ impl RemoveLeakConfig {
 
         builtins.push(LeakRuleConfig::new(
             "TokioRuntimeFingerprint",
-            10,
+            6, // 最短匹配 "Tokio " / "tokio-" / "TOKIO_"
             None,
             vec![
                 "tokio-".to_owned(),
@@ -297,11 +286,10 @@ impl LeakRuleConfig {
         }
     }
 
-    /// 长度区间 + 子串预筛。
+    /// 长度下界 + 子串预筛；`max_len` 约束匹配跨度，需在找到匹配后判定。
     #[inline]
     pub fn might_match(&self, bytes: &[u8]) -> bool {
-        let len = bytes.len();
-        if len < self.min_len || self.max_len.is_some_and(|max| len > max) {
+        if bytes.len() < self.min_len {
             return false;
         }
         if self.compiled_substrings.is_empty() {
@@ -310,6 +298,12 @@ impl LeakRuleConfig {
         self.compiled_substrings
             .iter()
             .any(|finder| finder.find(bytes).is_some())
+    }
+
+    /// 匹配跨度是否落在 `[min_len, max_len]` 区间内。
+    #[inline]
+    pub fn match_len_in_range(&self, match_len: usize) -> bool {
+        match_len >= self.min_len && self.max_len.is_none_or(|max| match_len <= max)
     }
 
     /// 从 `start` 偏移处搜索下一个正则匹配。

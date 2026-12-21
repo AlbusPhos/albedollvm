@@ -21,6 +21,7 @@
 ### Fixed
 
 - 修复 `RemoveLeak` 将非 i8 的 `ConstantDataArray`（如 `[4 x i32]`）或 `zeroinitializer` / `undef` 初始化器误当字符串取字节，导致 LLVM 断言、进程崩溃或写出与全局类型不匹配初始化器的问题；现仅处理 i8 字符串常量，其余全局保持原样。
+- 修复 `RemoveLeak` 的 `min_len` / `max_len` 错误约束整串长度导致短模式（如 `.llvm.`、`punycode{}`、`Tokio `）漏擦、超过 1024 字节的长串内路径被整体跳过的问题；现改为按正则匹配跨度判定，并同步校准内置规则长度下界。
 
 ### Security
 

@@ -1,0 +1,63 @@
+// SPDX-License-Identifier: MPL-2.0
+//
+// Copyright (c) 2026 AlbusPhos <owo.zzz@proton.me>
+//
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+// tests/passes/remove_leak/test_ir_length_semantics.rs
+
+//
+// 场景：min_len / max_len 约束正则匹配跨度而非整串长度。
+// - 内置短模式（".llvm."、"punycode{}"、"Tokio "）在超 1024 字节长串内也应命中；
+// - 自定义规则中超过 max_len 的匹配保持原样，落在区间内的匹配被擦除。
+
+#[path = "../../common/mod.rs"]
+mod common;
+
+#[test]
+fn run() {
+    let toml = r#"
+        [remove_leak]
+        enabled = true
+        enable_builtins = true
+
+        [[remove_leak.rules]]
+        name = "BoundedMatch"
+        min_len = 5
+        max_len = 10
+        substrings = ["XTOKEN"]
+        regex = 'XTOKEN[0-9]*'
+    "#;
+
+    let (ir, logs) = common::run_opt("remove_leak", "length_semantics.ll", "rl,verify", toml);
+
+    assert!(
+        logs.contains("已清理 5 个敏感字符串常量。"),
+        "短期望 5 个全局被清理，日志：\n{logs}"
+    );
+    assert!(!ir.contains(".llvm."));
+    assert!(!ir.contains("punycode{}"));
+    assert!(!ir.contains("Tokio "));
+    assert!(!ir.contains("src/very/long/path.rs"));
+    let ok_token_line = ir
+        .lines()
+        .find(|line| line.contains("@ok_token ="))
+        .expect("应保留 @ok_token 全局变量");
+    assert!(
+        !ok_token_line.contains("XTOKEN"),
+        "区间内的匹配应被擦除：{ok_token_line}"
+    );
+    assert!(
+        ir.contains(
+            "@too_long_token = private unnamed_addr constant [17 x i8] c\"XTOKEN1234567890\\00\""
+        ),
+        "超过 max_len 的匹配不得被擦除：\n{ir}"
+    );
+    assert!(
+        ir.contains("@short_llvm = private unnamed_addr constant [7 x i8]"),
+        "擦除后长度保持不变：\n{ir}"
+    );
+    assert!(ir.contains("@long_src = private unnamed_addr constant [1101 x i8]"));
+}
