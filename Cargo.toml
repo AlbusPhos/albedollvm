@@ -69,6 +69,10 @@ name = "remove_leak_ir_non_i8_array"
 path = "tests/passes/remove_leak/test_ir_non_i8_array.rs"
 
 [[test]]
+name = "remove_leak_ir_nul_terminator"
+path = "tests/passes/remove_leak/test_ir_nul_terminator.rs"
+
+[[test]]
 name = "remove_leak_cargo_e2e"
 path = "tests/passes/remove_leak/test_cargo_e2e.rs"
 

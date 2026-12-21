@@ -84,9 +84,19 @@ fn scrub_bytes<'a>(
             );
 
             let target = &mut scratch_buf[match_pos..match_end];
+            // 自定义正则可能匹配到 NUL 终止符；先记录其位置，随机填充后恢复，
+            // 避免破坏 C 字符串等依赖 NUL 终止的语义。
+            let zero_positions: Vec<usize> = target
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &b)| (b == 0).then_some(i))
+                .collect();
             fill_bytes(target);
-            for byte in target {
+            for byte in target.iter_mut() {
                 *byte = b'a' + (*byte % 26);
+            }
+            for pos in zero_positions {
+                target[pos] = 0;
             }
 
             search_offset = match_end;
