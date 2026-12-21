@@ -116,7 +116,7 @@ pred_level = "heavy"
 ## 垃圾块克隆与守卫不变量
 
 - 守卫谓词按 `t_*` / `f_*` 计算族与 `n` 翻转参数分成恒真、恒假两类（每个强度层级均同时具备两类候选）。每条守卫边先 50/50 随机选择极性，再在该极性候选内随机抽取谓词：恒真谓词生成 `br cond, real_next, bogus`（cond 恒 true），恒假谓词生成 `br cond, bogus, real_next`（cond 恒 false），假目标始终位于谓词实际取值之外且在运行期不可达。
-- 垃圾块克隆池允许：整数/浮点运算与比较转换、`load` / `store` / `atomicrmw` / `cmpxchg` / `fence` 等内存副作用指令，以及直接非 intrinsic 调用（跳过内联汇编、operand bundle 与 `naked` / `returns_twice` / `noreturn` 目标；允许克隆直接调用时清除其 tail / musttail 标记；宿主函数含 token 指令时跳过调用克隆）。
+- 垃圾块克隆池允许：整数/浮点运算与比较转换、`load` / `store` / `atomicrmw` / `cmpxchg` / `fence` 等内存副作用指令，以及直接非 intrinsic 调用（跳过内联汇编、operand bundle、变参与非 C 调用约定调用，跳过带 `inalloca` / `swifterror` / `preallocated` / `sret` / `byval` / `byref` / `nest` / `returned` / `inreg` / `swiftself` / `swiftasync` 等 ABI 敏感参数属性或超过 scratch 对齐要求的 `align` 属性的调用，以及 `naked` / `returns_twice` / `noreturn` 目标或调用点属性；允许克隆直接调用时清除其 tail / musttail 标记；宿主函数含 token 指令时跳过调用克隆）。
 - 每个改写函数使用独立随机命名的内部 state 全局量（`v*`，以 atomic monotonic + volatile 读写，避免同函数多线程并发调用时的数据竞争）与按需创建的私有 scratch 缓冲区（`w*`，4096 字节、64 字节对齐）；被改写函数原有的 `readnone` / `readonly` / `memory(...)` / `argmemonly` / `speculatable` 等与注入访问矛盾的函数属性会被移除；克隆操作数全部重新合成，整数从局部值或随机常量选取，浮点使用有限常量，定长向量按元素类型合成 splat 向量（可扩展向量与聚合类型仅在无安全角色约束时使用零常量）；除/取模使用非零除数（向量逐 lane splat），移位量限制在位宽内，浮点除/取模分母取非零常量，浮点转整数取 `0.0`，避免在垃圾块或 twin 块中产生 UB/poison。
 - 克隆指令会清除 `nsw` / `nuw` / `exact` / `disjoint` / `samesign` / `nneg` / fast-math 等可能被任意操作数违反的标志，并剥离指令 metadata 与调试位置。
 - 目标块含 PHI 时，克隆假块/真实块假边作为新前驱会为 PHI 按后继边数补入对应 incoming（`undef`，运行期不会抵达该路径），确保 IR 合法。

@@ -29,10 +29,13 @@ use llvm_pass::inkwell::values::{
 use llvm_pass::llvm_sys::core::{
     LLVMAddIncoming, LLVMBuildPhi, LLVMCanValueUseFastMathFlags, LLVMConstInt, LLVMConstNull,
     LLVMConstReal, LLVMConstVector, LLVMCountIncoming, LLVMDeleteInstruction,
-    LLVMDisposeValueMetadataEntries, LLVMGetAlignment, LLVMGetElementType, LLVMGetEntryBasicBlock,
-    LLVMGetIncomingBlock, LLVMGetIncomingValue, LLVMGetInstructionOpcode, LLVMGetInstructionParent,
-    LLVMGetIntTypeWidth, LLVMGetNumOperandBundles, LLVMGetNumOperands, LLVMGetOperand,
-    LLVMGetSuccessor, LLVMGetTailCallKind, LLVMGetTypeKind, LLVMGetUndef, LLVMGetVectorSize,
+    LLVMDisposeValueMetadataEntries, LLVMGetAlignment, LLVMGetCallSiteEnumAttribute,
+    LLVMGetElementType, LLVMGetEntryBasicBlock, LLVMGetEnumAttributeAtIndex,
+    LLVMGetEnumAttributeKindForName, LLVMGetEnumAttributeValue, LLVMGetFunctionCallConv,
+    LLVMGetIncomingBlock, LLVMGetIncomingValue, LLVMGetInstructionCallConv,
+    LLVMGetInstructionOpcode, LLVMGetInstructionParent, LLVMGetIntTypeWidth,
+    LLVMGetNumOperandBundles, LLVMGetNumOperands, LLVMGetOperand, LLVMGetSuccessor,
+    LLVMGetTailCallKind, LLVMGetTypeKind, LLVMGetUndef, LLVMGetVectorSize,
     LLVMInstructionGetAllMetadataOtherThanDebugLoc, LLVMIsAInstruction, LLVMReplaceAllUsesWith,
     LLVMSetAlignment, LLVMSetFastMathFlags, LLVMSetMetadata, LLVMSetNNeg, LLVMSetOrdering,
     LLVMSetValueName2, LLVMSetVolatile, LLVMTypeOf, LLVMValueIsBasicBlock,
@@ -40,7 +43,8 @@ use llvm_pass::llvm_sys::core::{
 };
 use llvm_pass::llvm_sys::prelude::{LLVMBasicBlockRef, LLVMTypeRef, LLVMValueRef};
 use llvm_pass::llvm_sys::{
-    LLVMAtomicOrdering, LLVMFastMathNone, LLVMOpcode, LLVMTailCallKind, LLVMTypeKind,
+    LLVMAtomicOrdering, LLVMAttributeIndex, LLVMFastMathNone, LLVMOpcode, LLVMTailCallKind,
+    LLVMTypeKind,
 };
 
 use crate::utils::conf::control_flow_entanglement::{
@@ -138,8 +142,76 @@ fn is_cloneable_opcode(opcode: LLVMOpcode) -> bool {
     )
 }
 
+/// 克隆 call 时必须拒绝的参数 ABI 属性：这些属性要求实参满足特殊约束
+/// （如 inalloca/swifterror 必须来自特定 alloca），替换为 scratch 缓冲区会产出非法 IR。
+const UNSAFE_CLONE_PARAM_ATTRS: &[&str] = &[
+    "inalloca",
+    "swifterror",
+    "preallocated",
+    "sret",
+    "byval",
+    "byref",
+    "nest",
+    "returned",
+    "inreg",
+    "swiftself",
+    "swiftasync",
+];
+
+fn call_has_unsafe_clone_attrs(call: CallSiteValue<'_>, callee: FunctionValue<'_>) -> bool {
+    let raw_call = call.as_value_ref();
+    let raw_callee = callee.as_value_ref();
+    let param_count = callee.get_type().count_param_types();
+    // SAFETY: attr 名称在调用期间有效；kind 查询不修改 LLVM 状态。
+    let align_kind = unsafe { LLVMGetEnumAttributeKindForName(b"align".as_ptr() as *const _, 5) };
+    for name in UNSAFE_CLONE_PARAM_ATTRS {
+        // SAFETY: 同上。
+        let kind =
+            unsafe { LLVMGetEnumAttributeKindForName(name.as_ptr() as *const _, name.len()) };
+        if kind == 0 {
+            continue;
+        }
+        for idx in 1..=param_count {
+            let attr_idx = idx as LLVMAttributeIndex;
+            // SAFETY: call/callee 是当前模块存活值；attr_idx 在参数属性索引范围内。
+            unsafe {
+                if !LLVMGetCallSiteEnumAttribute(raw_call, attr_idx, kind).is_null()
+                    || !LLVMGetEnumAttributeAtIndex(raw_callee, attr_idx, kind).is_null()
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    if align_kind != 0 {
+        for idx in 1..=param_count {
+            let attr_idx = idx as LLVMAttributeIndex;
+            // SAFETY: 同上；超出 scratch 对齐的 align 属性会被 scratch 实参违反。
+            unsafe {
+                let callsite_attr = LLVMGetCallSiteEnumAttribute(raw_call, attr_idx, align_kind);
+                let callee_attr = LLVMGetEnumAttributeAtIndex(raw_callee, attr_idx, align_kind);
+                if (!callsite_attr.is_null()
+                    && LLVMGetEnumAttributeValue(callsite_attr) > u64::from(SCRATCH_ALIGN))
+                    || (!callee_attr.is_null()
+                        && LLVMGetEnumAttributeValue(callee_attr) > u64::from(SCRATCH_ALIGN))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    ["noreturn", "returns_twice", "naked"].iter().any(|name| {
+        let kind = Attribute::get_named_enum_kind_id(name);
+        kind != 0
+            && call
+                .get_enum_attribute(AttributeLoc::Function, kind)
+                .is_some()
+    })
+}
+
 /// 判断调用是否可安全克隆到垃圾块：仅直接调用、非 intrinsic、无 operand bundle、
-/// 非内联汇编，并跳过 naked / returns_twice / noreturn 目标。
+/// 非内联汇编，要求 C 调用约定且不含 ABI 敏感参数属性，并跳过 naked /
+/// returns_twice / noreturn 目标。
 fn is_cloneable_call(inst: InstructionValue<'_>) -> bool {
     // SAFETY: inst 是存活调用指令。
     if unsafe { LLVMGetNumOperandBundles(inst.as_value_ref()) } != 0 {
@@ -162,6 +234,18 @@ fn is_cloneable_call(inst: InstructionValue<'_>) -> bool {
         || function_has_enum_attribute(callee, "returns_twice")
         || function_has_enum_attribute(callee, "noreturn")
     {
+        return false;
+    }
+    if callee.get_type().is_var_arg() {
+        return false;
+    }
+    // SAFETY: inst/callee 均为存活值。
+    let inst_conv = unsafe { LLVMGetInstructionCallConv(inst.as_value_ref()) };
+    let callee_conv = unsafe { LLVMGetFunctionCallConv(callee.as_value_ref()) };
+    if inst_conv != 0 || callee_conv != 0 {
+        return false;
+    }
+    if call_has_unsafe_clone_attrs(call, callee) {
         return false;
     }
     true
