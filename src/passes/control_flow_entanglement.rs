@@ -57,6 +57,23 @@ fn should_skip_function<'ctx>(tag: &str, func: FunctionValue<'ctx>, func_name: &
         pdebug!(tag, "函数 {} 跳过: 没有任何基本块", func_name);
         return true;
     }
+    // WinEH funclet 区域要求函数内调用携带 "funclet" operand bundle；CFE 的守卫
+    // 谓词调用与跨块假边会破坏 funclet 归属，保守整函数跳过。
+    let has_funclet = func.get_basic_blocks().iter().any(|bb| {
+        block_has_token(*bb)
+            || bb.get_instructions().any(|inst| {
+                matches!(
+                    unsafe { LLVMGetInstructionOpcode(inst.as_value_ref()) },
+                    LLVMOpcode::LLVMCatchPad
+                        | LLVMOpcode::LLVMCleanupPad
+                        | LLVMOpcode::LLVMCatchSwitch
+                )
+            })
+    });
+    if has_funclet {
+        pdebug!(tag, "函数 {} 跳过: 含 WinEH funclet/token 指令", func_name);
+        return true;
+    }
 
     false
 }

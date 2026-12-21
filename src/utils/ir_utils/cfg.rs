@@ -10,11 +10,14 @@
 
 //! 控制流 Pass 共享的函数 / 基本块门控原语。
 
+use std::ffi::c_uint;
+
 use llvm_pass::inkwell::attributes::{Attribute, AttributeLoc};
 use llvm_pass::inkwell::basic_block::BasicBlock;
-use llvm_pass::inkwell::values::{AsValueRef, FunctionValue};
+use llvm_pass::inkwell::values::{AsValueRef, FunctionValue, InstructionValue};
 use llvm_pass::llvm_sys::core::{
-    LLVMGetInstructionOpcode, LLVMGetTailCallKind, LLVMGetTypeKind, LLVMTypeOf,
+    LLVMGetInstructionOpcode, LLVMGetNumOperands, LLVMGetOperand, LLVMGetTailCallKind,
+    LLVMGetTypeKind, LLVMTypeOf,
 };
 use llvm_pass::llvm_sys::{LLVMOpcode, LLVMTailCallKind, LLVMTypeKind};
 
@@ -63,13 +66,34 @@ pub(crate) fn is_landing_pad_block(bb: BasicBlock<'_>) -> bool {
     })
 }
 
+/// 指令的结果或任意操作数是否为 token 类型（覆盖 funclet 内带 bundle 的调用、
+/// `catchret`/`cleanupret` 等无 token 结果但消费 token 的指令）。
+pub(crate) fn instruction_has_token(inst: InstructionValue<'_>) -> bool {
+    let raw = inst.as_value_ref();
+    // SAFETY: inst 是存活指令，操作数索引在合法范围内。
+    unsafe {
+        let ty = LLVMTypeOf(raw);
+        if !ty.is_null() && LLVMGetTypeKind(ty) == LLVMTypeKind::LLVMTokenTypeKind {
+            return true;
+        }
+        let num_ops = LLVMGetNumOperands(raw);
+        for idx in 0..num_ops {
+            let op = LLVMGetOperand(raw, idx as c_uint);
+            if op.is_null() {
+                continue;
+            }
+            let op_ty = LLVMTypeOf(op);
+            if !op_ty.is_null() && LLVMGetTypeKind(op_ty) == LLVMTypeKind::LLVMTokenTypeKind {
+                return true;
+            }
+        }
+        false
+    }
+}
+
 /// 块内是否含 token 型指令（典型为 WinEH funclet：catchpad/cleanuppad 等）。
 pub(crate) fn block_has_token(bb: BasicBlock<'_>) -> bool {
-    bb.get_instructions().any(|inst| {
-        // SAFETY: inst 是块内存活指令。
-        let kind = unsafe { LLVMGetTypeKind(LLVMTypeOf(inst.as_value_ref())) };
-        kind == LLVMTypeKind::LLVMTokenTypeKind
-    })
+    bb.get_instructions().any(instruction_has_token)
 }
 
 /// EH / 间接跳转终结符：所在块不能通过切分或守卫边改写。
@@ -90,9 +114,7 @@ pub(crate) fn is_blocking_terminator(opcode: LLVMOpcode) -> bool {
 pub(crate) fn block_is_blocked(bb: BasicBlock<'_>) -> bool {
     for inst in bb.get_instructions() {
         let inst_ref = inst.as_value_ref();
-        // SAFETY: inst 是块内存活指令。
-        let kind = unsafe { LLVMGetTypeKind(LLVMTypeOf(inst_ref)) };
-        if kind == LLVMTypeKind::LLVMTokenTypeKind {
+        if instruction_has_token(inst) {
             return true;
         }
         // SAFETY: 同上；musttail 要求调用后紧跟 ret，改写块内指令可能破坏该相邻关系。

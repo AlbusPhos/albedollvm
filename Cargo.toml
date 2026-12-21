@@ -359,6 +359,10 @@ name = "control_flow_entanglement_ir_clone_call_attrs"
 path = "tests/passes/control_flow_entanglement/test_ir_clone_call_attrs.rs"
 
 [[test]]
+name = "control_flow_entanglement_ir_win_eh_gate"
+path = "tests/passes/control_flow_entanglement/test_ir_win_eh_gate.rs"
+
+[[test]]
 name = "control_flow_entanglement_ir_self_loop_fake_target"
 path = "tests/passes/control_flow_entanglement/test_ir_self_loop_fake_target.rs"
 

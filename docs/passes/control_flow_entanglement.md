@@ -103,6 +103,8 @@ pred_level = "heavy"
 - `invoke`：将正常目标改指向新的 trampoline（`unwind` 目标不变），并替换正常目标块中 PHI 的 incoming 前驱；守卫谓词调用显式附加 `nounwind`，避免在 invoke 正常路径引入新的异常边。
 - 所有 trampoline 块与克隆垃圾块均不受数量预算限制；每个被选中的 trampoline 目标都会创建对应守卫，不会留下未被守卫的半成品 trampoline。
 
+- 含 WinEH funclet / token 型指令（`catchpad` / `cleanuppad` / `catchswitch`、带 token 操作数的指令或 `catchret` / `cleanupret` 等）的函数整函数跳过：funclet 内调用必须携带 `"funclet"` operand bundle，注入谓词调用与跨 funclet 假边会破坏 WinEH 语义。
+
 ## 语义双胞胎分支（`twin_pct`）
 
 命中 `twin_pct` 的无条件 `br` 不生成不透明谓词守卫，而是改写为运行期可变的分支：
