@@ -57,9 +57,9 @@ level = 2
 [basic_block_split]
 enabled = true
 other_pct = 65           # 未命中 target_func 规则的函数参与切分的概率 (%)
-max_added_blocks = 30    # 单函数新增切分子块预算上限
-split_pct = 100          # 单函数目标新增块预算利用率 (%)；0 表示不切分
-skip_total_blocks = 512  # 函数原始块数超过此值整函数跳过（安全阀）
+max_added_blocks = 96    # 单函数新增切分子块预算上限
+split_pct = 75           # 单函数目标新增块预算利用率 (%)；0 表示不切分
+skip_total_blocks = 4096 # 函数原始块数超过此值整函数跳过（安全阀）
 
 [control_flow_entanglement]
 enabled = true

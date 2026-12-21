@@ -8,6 +8,15 @@ tests/passes/<pass>/test_<layer>_<scenario>.rs
 
 Cargo 目标名统一为 `<pass>_<layer>_<scenario>`；场景配置就近内联，公共 harness 位于 `tests/common/mod.rs`。公共 harness 通过 `object` crate 统一解析 ELF / PE / Mach-O 编译产物的导入表（含 Mach-O fat），不依赖外部 `nm`。规范性要求（测试命名、必选文件、`[[test]]` 注册、日志契约等）见 [CONTRIBUTING.md](../CONTRIBUTING.md)。
 
+## Harness 构建与执行约定
+
+- 所有嵌套 Cargo build 均带 `--locked`：插件构建与 `demo_cargo` / `stress_cargo` 端到端构建使用仓库根、各 `demo_cargo` 与 `stress_cargo` 已提交的 `Cargo.lock`；更新依赖时必须同步锁文件。target 目录未失效时先执行的 `cargo clean -p <package>` 不需要锁文件。
+- 测试构建注入的 rustflags 统一通过 `CARGO_ENCODED_RUSTFLAGS`（`\x1f` 分隔的独立参数）传递并移除 `RUSTFLAGS`，同时保留宿主已有的 `CARGO_ENCODED_RUSTFLAGS`（或按空白拆分宿主 `RUSTFLAGS`）；因此插件路径含空格或非 ASCII 字符也不会被拆坏。
+- harness 的构建、`opt` 与产物进程均带超时保护：`opt` 运行 120 秒，插件构建 / 端到端 Cargo 构建 1800 秒，`cargo clean` 300 秒，demo 运行 120 秒，压测运行 600 秒。超时会强制终止子进程并在错误中包含已捕获 stdout / stderr 的尾部；管道由独立线程持续排空，避免输出写满阻塞子进程。
+- 端到端构建目录为 `target/test-<package>-llvm<LLVM_VERSION_MAJOR>-<suite_tag>`。插件 mtime、`CACHEDIR.TAG` 或 `.config_stamp` 任一变化（含 `profile` / `passes` / `target` / 编码后的 rustflags / Cargo features / `no_default_features` / 配置文件内容的 FNV-1a 哈希；未传内联 TOML 时读取根 `ollvm.toml` 内容参与哈希）会删除并重建整个 target 目录；未变化时仅执行 `cargo clean -p <package> --profile ... --target ...` 清理待测 crate，保留依赖缓存。
+- Cargo 效果 / 压测 / 交叉编译测试必须通过 `Some(toml)` 传入最小内联 TOML（含 `[rust_toolchain] toolchain = "__TEST_TOOLCHAIN__"`，交叉用例另写与构建 target 一致的 `target = "x86_64-pc-windows-gnu"`），不要依赖仓库根 `ollvm.toml`；内联配置需显式保留测试期望的 Pass 行为与规则。
+- 目标三元组默认按宿主平台推导：Linux 按架构映射（如 `x86_64-unknown-linux-gnu`、`aarch64-unknown-linux-gnu`），macOS 按 x86_64 / aarch64 映射，Windows 默认 MSVC（`x86_64-pc-windows-msvc` / `aarch64-pc-windows-msvc`）；可用 `OLLVM_TEST_TARGET` 覆盖，Windows GNU 交叉测试显式传入 `x86_64-pc-windows-gnu`。
+
 ## 测试分层
 
 | 测试层 | 存放位置 | 核心职责 | 触发时机 |
@@ -71,5 +80,7 @@ OLLVM_TEST_TOOLCHAIN=nightly-2026-04-02 \
 # 本地预览 CI 定向测试范围：
 cargo xtask ci-test-plan --message "[TEST_PASSES basic_block_split]"
 ```
+
+`cargo xtask ci-test-plan` 在无标记（全量计划）路径同样会动态扫描 `tests/passes/*` 与 `Cargo.toml` 中的 `[[test]]` 注册，发现未注册测试文件、缺失测试文件、未注册目录或缺失 target 时直接失败。
 
 本地完整验证层级（L0~L3）、CI 矩阵与平台限制见 [CONTRIBUTING.md](../CONTRIBUTING.md) 与 [building.md](building.md)。

@@ -16,9 +16,27 @@ mod common;
 
 #[test]
 fn run() {
+    let toml = r#"
+        [rust_toolchain]
+        toolchain = "__TEST_TOOLCHAIN__"
+        allocator = "talc"
+
+        [remove_leak]
+        enabled = true
+        enable_builtins = true
+
+        [[remove_leak.rules]]
+        name = "InternalSecretKey"
+        min_len = 24
+        max_len = 256
+        substrings = ["sk-live-", "sk-test-"]
+        regex = '(sk-(?:live|test)-[0-9a-zA-Z]{16,64})'
+    "#;
+
     let bin_path = common::build_stress_sample(common::StressOptions {
         suite_tag: "rl",
         passes: "rl",
+        custom_toml: Some(toml),
         ..Default::default()
     });
     common::run_stress_sample(&bin_path);

@@ -21,11 +21,23 @@ use std::time::Duration;
 
 #[test]
 fn run() {
+    let toml = r#"
+        [rust_toolchain]
+        toolchain = "__TEST_TOOLCHAIN__"
+        target = "x86_64-pc-windows-gnu"
+        allocator = "talc"
+
+        [rust_remove_panic]
+        enabled = true
+        mode = "exit"
+        exit_code = 101
+    "#;
+
     let bin_path = common::build_demo_for_target(
         "rust_remove_panic",
         "rp-cross",
         "rp",
-        None,
+        Some(toml),
         Some(common::WINDOWS_GNU_TARGET),
     );
 

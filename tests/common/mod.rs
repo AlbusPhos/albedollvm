@@ -18,20 +18,31 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver};
 use std::sync::{LazyLock, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
+
+const OPT_TIMEOUT: Duration = Duration::from_secs(120);
+const CARGO_BUILD_TIMEOUT: Duration = Duration::from_secs(1800);
+const CARGO_CLEAN_TIMEOUT: Duration = Duration::from_secs(300);
+const OUTPUT_TAIL_BYTES: usize = 8 * 1024;
+const ENCODED_RUSTFLAGS_SEPARATOR: char = '\x1f';
+const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 
 static PLUGIN_DYLIB_PATH: LazyLock<PathBuf> = LazyLock::new(|| {
     let root = manifest_dir();
     let target_dir = root.join(format!("target/test-plugin-llvm{LLVM_VERSION_MAJOR}"));
 
     let llvm_feature = format!("llvm{LLVM_VERSION_MAJOR}");
-    let status = Command::new(env!("CARGO"))
+    let mut build_cmd = Command::new(env!("CARGO"));
+    build_cmd
         .args([
             "build",
             "--release",
             "--lib",
+            "--locked",
             "--no-default-features",
             "--features",
             &llvm_feature,
@@ -39,10 +50,17 @@ static PLUGIN_DYLIB_PATH: LazyLock<PathBuf> = LazyLock::new(|| {
         .arg("--manifest-path")
         .arg(root.join("Cargo.toml"))
         .arg("--target-dir")
-        .arg(&target_dir)
-        .status()
-        .expect("Failed to invoke cargo to build albedollvm");
-    assert!(status.success(), "Failed to build albedollvm plugin");
+        .arg(&target_dir);
+    let output = match execute_checked(&mut build_cmd, CARGO_BUILD_TIMEOUT, "cargo build (plugin)")
+    {
+        Ok(output) => output,
+        Err(err) => panic!("Failed to build albedollvm plugin: {err}"),
+    };
+    assert!(
+        output.status.success(),
+        "Failed to build albedollvm plugin\n{}",
+        render_tail(&output.stdout, &output.stderr)
+    );
 
     let dylib_name = format!(
         "{}albedollvm.{}",
@@ -103,12 +121,41 @@ pub fn cargo_demo_nostartfiles(pass: &str) -> PathBuf {
 
 pub fn default_target() -> &'static str {
     if cfg!(target_os = "windows") {
-        "x86_64-pc-windows-gnullvm"
+        // Windows 宿主默认使用 rustup MSVC 工具链；GNU 交叉目标由 WINDOWS_GNU_TARGET 显式指定。
+        if cfg!(target_arch = "aarch64") {
+            "aarch64-pc-windows-msvc"
+        } else {
+            "x86_64-pc-windows-msvc"
+        }
     } else if cfg!(target_os = "macos") {
         if cfg!(target_arch = "aarch64") {
             "aarch64-apple-darwin"
         } else {
             "x86_64-apple-darwin"
+        }
+    } else if cfg!(target_os = "linux") {
+        if cfg!(target_arch = "x86_64") {
+            "x86_64-unknown-linux-gnu"
+        } else if cfg!(target_arch = "aarch64") {
+            "aarch64-unknown-linux-gnu"
+        } else if cfg!(target_arch = "x86") {
+            "i686-unknown-linux-gnu"
+        } else if cfg!(target_arch = "riscv64") {
+            "riscv64gc-unknown-linux-gnu"
+        } else if cfg!(target_arch = "powerpc64") {
+            if cfg!(target_endian = "little") {
+                "powerpc64le-unknown-linux-gnu"
+            } else {
+                "powerpc64-unknown-linux-gnu"
+            }
+        } else if cfg!(target_arch = "s390x") {
+            "s390x-unknown-linux-gnu"
+        } else if cfg!(target_arch = "loongarch64") {
+            "loongarch64-unknown-linux-gnu"
+        } else if cfg!(target_arch = "arm") {
+            "armv7-unknown-linux-gnueabihf"
+        } else {
+            panic!("不支持的 Linux 宿主架构，无法推导默认测试目标三元组")
         }
     } else {
         "x86_64-unknown-linux-gnu"
@@ -135,6 +182,199 @@ pub fn get_plugin_dylib() -> &'static Path {
     &PLUGIN_DYLIB_PATH
 }
 
+enum ExecFailure {
+    Spawn(std::io::Error),
+    Wait {
+        error: std::io::Error,
+        stdout: Vec<u8>,
+        stderr: Vec<u8>,
+    },
+    Timeout {
+        stdout: Vec<u8>,
+        stderr: Vec<u8>,
+    },
+}
+
+fn read_pipe<R: Read + Send + 'static>(
+    reader: Option<R>,
+) -> (Receiver<Vec<u8>>, thread::JoinHandle<()>) {
+    let (tx, rx) = mpsc::channel();
+    let handle = thread::spawn(move || {
+        if let Some(mut reader) = reader {
+            let mut buf = [0u8; 8192];
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(read) => {
+                        if tx.send(buf[..read].to_vec()).is_err() {
+                            break;
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+        }
+    });
+    (rx, handle)
+}
+
+fn drain_pipe(rx: &Receiver<Vec<u8>>, out: &mut Vec<u8>, open: &mut bool) {
+    while *open {
+        match rx.try_recv() {
+            Ok(chunk) => out.extend_from_slice(&chunk),
+            Err(mpsc::TryRecvError::Empty) => break,
+            Err(mpsc::TryRecvError::Disconnected) => *open = false,
+        }
+    }
+}
+
+/// 执行命令并收集输出；超时后强制终止子进程并返回已捕获输出。
+fn execute_with_timeout(command: &mut Command, timeout: Duration) -> Result<Output, ExecFailure> {
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = command.spawn().map_err(ExecFailure::Spawn)?;
+    let (stdout_rx, stdout_thread) = read_pipe(child.stdout.take());
+    let (stderr_rx, stderr_thread) = read_pipe(child.stderr.take());
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let mut stdout_open = true;
+    let mut stderr_open = true;
+
+    let deadline = Instant::now() + timeout;
+    let mut poll_interval = Duration::from_millis(1);
+    let mut status = None;
+    let mut wait_error = None;
+    let mut timed_out = false;
+
+    while status.is_none() {
+        drain_pipe(&stdout_rx, &mut stdout, &mut stdout_open);
+        drain_pipe(&stderr_rx, &mut stderr, &mut stderr_open);
+        match child.try_wait() {
+            Ok(Some(exit_status)) => {
+                status = Some(exit_status);
+                break;
+            }
+            Ok(None) => {}
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                wait_error = Some(err);
+                break;
+            }
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            timed_out = true;
+            break;
+        }
+        thread::sleep(poll_interval);
+        poll_interval = (poll_interval * 2).min(Duration::from_millis(50));
+    }
+
+    // 进程退出/被终止后给读取线程一个有界排空窗口；若有后代进程仍持有管道写端，
+    // 不无限等待，避免测试永久卡死。
+    let drain_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        drain_pipe(&stdout_rx, &mut stdout, &mut stdout_open);
+        drain_pipe(&stderr_rx, &mut stderr, &mut stderr_open);
+        if (!stdout_open && !stderr_open) || Instant::now() >= drain_deadline {
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    // 管道已关闭的读取线程必然已结束，可以安全 join；仍打开的线程可能被后代进程
+    // 持有的写端阻塞，直接分离以免卡死测试。
+    if !stdout_open {
+        let _ = stdout_thread.join();
+    }
+    if !stderr_open {
+        let _ = stderr_thread.join();
+    }
+
+    if timed_out {
+        return Err(ExecFailure::Timeout { stdout, stderr });
+    }
+    if let Some(error) = wait_error {
+        return Err(ExecFailure::Wait {
+            error,
+            stdout,
+            stderr,
+        });
+    }
+    Ok(Output {
+        status: status.expect("子进程已退出或已记录等待错误"),
+        stdout,
+        stderr,
+    })
+}
+
+fn render_tail(stdout: &[u8], stderr: &[u8]) -> String {
+    let tail = |bytes: &[u8]| {
+        let start = bytes.len().saturating_sub(OUTPUT_TAIL_BYTES);
+        String::from_utf8_lossy(&bytes[start..]).into_owned()
+    };
+    format!(
+        "--- stdout (tail) ---\n{}\n--- stderr (tail) ---\n{}",
+        tail(stdout),
+        tail(stderr)
+    )
+}
+
+fn execute_checked(command: &mut Command, timeout: Duration, what: &str) -> Result<Output, String> {
+    match execute_with_timeout(command, timeout) {
+        Ok(output) => Ok(output),
+        Err(ExecFailure::Spawn(err)) => Err(format!("Failed to execute {what}: {err}")),
+        Err(ExecFailure::Wait {
+            error,
+            stdout,
+            stderr,
+        }) => Err(format!(
+            "等待 {what} 失败: {error}\n{}",
+            render_tail(&stdout, &stderr)
+        )),
+        Err(ExecFailure::Timeout { stdout, stderr }) => Err(format!(
+            "{what} 超过 {} 秒未结束，已强制终止\n{}",
+            timeout.as_secs(),
+            render_tail(&stdout, &stderr)
+        )),
+    }
+}
+
+fn fnv1a_64_update(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    hash
+}
+
+fn config_stamp_hash(fields: &[(&str, &[u8])]) -> String {
+    let mut hash = FNV_OFFSET_BASIS;
+    for &(key, value) in fields {
+        hash = fnv1a_64_update(hash, key.as_bytes());
+        hash = fnv1a_64_update(hash, &(value.len() as u64).to_le_bytes());
+        hash = fnv1a_64_update(hash, value);
+    }
+    format!("{hash:016x}")
+}
+
+fn host_rustflags() -> Vec<String> {
+    if let Some(encoded) = env::var_os("CARGO_ENCODED_RUSTFLAGS") {
+        let encoded = encoded.to_string_lossy();
+        if encoded.is_empty() {
+            return Vec::new();
+        }
+        return encoded
+            .split(ENCODED_RUSTFLAGS_SEPARATOR)
+            .map(str::to_owned)
+            .collect();
+    }
+    env::var("RUSTFLAGS")
+        .map(|flags| flags.split_whitespace().map(str::to_owned).collect())
+        .unwrap_or_default()
+}
+
 fn temp_file(prefix: &str, ext: &str) -> PathBuf {
     let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
@@ -158,7 +398,8 @@ pub fn run_opt(
     let out_ir_file = temp_file("out", "ll");
     fs::write(&cfg_file, expand_test_toml(toml_content)).expect("write temp config");
 
-    let output = Command::new(&opt_bin)
+    let mut command = Command::new(&opt_bin);
+    command
         .env("OLLVM_CONFIG", &cfg_file)
         .env("OLLVM_LOG_LEVEL", "DEBUG")
         .env("OLLVM_LOG_COLOR", "always")
@@ -167,11 +408,16 @@ pub fn run_opt(
         .arg("-S")
         .arg("-o")
         .arg(&out_ir_file)
-        .arg(&ir_file)
-        .output()
-        .unwrap_or_else(|e| panic!("Failed to execute {opt_bin}: {e}"));
-
+        .arg(&ir_file);
+    let result = execute_checked(&mut command, OPT_TIMEOUT, &opt_bin);
     let _ = fs::remove_file(&cfg_file);
+    let output = match result {
+        Ok(output) => output,
+        Err(err) => {
+            let _ = fs::remove_file(&out_ir_file);
+            panic!("`{opt_bin}` failed:\n{err}");
+        }
+    };
 
     let mut stdout_logs = String::from_utf8_lossy(&output.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -287,7 +533,7 @@ pub fn build_demo_with(opts: CargoBuildOptions<'_>) -> PathBuf {
 }
 
 /// 使用匹配的工具链 + `-Z build-std` 编译任意测试工程，返回产物二进制路径。
-/// 插件更新会使对应 target 目录整体重建。
+/// 插件或构建配置变化会使对应 target 目录整体重建。
 pub fn build_cargo_project(opts: CargoBuildOptions<'_>) -> PathBuf {
     let CargoBuildOptions {
         project_dir,
@@ -326,25 +572,60 @@ pub fn build_cargo_project(opts: CargoBuildOptions<'_>) -> PathBuf {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
 
-    let cfg_path = match custom_toml {
+    let (cfg_path, config_kind, config_bytes) = match custom_toml {
         Some(content) => {
+            let expanded = expand_test_toml(content);
             let p = temp_file(suite_tag, "toml");
-            fs::write(&p, expand_test_toml(content)).expect("write custom toml");
-            p
+            fs::write(&p, expanded.as_bytes()).expect("write custom toml");
+            (p, "inline", expanded.into_bytes())
         }
-        None => root.join("ollvm.toml"),
+        None => {
+            let root_cfg = root.join("ollvm.toml");
+            let content = fs::read(&root_cfg).unwrap_or_default();
+            (root_cfg, "root", content)
+        }
     };
 
+    // 交叉编译时按 target triple 判断，而不是宿主 OS。
+    let mut rustflags = host_rustflags();
+    rustflags.push("-Z".to_owned());
+    rustflags.push(format!("llvm-plugins={}", plugin.display()));
+    rustflags.push("-C".to_owned());
+    rustflags.push(format!("passes={passes}"));
+    if target.contains("windows") {
+        rustflags.push("-C".to_owned());
+        rustflags.push("target-feature=+crt-static".to_owned());
+    }
+    rustflags.extend(extra_rustflags.split_whitespace().map(str::to_owned));
+    let encoded_rustflags = rustflags.join("\x1f");
+
+    let features_joined = cargo_features.join(",");
+    let no_default_features_flag: &[u8] = if no_default_features { b"1" } else { b"0" };
+    let config_stamp = config_stamp_hash(&[
+        ("profile", profile.as_bytes()),
+        ("passes", passes.as_bytes()),
+        ("target", target.as_bytes()),
+        ("rustflags", encoded_rustflags.as_bytes()),
+        ("cargo_features", features_joined.as_bytes()),
+        ("no_default_features", no_default_features_flag),
+        ("config_kind", config_kind.as_bytes()),
+        ("config", config_bytes.as_slice()),
+    ]);
+
     let stamp_file = target_dir.join(".plugin_stamp");
+    let config_stamp_file = target_dir.join(".config_stamp");
     let plugin_mtime = fs::metadata(plugin).and_then(|m| m.modified()).ok();
     let stamp_mtime = fs::metadata(&stamp_file).and_then(|m| m.modified()).ok();
+    let config_stamp_matches = fs::read_to_string(&config_stamp_file)
+        .is_ok_and(|saved| saved.trim() == config_stamp.as_str());
 
     let target_dir_ready = target_dir.join("CACHEDIR.TAG").is_file();
-    if plugin_mtime != stamp_mtime || !target_dir_ready {
+    if plugin_mtime != stamp_mtime || !config_stamp_matches || !target_dir_ready {
         let _ = fs::remove_dir_all(&target_dir);
         fs::create_dir_all(&target_dir).expect("create target_dir");
     } else {
-        let _ = Command::new("cargo")
+        let mut clean_cmd = Command::new("cargo");
+        clean_cmd
             .args([
                 toolchain.as_str(),
                 "clean",
@@ -357,23 +638,14 @@ pub fn build_cargo_project(opts: CargoBuildOptions<'_>) -> PathBuf {
             ])
             .arg("--target-dir")
             .arg(&target_dir)
-            .current_dir(&project_dir)
-            .status();
+            .current_dir(&project_dir);
+        if let Err(err) = execute_checked(&mut clean_cmd, CARGO_CLEAN_TIMEOUT, "cargo clean") {
+            panic!(
+                "Failed to clean {package} in {}: {err}",
+                project_dir.display()
+            );
+        }
     }
-
-    // 交叉编译时按 target triple 判断，而不是宿主 OS。
-    let target_feature = if target.contains("windows") {
-        " -C target-feature=+crt-static"
-    } else {
-        ""
-    };
-    let rustflags = format!(
-        "-Z llvm-plugins={} -C passes={}{}{}",
-        plugin.display(),
-        passes,
-        target_feature,
-        extra_rustflags
-    );
 
     let mut build_cmd = Command::new("cargo");
     build_cmd.args([
@@ -381,49 +653,63 @@ pub fn build_cargo_project(opts: CargoBuildOptions<'_>) -> PathBuf {
         "build",
         "-Z",
         "build-std=std,panic_abort,core,alloc",
+        "--locked",
         "--profile",
         profile,
         "--target",
         &target,
     ]);
     if !cargo_features.is_empty() {
-        build_cmd.arg("--features").arg(cargo_features.join(","));
+        build_cmd.arg("--features").arg(&features_joined);
     }
     if no_default_features {
         build_cmd.arg("--no-default-features");
     }
-    let status = build_cmd
+    build_cmd
         .arg("--target-dir")
         .arg(&target_dir)
         .current_dir(&project_dir)
         .env_remove("RUSTC_WRAPPER")
+        .env_remove("RUSTFLAGS")
+        .env("CARGO_ENCODED_RUSTFLAGS", &encoded_rustflags)
         .env("RUSTC_BOOTSTRAP", "1")
         // 让 rs2ir 编译运行期桩时使用与本次 Cargo 构建一致的目标三元组。
         .env("OLLVM_TEST_TARGET", &target)
         .env("OLLVM_CONFIG", &cfg_path)
         .env("OLLVM_LOG_LEVEL", "INFO")
-        .env("OLLVM_LOG_COLOR", "always")
-        .env("RUSTFLAGS", &rustflags)
-        .status()
-        .expect("Failed to execute cargo +nightly build for pass demo");
+        .env("OLLVM_LOG_COLOR", "always");
+    let build_result = execute_checked(&mut build_cmd, CARGO_BUILD_TIMEOUT, "cargo build");
+    let build_succeeded = build_result
+        .as_ref()
+        .is_ok_and(|output| output.status.success());
 
-    if status.success()
-        && let Some(mtime) = plugin_mtime
-        && let Ok(f) = fs::File::create(&stamp_file)
-    {
-        let _ = f.set_modified(mtime);
+    if build_succeeded {
+        if let Some(mtime) = plugin_mtime
+            && let Ok(f) = fs::File::create(&stamp_file)
+        {
+            let _ = f.set_modified(mtime);
+        }
+        let _ = fs::write(&config_stamp_file, config_stamp.as_bytes());
     }
 
     if custom_toml.is_some() {
         let _ = fs::remove_file(&cfg_path);
     }
 
-    assert!(
-        status.success(),
-        "Building {} at {} with passes={passes} failed",
-        package,
-        project_dir.display()
-    );
+    match build_result {
+        Ok(output) => assert!(
+            output.status.success(),
+            "Building {} at {} with passes={passes} failed\n{}",
+            package,
+            project_dir.display(),
+            render_tail(&output.stdout, &output.stderr)
+        ),
+        Err(err) => panic!(
+            "Building {} at {} with passes={passes} failed: {err}",
+            package,
+            project_dir.display()
+        ),
+    }
 
     let exe_suffix = if target.contains("windows") {
         ".exe"
@@ -482,51 +768,22 @@ fn run_binary_with_timeout(bin: &Path, args: &[&str], timeout: Duration) -> Resu
     } else {
         Command::new(bin)
     };
-    let mut child = command
-        .args(args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap_or_else(|err| panic!("无法运行 {}: {err}", bin.display()));
-
-    fn drain<R: Read + Send + 'static>(reader: Option<R>) -> thread::JoinHandle<Vec<u8>> {
-        thread::spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(mut reader) = reader {
-                let _ = reader.read_to_end(&mut buf);
-            }
-            buf
-        })
-    }
-    let stdout = drain(child.stdout.take());
-    let stderr = drain(child.stderr.take());
-
-    let deadline = Instant::now() + timeout;
-    let mut poll_interval = Duration::from_millis(1);
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Ok(status),
-            Ok(None) => {}
-            Err(err) => break Err(err.to_string()),
+    command.args(args);
+    match execute_with_timeout(&mut command, timeout) {
+        Ok(output) => Ok(output),
+        Err(ExecFailure::Spawn(err)) => {
+            panic!("无法运行 {}: {err}", bin.display());
         }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            break Err(format!("超过 {} 秒未结束，已强制终止", timeout.as_secs()));
-        }
-        thread::sleep(poll_interval);
-        poll_interval = (poll_interval * 2).min(Duration::from_millis(50));
-    };
-
-    let stdout = stdout.join().unwrap_or_default();
-    let stderr = stderr.join().unwrap_or_default();
-    match status {
-        Ok(status) => Ok(Output {
-            status,
+        Err(ExecFailure::Wait {
+            error,
             stdout,
             stderr,
-        }),
-        Err(reason) => Err(format!("{reason}\n{}", render_output(&stdout, &stderr))),
+        }) => Err(format!("{error}\n{}", render_output(&stdout, &stderr))),
+        Err(ExecFailure::Timeout { stdout, stderr }) => Err(format!(
+            "超过 {} 秒未结束，已强制终止\n{}",
+            timeout.as_secs(),
+            render_output(&stdout, &stderr)
+        )),
     }
 }
 

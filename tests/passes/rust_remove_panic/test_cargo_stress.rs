@@ -19,9 +19,21 @@ mod common;
 
 #[test]
 fn run() {
+    let toml = r#"
+        [rust_toolchain]
+        toolchain = "__TEST_TOOLCHAIN__"
+        allocator = "talc"
+
+        [rust_remove_panic]
+        enabled = true
+        mode = "exit"
+        exit_code = 101
+    "#;
+
     let bin_path = common::build_stress_sample(common::StressOptions {
         suite_tag: "rp",
         passes: "rp",
+        custom_toml: Some(toml),
         no_default_features: true,
         ..Default::default()
     });

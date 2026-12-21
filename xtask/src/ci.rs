@@ -119,12 +119,22 @@ fn format_github_output(plan: &TestPlan) -> String {
 }
 
 fn resolve_plan(message: &str, root: &Path) -> Result<TestPlan> {
-    let Some(raw_passes) = parse_test_passes(message)? else {
+    let raw_passes = parse_test_passes(message)?;
+    let pass_targets = load_pass_targets(root)?;
+    resolve_plan_with_targets(raw_passes.as_deref(), root, &pass_targets)
+}
+
+fn resolve_plan_with_targets(
+    raw_passes: Option<&[String]>,
+    root: &Path,
+    pass_targets: &PassTargets,
+) -> Result<TestPlan> {
+    let Some(raw_passes) = raw_passes else {
+        check_all_pass_registrations(root, pass_targets)?;
         return Ok(TestPlan::full());
     };
 
-    let pass_targets = load_pass_targets(root)?;
-    let passes = resolve_pass_names(&raw_passes, &pass_targets)?;
+    let passes = resolve_pass_names(raw_passes, pass_targets)?;
     let mut targets = Vec::new();
     for pass in &passes {
         let pass_targets_for = pass_targets
@@ -358,6 +368,31 @@ fn check_pass_registration(root: &Path, pass: &str, targets: &[TestTarget]) -> R
     validate_registration_sets(pass, &registered, &on_disk)
 }
 
+fn discover_pass_dirs(root: &Path) -> Result<BTreeSet<String>> {
+    let dir = root.join("tests").join("passes");
+    let entries = fs::read_dir(&dir)
+        .with_context(|| format!("无法读取 Pass 测试根目录 {}", dir.display()))?;
+    let mut passes = BTreeSet::new();
+    for entry in entries {
+        let entry = entry.with_context(|| format!("读取 {} 失败", dir.display()))?;
+        if entry.file_type()?.is_dir() {
+            passes.insert(entry.file_name().to_string_lossy().into_owned());
+        }
+    }
+    Ok(passes)
+}
+
+fn check_all_pass_registrations(root: &Path, pass_targets: &PassTargets) -> Result<()> {
+    let mut passes = discover_pass_dirs(root)?;
+    passes.extend(pass_targets.keys().cloned());
+    for pass in passes {
+        let targets = pass_targets.get(&pass).map(Vec::as_slice).unwrap_or(&[]);
+        check_pass_registration(root, &pass, targets)?;
+        ensure!(!targets.is_empty(), "Pass `{pass}` 没有已注册的测试 target");
+    }
+    Ok(())
+}
+
 fn validate_registration_sets(
     pass: &str,
     registered: &BTreeSet<PathBuf>,
@@ -565,27 +600,97 @@ mod tests {
         assert!(err.to_string().contains("不存在"));
     }
 
+    struct TempRepo {
+        root: PathBuf,
+    }
+
+    impl TempRepo {
+        fn new(name: &str) -> Self {
+            let root = std::env::temp_dir()
+                .join(format!("albedollvm_xtask_ci_{}_{name}", std::process::id()));
+            let _ = fs::remove_dir_all(&root);
+            fs::create_dir_all(root.join("tests/passes")).unwrap();
+            Self { root }
+        }
+
+        fn write_pass_test(&self, pass: &str, file: &str) {
+            let dir = self.root.join("tests").join("passes").join(pass);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join(file), "// test\n").unwrap();
+        }
+    }
+
+    impl Drop for TempRepo {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[test]
+    fn full_plan_checks_all_pass_registrations() {
+        let repo = TempRepo::new("full_plan");
+        repo.write_pass_test("alpha", "test_ok.rs");
+        let targets = BTreeMap::from([(
+            "alpha".to_owned(),
+            vec![target("alpha_ir_ok", "alpha", "test_ok.rs")],
+        )]);
+        let plan = resolve_plan_with_targets(None, &repo.root, &targets).unwrap();
+        assert_eq!(plan, TestPlan::full());
+
+        repo.write_pass_test("alpha", "test_unregistered.rs");
+        let err = resolve_plan_with_targets(None, &repo.root, &targets).unwrap_err();
+        assert!(err.to_string().contains("未注册"));
+
+        let missing_repo = TempRepo::new("full_plan_missing");
+        fs::create_dir_all(missing_repo.root.join("tests/passes/alpha")).unwrap();
+        let missing_targets = BTreeMap::from([(
+            "alpha".to_owned(),
+            vec![target("alpha_ir_gone", "alpha", "test_gone.rs")],
+        )]);
+        let err =
+            resolve_plan_with_targets(None, &missing_repo.root, &missing_targets).unwrap_err();
+        assert!(err.to_string().contains("不存在"));
+    }
+
+    #[test]
+    fn dynamic_discovery_detects_unregistered_dirs_and_missing_targets() {
+        let repo = TempRepo::new("dynamic_dir");
+        repo.write_pass_test("alpha", "test_ok.rs");
+        repo.write_pass_test("beta", "test_extra.rs");
+        let targets = BTreeMap::from([(
+            "alpha".to_owned(),
+            vec![target("alpha_ir_ok", "alpha", "test_ok.rs")],
+        )]);
+        let err = check_all_pass_registrations(&repo.root, &targets).unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("beta"));
+        assert!(message.contains("未注册"));
+
+        let repo_missing_file = TempRepo::new("dynamic_missing_file");
+        repo_missing_file.write_pass_test("alpha", "test_ok.rs");
+        let targets = BTreeMap::from([(
+            "alpha".to_owned(),
+            vec![target("alpha_ir_gone", "alpha", "test_gone.rs")],
+        )]);
+        let err = check_all_pass_registrations(&repo_missing_file.root, &targets).unwrap_err();
+        assert!(err.to_string().contains("不存在"));
+
+        let repo_missing_dir = TempRepo::new("dynamic_missing_dir");
+        let ghost_targets = BTreeMap::from([(
+            "ghost".to_owned(),
+            vec![target("ghost_ir_x", "ghost", "test_x.rs")],
+        )]);
+        let err = check_all_pass_registrations(&repo_missing_dir.root, &ghost_targets).unwrap_err();
+        assert!(err.to_string().contains("无法读取 Pass 测试目录"));
+    }
+
     #[test]
     fn repository_pass_targets_are_registered() {
         let root = workspace_root();
         let targets = load_pass_targets(&root).unwrap();
-        for pass in [
-            "remove_leak",
-            "rust_remove_panic",
-            "slice_obfuscation",
-            "resolve_declare",
-            "basic_block_split",
-            "control_flow_entanglement",
-            "control_flow_flattening",
-            "anti_disassembly",
-            "mixed_boolean_arithmetic",
-            "affine_encoding",
-        ] {
-            let pass_targets = targets
-                .get(pass)
-                .unwrap_or_else(|| panic!("缺少 Pass `{pass}` 测试 target"));
-            check_pass_registration(&root, pass, pass_targets).unwrap();
-        }
+        let pass_dirs = discover_pass_dirs(&root).unwrap();
+        assert!(!pass_dirs.is_empty(), "tests/passes 下未发现任何 Pass 目录");
+        check_all_pass_registrations(&root, &targets).unwrap();
     }
 
     #[test]

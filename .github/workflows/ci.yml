@@ -54,6 +54,18 @@ jobs:
       - name: Clippy xtask
         run: cargo clippy -p xtask --all-targets --locked -- -D warnings
 
+  deny:
+    name: cargo deny
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: cargo deny check
+        uses: EmbarkStudios/cargo-deny-action@v2
+
   # 平台矩阵：Linux 覆盖 LLVM 21/22/23；Windows 使用官方 clang+llvm
   # 21.1.8 MSVC 归档（带 llvm-config.exe）与 llvm21-link 静态链接模式；
   # macOS check 为 LLVM 21、Full test 为 LLVM 23（与宿主 rustc 对齐）。
@@ -116,7 +128,7 @@ jobs:
         run: cargo clippy --all-targets --no-default-features --features "${{ matrix.cargo_feature }}" --locked -- -D warnings
 
   # 解析提交信息中的 [TEST_PASSES ...]：所有 push 与 pull_request 均接受定向标记；
-  # 无标记或手动触发时执行全量测试。
+  # 无标记或手动触发时执行全量测试，并在返回全量计划前校验所有 Pass 的测试注册。
   prepare:
     name: prepare test scope
     runs-on: ubuntu-24.04
@@ -321,6 +333,10 @@ jobs:
             --locked
           )
           if [ "$SCOPED" = "true" ]; then
+            if [ -z "$TEST_ARGS" ]; then
+              echo "scoped 测试计划缺少 test_args" >&2
+              exit 1
+            fi
             read -r -a extra <<< "$TEST_ARGS"
             args+=("${extra[@]}")
           fi

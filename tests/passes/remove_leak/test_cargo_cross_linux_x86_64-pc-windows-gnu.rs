@@ -21,11 +21,29 @@ use std::fs;
 
 #[test]
 fn run() {
+    let toml = r#"
+        [rust_toolchain]
+        toolchain = "__TEST_TOOLCHAIN__"
+        target = "x86_64-pc-windows-gnu"
+        allocator = "talc"
+
+        [remove_leak]
+        enabled = true
+        enable_builtins = true
+
+        [[remove_leak.rules]]
+        name = "InternalSecretKey"
+        min_len = 24
+        max_len = 256
+        substrings = ["sk-live-", "sk-test-"]
+        regex = '(sk-(?:live|test)-[0-9a-zA-Z]{16,64})'
+    "#;
+
     let bin_path = common::build_demo_for_target(
         "remove_leak",
         "rl-cross",
         "rl",
-        None,
+        Some(toml),
         Some(common::WINDOWS_GNU_TARGET),
     );
 

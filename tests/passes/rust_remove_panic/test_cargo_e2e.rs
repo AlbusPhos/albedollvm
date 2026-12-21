@@ -19,7 +19,18 @@ use std::time::Duration;
 
 #[test]
 fn run() {
-    let bin_path = common::build_demo("rust_remove_panic", "rp", "rp", None);
+    let toml = r#"
+        [rust_toolchain]
+        toolchain = "__TEST_TOOLCHAIN__"
+        allocator = "talc"
+
+        [rust_remove_panic]
+        enabled = true
+        mode = "exit"
+        exit_code = 101
+    "#;
+
+    let bin_path = common::build_demo("rust_remove_panic", "rp", "rp", Some(toml));
 
     let output = common::run_capturing(&bin_path, &[], Duration::from_secs(120));
 
