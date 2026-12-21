@@ -11,6 +11,7 @@
 //! `control_flow_entanglement` 的受守卫边基础设施：不透明谓词桩链接、
 //! 真实块假边支配关系校验、克隆垃圾块生成与幽灵状态维护。
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 
 use lib_unknown::rand::core::{random, random_range};
@@ -59,6 +60,12 @@ use crate::utils::ir_utils::{
 
 const SCRATCH_SIZE: u32 = 4096;
 const SCRATCH_ALIGN: u32 = 64;
+/// 单次真实块候选搜索最多模拟的候选边数。
+const MAX_REAL_TARGET_TRIES: usize = 8;
+/// 单函数真实块/假边 SSA 支配模拟的累计次数上限。
+const MAX_EDGE_SIMULATIONS_PER_FUNC: usize = 4096;
+/// 函数块数超过该值时禁用真实块/假回边模拟，直接回退到克隆垃圾块。
+const MAX_SIMULATED_BLOCKS: usize = 512;
 /// CFE 生成的假块名前缀；再次运行 CFE 时据此跳过自生成块。
 pub(crate) const BOGUS_BLOCK_PREFIX: &str = "__llvm_cfe_blk";
 
@@ -698,16 +705,35 @@ fn valid_new_edge(dom: &DomSummary<'_>, from_idx: usize, to_idx: usize) -> bool 
     ssa_dominance_valid_with_new_edge(dom, &new_doms, from_idx, to_idx)
 }
 
+fn reserve_edge_simulation(simulations: &Cell<usize>) -> bool {
+    let used = simulations.get();
+    if used >= MAX_EDGE_SIMULATIONS_PER_FUNC {
+        return false;
+    }
+    simulations.set(used + 1);
+    true
+}
+
 /// 随机选择一个原始真实基本块作为假边目标。
 ///
 /// 先按当前 CFG 粗筛候选，再模拟新增 `from -> target` 边精确校验 SSA
-/// 支配关系；失败重试后返回 `None`。
+/// 支配关系；失败重试后返回 `None`。单次搜索最多尝试少量候选，大函数或
+/// 预算耗尽时直接返回 `None` 回退到垃圾块，避免反复模拟全 CFG。
 fn choose_safe_real_target<'ctx>(
     func: FunctionValue<'ctx>,
     real_targets: &[BasicBlock<'ctx>],
     from: BasicBlock<'ctx>,
     excluded: &[BasicBlock<'ctx>],
+    simulations: &Cell<usize>,
 ) -> Option<BasicBlock<'ctx>> {
+    if real_targets.len() > MAX_SIMULATED_BLOCKS
+        || func.count_basic_blocks() as usize > MAX_SIMULATED_BLOCKS
+    {
+        return None;
+    }
+    if !reserve_edge_simulation(simulations) {
+        return None;
+    }
     let dom = DomSummary::compute(func)?;
     let from_ptr = from.as_mut_ptr() as usize;
     let from_idx = *dom.index_by_ptr.get(&from_ptr)?;
@@ -750,8 +776,11 @@ fn choose_safe_real_target<'ctx>(
         }
         candidates.push((idx, bb, weight));
     }
-    let max_tries = candidates.len().min(32);
+    let max_tries = candidates.len().min(MAX_REAL_TARGET_TRIES);
     for _ in 0..max_tries {
+        if !reserve_edge_simulation(simulations) {
+            break;
+        }
         let total: usize = candidates.iter().map(|(_, _, weight)| *weight).sum();
         let mut roll = random_range(0..total);
         let mut pick = 0usize;
@@ -775,8 +804,9 @@ fn choose_real_target<'ctx>(
     real_targets: &[BasicBlock<'ctx>],
     prev: BasicBlock<'ctx>,
     real_next: BasicBlock<'ctx>,
+    simulations: &Cell<usize>,
 ) -> Option<BasicBlock<'ctx>> {
-    choose_safe_real_target(func, real_targets, prev, &[real_next])
+    choose_safe_real_target(func, real_targets, prev, &[real_next], simulations)
 }
 
 /// 判断新增 `from -> to` 边是否合法（用于假回边等任意目标）。
@@ -784,9 +814,16 @@ fn can_add_edge<'ctx>(
     func: FunctionValue<'ctx>,
     from: BasicBlock<'ctx>,
     to: BasicBlock<'ctx>,
+    simulations: &Cell<usize>,
 ) -> bool {
     if from.as_mut_ptr() == to.as_mut_ptr() {
         return true;
+    }
+    if func.count_basic_blocks() as usize > MAX_SIMULATED_BLOCKS {
+        return false;
+    }
+    if !reserve_edge_simulation(simulations) {
+        return false;
     }
     let Some(dom) = DomSummary::compute(func) else {
         return false;
@@ -818,12 +855,20 @@ pub(crate) fn create_scratch_global<'ctx>(
 }
 
 /// 克隆池中是否存在指针类型操作数（用于按需创建 scratch 全局量）。
+///
+/// 调用指令的被调操作数恒为函数指针且克隆时原样保留，不替换为 scratch，
+/// 因此跳过该操作数，避免只有纯整数调用时误创建 scratch 全局量。
 pub(crate) fn pool_needs_scratch(pool: &[InstructionValue<'_>]) -> bool {
     pool.iter().any(|inst| {
         let raw = inst.as_value_ref();
         // SAFETY: inst 是存活指令。
+        let opcode = unsafe { LLVMGetInstructionOpcode(raw) };
+        // SAFETY: 同上。
         let num_ops = unsafe { LLVMGetNumOperands(raw) } as u32;
         (0..num_ops).any(|idx| {
+            if opcode == LLVMOpcode::LLVMCall && inst.is_callee_operand(idx) {
+                return false;
+            }
             // SAFETY: idx 在指令操作数范围内。
             let operand = unsafe { LLVMGetOperand(raw, idx) };
             if operand.is_null() {
@@ -1273,13 +1318,14 @@ pub(crate) struct GuardContext<'a, 'ctx> {
     pub(crate) twin_pool: &'a [InstructionValue<'ctx>],
     pub(crate) real_targets: &'a [BasicBlock<'ctx>],
     pub(crate) pred_fns: &'a [FunctionValue<'ctx>],
+    pub(crate) simulations_used: Cell<usize>,
 }
 
 /// 将 `prev -> real_next` 的无条件边改写为不透明谓词守卫的条件边。
 ///
-/// 按概率选择同函数真实块或克隆垃圾块作为假目标；无新增块上限，每个垃圾块簇
-/// 生成 `BOGUS_MIN_BLOCKS..=BOGUS_MAX_BLOCKS` 个克隆块。成功返回新增的垃圾块
-/// 数量（真实块假边为 0）；源块缺少终结符时返回 `None` 且不修改 IR。
+/// 按概率选择同函数真实块或克隆垃圾块作为假目标；每个垃圾块簇生成
+/// `BOGUS_MIN_BLOCKS..=BOGUS_MAX_BLOCKS` 个克隆块，函数级总块数上限由调用方控制。
+/// 成功返回新增的垃圾块数量（真实块假边为 0）；源块缺少终结符时返回 `None` 且不修改 IR。
 pub(crate) fn insert_opaque_guarded_edge<'ctx>(
     g: &GuardContext<'_, 'ctx>,
     func: FunctionValue<'ctx>,
@@ -1301,7 +1347,7 @@ pub(crate) fn insert_opaque_guarded_edge<'ctx>(
 
     // 真实块假边目标必须在改写前按当前 CFG 选出，此时 prev 仍保留原无条件边。
     let real_target = if cfg.real_block_pct > 0 && random_range(1..=100u8) <= cfg.real_block_pct {
-        choose_real_target(func, g.real_targets, prev, real_next)
+        choose_real_target(func, g.real_targets, prev, real_next, &g.simulations_used)
     } else {
         None
     };
@@ -1534,16 +1580,20 @@ pub(crate) fn insert_opaque_guarded_edge<'ctx>(
                     for _ in 0..2 {
                         let mut excluded: Vec<BasicBlock<'ctx>> = exits.clone();
                         excluded.push(prev);
-                        let Some(extra) =
-                            choose_safe_real_target(func, g.real_targets, bogus, &excluded)
-                        else {
+                        let Some(extra) = choose_safe_real_target(
+                            func,
+                            g.real_targets,
+                            bogus,
+                            &excluded,
+                            &g.simulations_used,
+                        ) else {
                             break;
                         };
                         exits.push(extra);
                     }
                 }
                 let mut alt = bogus_blocks[0];
-                if want_backedge && can_add_edge(func, bogus, prev) {
+                if want_backedge && can_add_edge(func, bogus, prev, &g.simulations_used) {
                     alt = prev;
                 }
                 if !exits

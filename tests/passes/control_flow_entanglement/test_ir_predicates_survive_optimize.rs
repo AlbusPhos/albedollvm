@@ -50,7 +50,7 @@ fn run() {
     );
     assert!(ir.contains("blk_"), "优化后假块应存活:\n{ir}");
     assert!(
-        ir.contains("load volatile i32"),
+        ir.contains("load atomic volatile i32"),
         "噪声 volatile 加载应存活:\n{ir}"
     );
 }

@@ -47,7 +47,7 @@ fn run() {
     assert!(logs.contains("共纠缠"), "应有纠缠统计日志:\n{logs}");
 
     assert!(
-        ir.contains("load volatile i32"),
+        ir.contains("load atomic volatile i32"),
         "应创建随机命名的函数级 state 全局量并加载:\n{ir}"
     );
     assert!(

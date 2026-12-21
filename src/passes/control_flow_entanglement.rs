@@ -13,6 +13,8 @@
 //! 谓词桩与假块基础设施位于 [`crate::utils::ir_utils::entangle`]；与
 //! `basic_block_split` 组合时按 `-C passes=bbs,cfe` 顺序运行。
 
+use std::cell::Cell;
+
 use lib_unknown::rand::core::{random, random_range};
 use llvm_pass::inkwell::basic_block::BasicBlock;
 use llvm_pass::inkwell::values::{AsValueRef, FunctionValue, InstructionValue};
@@ -390,7 +392,9 @@ impl ModulePass for ControlFlowEntanglementPass {
             let planned_cfg = &planned.cfg;
             let state_name = format!("v{:x}_{func_idx}", random::<u64>());
             let ghost_state = create_state_global(&inkwell_module, ctx, &state_name);
-            let scratch_ptr = pool_needs_scratch(&planned.pool).then(|| {
+            let needs_scratch =
+                pool_needs_scratch(&planned.pool) || pool_needs_scratch(&planned.twin_pool);
+            let scratch_ptr = needs_scratch.then(|| {
                 let scratch_name = format!("w{:x}_{func_idx}", random::<u64>());
                 create_scratch_global(&inkwell_module, ctx, &scratch_name)
             });
@@ -404,11 +408,14 @@ impl ModulePass for ControlFlowEntanglementPass {
                 twin_pool: &planned.twin_pool,
                 real_targets: &planned.original_blocks,
                 pred_fns: &pred_fns,
+                simulations_used: Cell::new(0),
             };
 
             let mut guarded_edges = 0usize;
             let mut added_blocks = 0usize;
             let mut func_modified = false;
+            // 纠缠后总块数超过 skip_total_blocks 的 2 倍时停止后续站点，避免无界膨胀。
+            let block_limit = planned_cfg.skip_total_blocks.saturating_mul(2);
 
             for (site_idx, site) in planned.sites.iter().enumerate() {
                 match site {
@@ -576,6 +583,18 @@ impl ModulePass for ControlFlowEntanglementPass {
                             }
                         }
                     }
+                }
+                let current_blocks = func.count_basic_blocks() as usize;
+                if current_blocks > block_limit {
+                    pdebug!(
+                        tag,
+                        module,
+                        "函数 {} 纠缠后块数 {} 超过上限 {} (skip_total_blocks 的 2 倍), 停止后续站点",
+                        func_name,
+                        current_blocks,
+                        block_limit
+                    );
+                    break;
                 }
             }
 

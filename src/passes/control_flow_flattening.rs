@@ -37,7 +37,7 @@ use llvm_pass::llvm_sys::core::{
 use llvm_pass::llvm_sys::prelude::LLVMTypeRef;
 use llvm_pass::llvm_sys::{LLVMOpcode, LLVMTailCallKind, LLVMTypeKind};
 use llvm_pass::{BasicBlockExt, InstructionExt, ModulePass, ModuleRef, PreservedAnalyses};
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::utils::conf::CONFIG;
 use crate::utils::conf::control_flow_flattening::{CffDispatch, ControlFlowFlatteningConfig};
@@ -779,16 +779,17 @@ fn flatten_function<'ctx>(
     }
 
     let mut used_cases = BTreeSet::new();
-    let mut case_map: Vec<(BasicBlock<'ctx>, IntValue<'ctx>)> = Vec::with_capacity(orig_bb.len());
+    // 只读查询表：按块句柄映射 case 值，仅用于查找，不迭代，保持确定性；
+    // 原块顺序仍由 orig_bb 保留供布局与 switch case 构造使用。
+    let mut case_lookup: FxHashMap<usize, IntValue<'ctx>> = FxHashMap::default();
     for &bb in &orig_bb {
         let value = next_case_value(i32_ty, &mut used_cases);
-        case_map.push((bb, value));
+        case_lookup.insert(bb.as_mut_ptr() as usize, value);
     }
-    let entry_case = case_map
-        .iter()
-        .find(|(bb, _)| *bb == bb_end_of_entry)
-        .map(|(_, value)| *value)
-        .expect("entry split block must have a case value");
+    let case_for_block =
+        |bb: BasicBlock<'ctx>| case_lookup.get(&(bb.as_mut_ptr() as usize)).copied();
+    let entry_case =
+        case_for_block(bb_end_of_entry).expect("entry split block must have a case value");
 
     let builder = ctx.create_builder();
     let loop_end = ctx.append_basic_block(func, &format!("cff.loopEnd{suffix}"));
@@ -833,11 +834,7 @@ fn flatten_function<'ctx>(
         .expect("build cff switch cond");
     let mut orig_cases: Vec<(IntValue<'ctx>, BasicBlock<'ctx>)> = Vec::with_capacity(orig_bb.len());
     for &bb in &orig_bb {
-        let case_val = case_map
-            .iter()
-            .find(|(candidate, _)| *candidate == bb)
-            .map(|(_, value)| *value)
-            .expect("orig block must have a case value");
+        let case_val = case_for_block(bb).expect("orig block must have a case value");
         orig_cases.push((case_val, bb));
     }
     let switch_inst = builder
@@ -909,11 +906,7 @@ fn flatten_function<'ctx>(
                 );
                 return (true, false);
             };
-            let Some(default_case) = case_map
-                .iter()
-                .find(|(candidate, _)| *candidate == default_dest)
-                .map(|(_, value)| *value)
-            else {
+            let Some(default_case) = case_for_block(default_dest) else {
                 pwarn!(
                     tag,
                     module,
@@ -933,11 +926,7 @@ fn flatten_function<'ctx>(
                     );
                     return (true, false);
                 };
-                let Some(dest_case) = case_map
-                    .iter()
-                    .find(|(candidate, _)| *candidate == dest)
-                    .map(|(_, value)| *value)
-                else {
+                let Some(dest_case) = case_for_block(dest) else {
                     pwarn!(
                         tag,
                         module,
@@ -979,11 +968,7 @@ fn flatten_function<'ctx>(
                     );
                     return (true, false);
                 };
-                let Some(case_val) = case_map
-                    .iter()
-                    .find(|(candidate, _)| *candidate == succ)
-                    .map(|(_, value)| *value)
-                else {
+                let Some(case_val) = case_for_block(succ) else {
                     pwarn!(
                         tag,
                         module,
@@ -1016,16 +1001,9 @@ fn flatten_function<'ctx>(
                     );
                     return (true, false);
                 };
-                let (Some(case_true), Some(case_false)) = (
-                    case_map
-                        .iter()
-                        .find(|(candidate, _)| *candidate == succ_true)
-                        .map(|(_, value)| *value),
-                    case_map
-                        .iter()
-                        .find(|(candidate, _)| *candidate == succ_false)
-                        .map(|(_, value)| *value),
-                ) else {
+                let (Some(case_true), Some(case_false)) =
+                    (case_for_block(succ_true), case_for_block(succ_false))
+                else {
                     pwarn!(
                         tag,
                         module,

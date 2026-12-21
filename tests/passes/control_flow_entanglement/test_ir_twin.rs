@@ -59,7 +59,7 @@ fn run() {
         "应生成语义双胞胎块:\n{branch_chain}"
     );
     assert!(
-        branch_chain.contains("load volatile i32"),
+        branch_chain.contains("load atomic volatile i32"),
         "双胞胎分支应依赖运行期 volatile 状态:\n{branch_chain}"
     );
 
