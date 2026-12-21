@@ -18,6 +18,10 @@
 
 <!-- 仅相对上一已发布 tag 判定 BREAKING；未发布新功能的多次迭代请合并收敛为最终态，勿按提交堆叠 -->
 
+### Fixed
+
+- 修复 `RemoveLeak` 将非 i8 的 `ConstantDataArray`（如 `[4 x i32]`）或 `zeroinitializer` / `undef` 初始化器误当字符串取字节，导致 LLVM 断言、进程崩溃或写出与全局类型不匹配初始化器的问题；现仅处理 i8 字符串常量，其余全局保持原样。
+
 ## [0.1.1-rc4] - 2026-12-21
 
 ### Added

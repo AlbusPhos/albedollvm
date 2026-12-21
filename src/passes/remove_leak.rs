@@ -131,7 +131,12 @@ impl ModulePass for RemoveLeakPass {
                 continue;
             };
 
-            if unsafe { LLVMIsAConstantDataArray(array.as_value_ref()).is_null() } {
+            // as_const_string 底层 LLVMGetAsString 要求 ConstantDataArray 且元素类型为 i8；
+            // LLVMIsConstantString 对 zeroinitializer/undef 等也可能返回真，必须双重校验，
+            // 否则取到无效字节会写出类型不匹配的初始化器或读取越界。
+            if unsafe { LLVMIsAConstantDataArray(array.as_value_ref()).is_null() }
+                || !array.is_const_string()
+            {
                 continue;
             }
 
