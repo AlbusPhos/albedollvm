@@ -10,9 +10,6 @@
 
 //
 // 场景：压测——挂载 `cfe` 编译并运行公共压测样例，全部检查项必须通过。
-//
-// 只用 target_func 规则把样例自身工程的函数设为强制目标，other_pct 归零：
-// 依赖 crate 全量 Abstain 且不强制，避免把构建时间打爆。
 
 #[path = "../../common/mod.rs"]
 mod common;
@@ -26,11 +23,8 @@ fn run() {
 
         [control_flow_entanglement]
         enabled = true
-        other_pct = 0
-        cond_br_pct = 30
-        switch_pct = 30
-        invoke_pct = 30
-        twin_pct = 20
+        other_pct = 40
+
 
         [[target_func.rules]]
         path = ["poj_cargo"]
