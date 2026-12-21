@@ -154,7 +154,7 @@ path = "tests/passes/slice_obfuscation/test_cargo_e2e.rs"
 - **安全封装优先**：优先使用 `inkwell` 安全封装，仅在其未暴露所需能力时再调用裸 `llvm-sys` 接口；每个 `unsafe` 块前必须用中文注释写明安全前提（LLVM 对象所属上下文与生命周期、指针非空与类型匹配、不会破坏 `LLVMContext` 常量池或唯一化表等）。涉及常量池修改、`GlobalValue` 替换、PHI 节点重构或 `ConstantExpr` 展开时，务必参照 `src/passes/resolve_declare.rs` 与 `src/utils/ir_utils/rewrite/` 的既有实现与安全注释。
 - **`PreservedAnalyses` 契约**：凡修改了函数控制流图（CFG）、指令序列或全局符号定义的 Pass，必须准确返回 `PreservedAnalyses::none()`（或仅声明确实未受影响的分析集），防止下游 LLVM Pass 复用过期的 `DominatorTree`、`LoopInfo` 或 `MemorySSA`。
 - **`ir_utils` 复用边界**：跨模块链接与符号绑定统一走 `src/utils/ir_utils/link.rs`，指令/常量/PHI 改写统一走 `src/utils/ir_utils/rewrite/`，Pass 专用运行期桩源码模板统一走 `src/utils/ir_utils/stubs/`，Rust→IR 编译与缓存编排统一走 `src/utils/ir_utils/rs2ir/`，避免在单个 Pass 内重复实现底层 IR 改写逻辑。
-- **确定性输出**：严禁直接依赖 `HashMap` / `HashSet` 的随机迭代顺序生成基本块、指令序列或新符号名称；涉及影响 IR 布局的集合遍历时，统一使用有序容器（如 `BTreeMap` / `Vec`）或确定性排序，确保相同输入与配置下生成的 IR 完全一致。
+- **集合遍历顺序与随机化边界**：严禁直接依赖 `HashMap` / `HashSet` 的随机迭代顺序生成基本块、指令序列或新符号名称；涉及影响 IR 布局的集合遍历时，统一使用有序容器（如 `BTreeMap` / `Vec`）或确定性排序，避免同一构建进程内因哈希随机种子产生不可控漂移。注意：项目**不追求也不保证可复现构建**，各 Pass 允许使用显式随机源进行多态随机化，相同输入与配置的两次构建可以生成不同的 IR 与二进制产物。
 
 ### 4.4 日志与注释
 
@@ -190,7 +190,7 @@ feat(conf)!: rename slice_obfuscation legacy threshold field
 - [ ] 新 Pass 四个落点 + `lib.rs` 长短名 + 示例配置 + README + CHANGELOG 齐全
 - [ ] 测试单文件单 `#[test] fn run()`，`[[test]]` 已注册且 `cargo test --test <name>` 可发现
 - [ ] `fmt` / `clippy -D warnings` / `doc -D warnings` 零警告；无无理由 `#[allow]`、无遗留临时调试环境变量开关
-- [ ] 新增 `unsafe` 有安全前提注释；影响 IR 布局的遍历不依赖 `HashMap` 随机顺序；Pass 正确返回 `PreservedAnalyses`
+- [ ] 新增 `unsafe` 有安全前提注释；影响 IR 布局的遍历不依赖 `HashMap` 随机顺序（项目不保证可复现构建，显式随机化不受限）；Pass 正确返回 `PreservedAnalyses`
 - [ ] 关键日志文案与统计口径同测试断言一致；测试夹具与示例配置只用假密钥与虚拟路径
 - [ ] 用户可见变更已写入 CHANGELOG；**BREAKING** 与 `!` 仅用于相对最近已发布版本的破坏性变更，未发布新功能的多次迭代已收敛为最终态
 - [ ] `docs/`、`README.md` 与 `ollvm.toml` 只描述当前最终态，未遗留未发布中间态的“旧名 / 曾行为 / 迁移提示”等幽灵说明

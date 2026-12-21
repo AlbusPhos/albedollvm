@@ -16,7 +16,7 @@
 
 - 每个 Pass 交付时同步具备配置、测试（IR / e2e / 交叉 / 压测）与文档；需要按函数/符号选择的 Pass 接入 `target_func`；
 - 保持 LLVM 21 ~ 23 与 Linux / macOS / Windows 测试矩阵通过；
-- 变换结果可复现（规划中：后续引入 `seed` 控制），并保持用户可见行为稳定；
+- 保持用户可见行为与配置语义稳定；项目不追求也不保证可复现构建，编译期随机化输出属于预期设计（见 [README](../README.md) 与 [CONTRIBUTING §4.3](../CONTRIBUTING.md#43-unsafepass-与-ir-改写契约)）；
 - 基础设施优先复用，避免后续阶段重复建设。
 
 ## 版本规划
