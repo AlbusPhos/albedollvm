@@ -31,6 +31,7 @@
 - 修复 rs2ir 生成模块与宿主模块 target triple / DataLayout 不一致时仍强行覆盖并链接、可能产出错误布局 IR 的问题；现于链接前校验并拒绝不匹配模块（同样覆盖 `AntiDisassembly` 等 rs2ir Pass）。
 - 修复 `ControlFlowFlattening` 未跳过含不可达基本块或 `llvm.experimental.deoptimize` 调用的函数、导致合法输入被改写为 verifier 非法 IR 或破坏 deopt 约束的问题；入口回边检查前移至规划阶段，复用已有 `_llvm_cff_*` helper 时校验签名（不匹配则告警并跳过平坦化）。
 - 修复 `ControlFlowEntanglement` 对向量整数除/取模克隆出零除数、以及浮点转整数使用越界 `1.0` 导致 twin 运行期路径产生 UB/poison 的问题；现定长向量按元素角色逐 lane 合成 splat 常量，并区分非零浮点分母与范围内转换输入。
+- 修复 `ControlFlowEntanglement` 对模块级幽灵状态使用非原子 volatile 访问（并发调用同一函数构成数据竞争 UB）且未移除被改写函数 `readnone` / `readonly` / `memory(...)` 等矛盾属性的问题；现改用 atomic monotonic + volatile 访问并剥离不兼容的内存/副作用属性。
 
 ### Security
 

@@ -28,7 +28,7 @@ use crate::utils::ir_utils::{
     create_scratch_global, create_state_global, create_trampoline, function_has_enum_attribute,
     insert_opaque_guarded_edge, insert_runtime_twin_edge, is_blocking_terminator,
     is_generated_bogus_block, is_landing_pad_block, link_predicates, pool_needs_scratch,
-    replace_phi_predecessor,
+    replace_phi_predecessor, strip_memory_effect_attributes,
 };
 use crate::*;
 
@@ -563,6 +563,8 @@ impl ModulePass for ControlFlowEntanglementPass {
             }
 
             if func_modified {
+                // 注入的原子全局访问与谓词/helper 调用会违反原函数的内存/副作用属性。
+                strip_memory_effect_attributes(func);
                 pinfo!(
                     tag,
                     module,

@@ -34,11 +34,14 @@ use llvm_pass::llvm_sys::core::{
     LLVMGetIntTypeWidth, LLVMGetNumOperandBundles, LLVMGetNumOperands, LLVMGetOperand,
     LLVMGetSuccessor, LLVMGetTailCallKind, LLVMGetTypeKind, LLVMGetUndef, LLVMGetVectorSize,
     LLVMInstructionGetAllMetadataOtherThanDebugLoc, LLVMIsAInstruction, LLVMReplaceAllUsesWith,
-    LLVMSetAlignment, LLVMSetFastMathFlags, LLVMSetMetadata, LLVMSetNNeg, LLVMSetValueName2,
-    LLVMSetVolatile, LLVMTypeOf, LLVMValueIsBasicBlock, LLVMValueMetadataEntriesGetKind,
+    LLVMSetAlignment, LLVMSetFastMathFlags, LLVMSetMetadata, LLVMSetNNeg, LLVMSetOrdering,
+    LLVMSetValueName2, LLVMSetVolatile, LLVMTypeOf, LLVMValueIsBasicBlock,
+    LLVMValueMetadataEntriesGetKind,
 };
 use llvm_pass::llvm_sys::prelude::{LLVMBasicBlockRef, LLVMTypeRef, LLVMValueRef};
-use llvm_pass::llvm_sys::{LLVMFastMathNone, LLVMOpcode, LLVMTailCallKind, LLVMTypeKind};
+use llvm_pass::llvm_sys::{
+    LLVMAtomicOrdering, LLVMFastMathNone, LLVMOpcode, LLVMTailCallKind, LLVMTypeKind,
+};
 
 use crate::utils::conf::control_flow_entanglement::{
     BOGUS_MAX_BLOCKS, BOGUS_MIN_BLOCKS, ControlFlowEntanglementConfig, FAKE_BACKEDGE_PCT,
@@ -1032,7 +1035,7 @@ fn clone_bogus_instruction<'ctx>(
     Some(cloned)
 }
 
-/// 创建函数级私有幽灵状态全局量（i32，随机初值）。
+/// 创建函数级私有幽灵状态全局量（i32，随机初值；经 atomic monotonic 访问以避免并发数据竞争）。
 pub(crate) fn create_state_global<'ctx>(
     module: &Module<'ctx>,
     ctx: ContextRef<'ctx>,
@@ -1047,7 +1050,8 @@ pub(crate) fn create_state_global<'ctx>(
     state
 }
 
-/// volatile 加载 ghost_state，避免常量折叠。
+/// atomic monotonic + volatile 加载 ghost_state：避免常量折叠，并保证多线程并发
+/// 调用同一函数时对模块级幽灵状态的访问不构成数据竞争 UB。
 fn load_ghost_state<'ctx>(
     builder: &Builder<'ctx>,
     i32_ty: IntType<'ctx>,
@@ -1061,9 +1065,26 @@ fn load_ghost_state<'ctx>(
     // SAFETY: loaded 是刚由 builder 生成并插入当前块的 load 指令。
     unsafe {
         LLVMSetVolatile(loaded.as_value_ref(), 1);
+        LLVMSetOrdering(
+            loaded.as_value_ref(),
+            LLVMAtomicOrdering::LLVMAtomicOrderingMonotonic,
+        );
         LLVMSetAlignment(loaded.as_value_ref(), 4);
     }
     loaded
+}
+
+/// 将刚生成的 ghost_state store 设为 atomic monotonic + volatile。
+fn mark_ghost_store_atomic(store: InstructionValue<'_>) {
+    let _ = store.set_volatile(true);
+    // SAFETY: store 是刚由 builder 生成并插入当前块的存活 store 指令。
+    unsafe {
+        LLVMSetOrdering(
+            store.as_value_ref(),
+            LLVMAtomicOrdering::LLVMAtomicOrderingMonotonic,
+        );
+        LLVMSetAlignment(store.as_value_ref(), 4);
+    }
 }
 
 /// 按层级配置先随机选择恒真/恒假类别，再在对应类别内抽取一个已链接的谓词桩。
@@ -1381,11 +1402,7 @@ pub(crate) fn insert_opaque_guarded_edge<'ctx>(
         let store = builder
             .build_store(ghost_ptr, mixed)
             .expect("store ghost_state");
-        let _ = store.set_volatile(true);
-        // SAFETY: store 是刚由 builder 生成的存活 store 指令。
-        unsafe {
-            LLVMSetAlignment(store.as_value_ref(), 4);
-        }
+        mark_ghost_store_atomic(store);
 
         let next_bogus = bogus_blocks.get(i + 1).copied();
         match next_bogus {
@@ -1652,11 +1669,7 @@ pub(crate) fn insert_runtime_twin_edge<'ctx>(
     let store = builder
         .build_store(ghost_ptr, toggled)
         .expect("store twin state");
-    let _ = store.set_volatile(true);
-    // SAFETY: store 是刚由 builder 生成的存活 store 指令。
-    unsafe {
-        LLVMSetAlignment(store.as_value_ref(), 4);
-    }
+    mark_ghost_store_atomic(store);
     let bit = builder
         .build_and(state, i32_ty.const_int(1, false), "cfe.tw.bit")
         .expect("and twin state");
@@ -1728,11 +1741,7 @@ pub(crate) fn insert_runtime_twin_edge<'ctx>(
     let twin_store = builder
         .build_store(ghost_ptr, mixed)
         .expect("store twin tail");
-    let _ = twin_store.set_volatile(true);
-    // SAFETY: twin_store 是刚由 builder 生成的存活 store 指令。
-    unsafe {
-        LLVMSetAlignment(twin_store.as_value_ref(), 4);
-    }
+    mark_ghost_store_atomic(twin_store);
     builder
         .build_unconditional_branch(real_next)
         .expect("twin br");

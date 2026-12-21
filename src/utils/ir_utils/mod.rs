@@ -28,7 +28,7 @@ pub(crate) use affine::{
 
 pub(crate) use cfg::{
     block_has_token, block_is_blocked, function_has_enum_attribute, is_blocking_terminator,
-    is_landing_pad_block,
+    is_landing_pad_block, strip_memory_effect_attributes,
 };
 
 pub(crate) use entangle::{

@@ -24,6 +24,37 @@ pub(crate) fn function_has_enum_attribute(func: FunctionValue<'_>, name: &str) -
         .is_some()
 }
 
+/// 会被注入内存访问 / helper 调用违反的函数级属性。
+const MEMORY_EFFECT_FN_ATTRS: &[&str] = &[
+    "memory",
+    "readnone",
+    "readonly",
+    "writeonly",
+    "argmemonly",
+    "inaccessiblememonly",
+    "inaccessiblemem_or_argmemonly",
+    "speculatable",
+    "willreturn",
+    "nosync",
+    "norecurse",
+    "nocallback",
+    "builtin",
+];
+
+/// 移除与注入的全局状态访问 / 谓词调用相矛盾的函数级属性。
+pub(crate) fn strip_memory_effect_attributes(func: FunctionValue<'_>) {
+    for &name in MEMORY_EFFECT_FN_ATTRS {
+        let kind = Attribute::get_named_enum_kind_id(name);
+        if kind != 0
+            && func
+                .get_enum_attribute(AttributeLoc::Function, kind)
+                .is_some()
+        {
+            func.remove_enum_attribute(AttributeLoc::Function, kind);
+        }
+    }
+}
+
 /// 块内是否含 `landingpad`（EH pad 块）；PHI 可以位于 `landingpad` 之前。
 pub(crate) fn is_landing_pad_block(bb: BasicBlock<'_>) -> bool {
     bb.get_instructions().any(|inst| {
