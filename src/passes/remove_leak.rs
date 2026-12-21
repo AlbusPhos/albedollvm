@@ -177,10 +177,8 @@ impl ModulePass for RemoveLeakPass {
                 "已清理 {} 个敏感字符串常量。",
                 scrubbed_globals
             );
-            PreservedAnalyses::PreserveCFG
-                .preserve::<CallGraphAnalysis>()
-                .preserve::<GlobalsAA>()
-                .preserve_function_analyses_proxy()
+            // 全局初始化器已改写，下游可能基于旧常量缓存分析结果，不能保留函数/全局分析。
+            PreservedAnalyses::None
         } else {
             pdebug!(tag, module, "当前模块没有需要清理的字符串。");
             PreservedAnalyses::All
