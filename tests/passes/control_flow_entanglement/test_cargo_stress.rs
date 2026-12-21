@@ -23,11 +23,11 @@ fn run() {
 
         [control_flow_entanglement]
         enabled = true
-        other_pct = 40
+        other_pct = 25
 
 
         [[target_func.rules]]
-        path = ["poj_cargo"]
+        path = ["stress_cargo"]
         passes = { control_flow_entanglement = {} }
         exclude = false
     "#;
