@@ -34,7 +34,7 @@ pub(crate) fn to_ir<S: AsRef<str>>(fns: &[S]) -> Result<String, String> {
 }
 
 /// 同 [`to_ir`]，但追加 `extra_deps`（TOML 片段）。
-/// 额外依赖使用独立的 `Cargo.lock` 缓存标签，避免污染共享锁缓存。
+/// 额外依赖按稳定 FNV-1a 64 哈希使用独立的 `Cargo.lock` 缓存标签。
 pub(crate) fn compile_ir_unit<S: AsRef<str>>(
     fns: &[S],
     extra_deps: &str,
@@ -52,7 +52,7 @@ pub(crate) fn compile_ir_unit<S: AsRef<str>>(
     } else {
         (
             format!("{deps_base}\n{extra_deps}"),
-            format!("{alloc_tag_base}-x"),
+            format!("{alloc_tag_base}-x{}", cache::extra_deps_hash(extra_deps)),
         )
     };
 
@@ -67,6 +67,7 @@ pub(crate) fn compile_ir_unit<S: AsRef<str>>(
 name = "{}"
 version = "0.1.0"
 edition = "2024"
+[workspace]
 [lib]
 crate-type = ["staticlib"]
 [dependencies]
@@ -99,7 +100,7 @@ incremental = false
     })?;
 
     cache::with_target_cache(&project, |project| {
-        cache::restore_cargo_lock(project, &lock_cache_path);
+        let restored_lock = cache::restore_cargo_lock(project, &lock_cache_path);
 
         pdebug!(
             TAG,
@@ -109,21 +110,46 @@ incremental = false
             alloc_tag
         );
 
-        let mut cmd = build::cargo_command(project, tc_cfg);
-        let output = cmd.output().map_err(|err| {
-            let msg = format!("调用 cargo ({}) 失败: {}", tc_cfg.plus_arg(), err);
-            pwarn!(TAG, "{}", msg);
-            msg
-        })?;
+        let run_build = |locked: bool| -> Result<(), String> {
+            let mut cmd = build::cargo_command(project, tc_cfg, locked);
+            let output = build::run_command_with_timeout(&mut cmd, build::COMMAND_TIMEOUT)
+                .map_err(|err| {
+                    format!(
+                        "调用 cargo ({}, locked={}) 失败: {}",
+                        tc_cfg.plus_arg(),
+                        locked,
+                        err
+                    )
+                })?;
+            if !output.status.success() {
+                return Err(format!(
+                    "编译临时 IR 单元 {} 失败 (status={}, locked={}):\n{}",
+                    project.unit,
+                    output.status,
+                    locked,
+                    String::from_utf8_lossy(&output.stderr)
+                ));
+            }
+            Ok(())
+        };
 
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let msg = format!(
-                "编译临时 IR 单元 {} 失败 (status={}):\n{}",
-                project.unit, output.status, stderr
-            );
-            pwarn!(TAG, "{}", msg);
-            return Err(msg);
+        if restored_lock {
+            if let Err(first_err) = run_build(true) {
+                pwarn!(
+                    TAG,
+                    "锁缓存 {} 恢复后带 --locked 构建失败，清理失效锁缓存并去掉 --locked 重试重建: {}",
+                    lock_cache_path.display(),
+                    first_err
+                );
+                cache::invalidate_cargo_lock_cache(project, &lock_cache_path);
+                if let Err(retry_err) = run_build(false) {
+                    pwarn!(TAG, "{}", retry_err);
+                    return Err(retry_err);
+                }
+            }
+        } else if let Err(err) = run_build(false) {
+            pwarn!(TAG, "{}", err);
+            return Err(err);
         }
 
         cache::persist_cargo_lock(project, &alloc_tag, &lock_cache_path);

@@ -10,33 +10,46 @@
 
 use std::collections::BTreeSet;
 use std::fs;
+use std::io::ErrorKind;
 use std::path::Path;
 
-use anyhow::Result;
+use anyhow::{Context, Result, bail};
 use object::Object;
 
-use super::util::add_coff_name;
+use super::util::{CollectedSymbols, ScanStats, add_coff_name, finish_collected};
 
 const SYSTEM_SUBDIRS: &[&str] = &["System32", "SysWOW64"];
 const PE_EXTENSIONS: &[&str] = &["dll", "drv", "ocx", "cpl"];
 
-pub(crate) fn collect_windows(root: &Path) -> Result<BTreeSet<String>> {
+pub(crate) fn collect_windows(root: &Path) -> Result<CollectedSymbols> {
+    if !root.is_dir() {
+        bail!("Windows 根目录不存在: {}", root.display());
+    }
     let mut symbols = BTreeSet::new();
+    let mut stats = ScanStats::default();
     for subdir in SYSTEM_SUBDIRS {
         let dir = root.join(subdir);
         let entries = match fs::read_dir(&dir) {
             Ok(entries) => entries,
-            Err(_) => continue,
+            Err(err) if err.kind() == ErrorKind::NotFound => continue,
+            Err(err) => {
+                return Err(err).with_context(|| format!("无法读取目录 {}", dir.display()));
+            }
         };
         for entry in entries {
-            let path = entry?.path();
+            let entry = entry.with_context(|| format!("读取目录 {} 失败", dir.display()))?;
+            let path = entry.path();
             if !path.is_file() || !has_pe_extension(&path) {
                 continue;
             }
-            add_pe_exports(&path, &mut symbols);
+            add_pe_exports(&path, &mut symbols, &mut stats);
         }
     }
-    Ok(symbols)
+    finish_collected(
+        &format!("COFF Windows 根目录 {}", root.display()),
+        symbols,
+        stats,
+    )
 }
 
 fn has_pe_extension(path: &Path) -> bool {
@@ -49,26 +62,88 @@ fn has_pe_extension(path: &Path) -> bool {
         })
 }
 
-fn add_pe_exports(path: &Path, symbols: &mut BTreeSet<String>) {
-    let Ok(data) = fs::read(path) else {
-        return;
+fn add_pe_exports(path: &Path, symbols: &mut BTreeSet<String>, stats: &mut ScanStats) {
+    stats.scanned += 1;
+    let data = match fs::read(path) {
+        Ok(data) => data,
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            stats.skipped += 1;
+            return;
+        }
+        Err(_) => {
+            stats.parse_failures += 1;
+            return;
+        }
     };
-    let Ok(file) = object::File::parse(&*data) else {
-        return;
+    let file = match object::File::parse(&*data) {
+        Ok(file) => file,
+        Err(_) => {
+            stats.parse_failures += 1;
+            return;
+        }
     };
-    let Ok(exports) = file.exports() else {
-        return;
+    let exports = match file.exports() {
+        Ok(exports) => exports,
+        Err(_) => {
+            stats.parse_failures += 1;
+            return;
+        }
     };
+    stats.parsed += 1;
     for export in exports {
         let Ok(export) = export else {
+            stats.parse_failures += 1;
             continue;
         };
         let name_or_ordinal = export.name();
         let Some(raw_name) = name_or_ordinal.name() else {
             continue;
         };
-        if let Ok(name) = std::str::from_utf8(raw_name) {
-            add_coff_name(symbols, name);
+        match std::str::from_utf8(raw_name) {
+            Ok(name) => add_coff_name(symbols, name),
+            Err(_) => stats.skipped_symbols += 1,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static NEXT_TEMP: AtomicUsize = AtomicUsize::new(0);
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "albedollvm_pe_test_{tag}_{}_{}",
+            std::process::id(),
+            NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).expect("创建测试目录");
+        dir
+    }
+
+    #[test]
+    fn recognizes_pe_extensions_case_insensitively() {
+        assert!(has_pe_extension(Path::new("a.dll")));
+        assert!(has_pe_extension(Path::new("a.DLL")));
+        assert!(has_pe_extension(Path::new("a.drv")));
+        assert!(!has_pe_extension(Path::new("a.txt")));
+        assert!(!has_pe_extension(Path::new("dll")));
+    }
+
+    #[test]
+    fn corrupt_dll_fails_instead_of_silently_skipping() {
+        let root = temp_dir("corrupt");
+        let system32 = root.join("System32");
+        fs::create_dir_all(&system32).expect("创建 System32");
+        fs::write(system32.join("bad.dll"), b"not a PE image").expect("写入损坏 DLL");
+        let err = collect_windows(&root).expect_err("损坏 DLL 必须报错");
+        assert!(
+            err.to_string().contains("解析失败"),
+            "错误应当报告解析失败统计: {err}"
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 }

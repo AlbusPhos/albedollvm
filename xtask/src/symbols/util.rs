@@ -11,8 +11,74 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail, ensure};
+
+/// 单个数据源允许跳过的最大文件数；解析失败不受此阈值豁免。
+pub(crate) const MAX_SKIPPED_FILES: usize = 64;
+
+/// 单个数据源扫描 / 解析统计。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ScanStats {
+    pub(crate) scanned: usize,
+    pub(crate) parsed: usize,
+    pub(crate) skipped: usize,
+    pub(crate) parse_failures: usize,
+    pub(crate) skipped_symbols: usize,
+}
+
+impl ScanStats {
+    pub(crate) fn merge(&mut self, other: Self) {
+        self.scanned += other.scanned;
+        self.parsed += other.parsed;
+        self.skipped += other.skipped;
+        self.parse_failures += other.parse_failures;
+        self.skipped_symbols += other.skipped_symbols;
+    }
+
+    pub(crate) fn summary(&self) -> String {
+        format!(
+            "扫描 {}，解析成功 {}，跳过 {}，解析失败 {}，跳过符号 {}",
+            self.scanned, self.parsed, self.skipped, self.parse_failures, self.skipped_symbols
+        )
+    }
+
+    /// 解析失败必须报错；跳过文件超过阈值同样报错，避免产出残缺白名单。
+    pub(crate) fn ensure_acceptable(&self, label: &str) -> Result<()> {
+        if self.parse_failures > 0 {
+            bail!(
+                "{label}: {} 个文件解析失败（{}），拒绝产出残缺白名单",
+                self.parse_failures,
+                self.summary()
+            );
+        }
+        ensure!(
+            self.skipped <= MAX_SKIPPED_FILES,
+            "{label}: 跳过文件 {} 超过阈值 {}（{}），拒绝产出残缺白名单",
+            self.skipped,
+            MAX_SKIPPED_FILES,
+            self.summary()
+        );
+        Ok(())
+    }
+}
+
+/// 采集结果：符号集与扫描统计。
+#[derive(Debug)]
+pub(crate) struct CollectedSymbols {
+    pub(crate) symbols: BTreeSet<String>,
+    pub(crate) stats: ScanStats,
+}
+
+pub(crate) fn finish_collected(
+    label: &str,
+    symbols: BTreeSet<String>,
+    stats: ScanStats,
+) -> Result<CollectedSymbols> {
+    stats.ensure_acceptable(label)?;
+    Ok(CollectedSymbols { symbols, stats })
+}
 
 /// 工作区根目录（`xtask` 的父目录）。
 pub(crate) fn workspace_root() -> PathBuf {
@@ -105,7 +171,11 @@ pub(crate) fn read_list(path: &Path) -> Result<Vec<String>> {
         .collect())
 }
 
+static TEMP_SEQ: AtomicUsize = AtomicUsize::new(0);
+
 /// 原子写入排序后的符号表；内容未变化时返回 `false`。
+///
+/// 先写同目录临时文件再 rename 覆盖，失败时保留原资产，不预先删除旧文件。
 pub(crate) fn write_symbols(path: &Path, symbols: &BTreeSet<String>) -> Result<bool> {
     let mut content = String::with_capacity(symbols.iter().map(|name| name.len() + 1).sum());
     for symbol in symbols {
@@ -124,13 +194,23 @@ pub(crate) fn write_symbols(path: &Path, symbols: &BTreeSet<String>) -> Result<b
         fs::create_dir_all(parent).with_context(|| format!("无法创建目录 {}", parent.display()))?;
     }
 
-    let tmp = path.with_extension("tmp");
-    fs::write(&tmp, content.as_bytes())
-        .with_context(|| format!("无法写入临时文件 {}", tmp.display()))?;
-    if path.exists() {
-        fs::remove_file(path).with_context(|| format!("无法替换旧文件 {}", path.display()))?;
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .context("符号资产路径缺少有效文件名")?;
+    let tmp = path.with_file_name(format!(
+        ".{file_name}.tmp.{}.{}",
+        std::process::id(),
+        TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    if let Err(err) = fs::write(&tmp, content.as_bytes()) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err).with_context(|| format!("无法写入临时文件 {}", tmp.display()));
     }
-    fs::rename(&tmp, path).with_context(|| format!("无法重命名到 {}", path.display()))?;
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err).with_context(|| format!("无法原子替换 {}", path.display()));
+    }
     Ok(true)
 }
 
@@ -170,5 +250,50 @@ mod tests {
         add_coff_name(&mut symbols, "_foo@12");
         assert!(symbols.contains("foo"));
         assert!(symbols.contains("_foo@12"));
+    }
+
+    #[test]
+    fn scan_stats_reject_parse_failures_and_excess_skips() {
+        let mut stats = ScanStats {
+            scanned: 10,
+            parsed: 9,
+            skipped: 1,
+            parse_failures: 0,
+            skipped_symbols: 0,
+        };
+        assert!(stats.ensure_acceptable("test").is_ok());
+        stats.parse_failures = 1;
+        assert!(stats.ensure_acceptable("test").is_err());
+        stats.parse_failures = 0;
+        stats.skipped = MAX_SKIPPED_FILES + 1;
+        assert!(stats.ensure_acceptable("test").is_err());
+    }
+
+    #[test]
+    fn write_symbols_replaces_atomically() {
+        let dir = std::env::temp_dir().join(format!(
+            "albedollvm_symbols_test_{}_{}",
+            std::process::id(),
+            TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("test.symbols");
+        let mut first = BTreeSet::new();
+        first.insert("alpha".to_owned());
+        assert!(write_symbols(&path, &first).expect("first write"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "alpha\n");
+        assert!(!write_symbols(&path, &first).expect("unchanged write"));
+
+        let mut second = BTreeSet::new();
+        second.insert("beta".to_owned());
+        assert!(write_symbols(&path, &second).expect("second write"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "beta\n");
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "临时文件应当被清理或重命名");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

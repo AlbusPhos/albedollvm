@@ -22,7 +22,10 @@ use anyhow::{Context, Result, ensure};
 use clap::{Args, Subcommand, ValueEnum};
 
 use check::{COFF_FILE, DENY_EXACT_FILE, DENY_PREFIX_FILE, ELF_FILE, MACHO_FILE};
-use util::{add_coff_name, default_symbols_dir, is_c_abi_name, read_list, write_symbols};
+use util::{
+    ScanStats, add_coff_name, default_symbols_dir, is_c_abi_name, is_coff_symbol, normalize_macho,
+    read_list, write_symbols,
+};
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum SymbolsCommand {
@@ -147,7 +150,7 @@ fn fetch(args: FetchArgs) -> Result<()> {
 
     let mut results = Vec::with_capacity(platforms.len());
     for platform in platforms {
-        let mut symbols = match platform {
+        let (mut symbols, stats) = match platform {
             Platform::Elf => fetch_elf(&args)?,
             Platform::Macho => fetch_macho(&args)?,
             Platform::Coff => fetch_coff(&args)?,
@@ -171,12 +174,13 @@ fn fetch(args: FetchArgs) -> Result<()> {
             );
         }
 
-        results.push((platform, symbols));
+        results.push((platform, symbols, stats));
     }
 
     // 所有平台都抓取成功后再落盘，避免 `--platform all` 留下半套数据。
-    for (platform, symbols) in results {
+    for (platform, symbols, stats) in results {
         let path = out_dir.join(platform.file());
+        println!("{} 扫描统计: {}", platform.label(), stats.summary());
         let changed = write_symbols(&path, &symbols)?;
         println!(
             "{}: {} 条{}",
@@ -205,6 +209,7 @@ fn import_legacy(args: ImportLegacyArgs) -> Result<()> {
     let text = fs::read_to_string(&args.from)
         .with_context(|| format!("无法读取 {}", args.from.display()))?;
 
+    let mut results = Vec::with_capacity(3);
     for (static_name, file, label) in [
         ("ELF_WHITELIST", ELF_FILE, "ELF"),
         ("MACHO_WHITELIST", MACHO_FILE, "Mach-O"),
@@ -212,6 +217,11 @@ fn import_legacy(args: ImportLegacyArgs) -> Result<()> {
     ] {
         let mut symbols = extract_legacy(&text, static_name)?;
         apply_deny(&mut symbols, &exact, &prefixes);
+        let mut symbols = normalize_legacy_symbols(file, symbols)?;
+        apply_deny(&mut symbols, &exact, &prefixes);
+        results.push((label, file, symbols));
+    }
+    for (label, file, symbols) in results {
         let path = out_dir.join(file);
         let changed = write_symbols(&path, &symbols)?;
         println!(
@@ -227,14 +237,17 @@ fn import_legacy(args: ImportLegacyArgs) -> Result<()> {
     Ok(())
 }
 
-fn fetch_elf(args: &FetchArgs) -> Result<BTreeSet<String>> {
+fn fetch_elf(args: &FetchArgs) -> Result<(BTreeSet<String>, ScanStats)> {
     let mut symbols = BTreeSet::new();
+    let mut stats = ScanStats::default();
     let mut used = false;
 
     for root in &args.root {
+        let collected = elf::collect_system_root(root)?;
+        stats.merge(collected.stats);
         let count = merge_source(
             &mut symbols,
-            elf::collect_system_root(root)?,
+            collected.symbols,
             &format!("系统根目录 ({})", root.display()),
         );
         ensure!(
@@ -245,9 +258,11 @@ fn fetch_elf(args: &FetchArgs) -> Result<BTreeSet<String>> {
         used = true;
     }
     for dir in &args.extra_dir {
+        let collected = elf::collect_extra_dir(dir)?;
+        stats.merge(collected.stats);
         let count = merge_source(
             &mut symbols,
-            elf::collect_extra_dir(dir)?,
+            collected.symbols,
             &format!("额外库目录 ({})", dir.display()),
         );
         ensure!(
@@ -258,9 +273,11 @@ fn fetch_elf(args: &FetchArgs) -> Result<BTreeSet<String>> {
         used = true;
     }
     if let Some(dir) = &args.ndk_dir {
+        let collected = elf::collect_ndk(dir)?;
+        stats.merge(collected.stats);
         let count = merge_source(
             &mut symbols,
-            elf::collect_ndk(dir)?,
+            collected.symbols,
             &format!("Android NDK ({})", dir.display()),
         );
         ensure!(
@@ -275,18 +292,21 @@ fn fetch_elf(args: &FetchArgs) -> Result<BTreeSet<String>> {
         used,
         "ELF 未指定数据源，请提供 --root / --extra-dir / --ndk-dir"
     );
-    Ok(symbols)
+    Ok((symbols, stats))
 }
 
-fn fetch_macho(args: &FetchArgs) -> Result<BTreeSet<String>> {
+fn fetch_macho(args: &FetchArgs) -> Result<(BTreeSet<String>, ScanStats)> {
     let mut symbols = BTreeSet::new();
+    let mut stats = ScanStats::default();
     let mut used = false;
 
     if let Some(dir) = &args.macos_sdk {
         ensure!(dir.is_dir(), "macOS SDK 目录不存在: {}", dir.display());
+        let collected = macho::collect_tbd_dir(dir, args.macos_frameworks)?;
+        stats.merge(collected.stats);
         let count = merge_source(
             &mut symbols,
-            macho::collect_tbd_dir(dir, args.macos_frameworks)?,
+            collected.symbols,
             &format!("macOS SDK ({})", dir.display()),
         );
         ensure!(
@@ -298,9 +318,11 @@ fn fetch_macho(args: &FetchArgs) -> Result<BTreeSet<String>> {
     }
     if let Some(dir) = &args.macos_root {
         ensure!(dir.is_dir(), "macOS 根目录不存在: {}", dir.display());
+        let collected = macho::collect_macho_root(dir, args.macos_frameworks)?;
+        stats.merge(collected.stats);
         let count = merge_source(
             &mut symbols,
-            macho::collect_macho_root(dir, args.macos_frameworks)?,
+            collected.symbols,
             &format!("macOS root ({})", dir.display()),
         );
         ensure!(
@@ -316,23 +338,25 @@ fn fetch_macho(args: &FetchArgs) -> Result<BTreeSet<String>> {
         "Mach-O 未指定数据源，请提供 --macos-sdk 或 --macos-root（需在 macOS 上运行）"
     );
     ensure!(!symbols.is_empty(), "Mach-O 数据源没有产出任何符号");
-    Ok(symbols)
+    Ok((symbols, stats))
 }
 
-fn fetch_coff(args: &FetchArgs) -> Result<BTreeSet<String>> {
+fn fetch_coff(args: &FetchArgs) -> Result<(BTreeSet<String>, ScanStats)> {
     let root = args
         .windows_root
         .as_ref()
         .context("COFF 未指定数据源，请提供 --windows-root")?;
     ensure!(root.is_dir(), "Windows 根目录不存在: {}", root.display());
     let mut symbols = BTreeSet::new();
+    let collected = pe::collect_windows(root)?;
+    let stats = collected.stats;
     merge_source(
         &mut symbols,
-        pe::collect_windows(root)?,
+        collected.symbols,
         &format!("Windows System32+SysWOW64 ({})", root.display()),
     );
     ensure!(!symbols.is_empty(), "COFF 数据源没有产出任何符号");
-    Ok(symbols)
+    Ok((symbols, stats))
 }
 
 fn read_extra(path: Option<&std::path::Path>) -> Result<BTreeSet<String>> {
@@ -397,6 +421,32 @@ fn load_deny(
     Ok((exact, prefixes))
 }
 
+fn normalize_legacy_symbols(file: &str, symbols: BTreeSet<String>) -> Result<BTreeSet<String>> {
+    let mut normalized = BTreeSet::new();
+    match file {
+        COFF_FILE => {
+            for name in symbols {
+                ensure!(is_coff_symbol(&name), "{file} 包含非法 COFF 符号: {name:?}");
+                add_coff_name(&mut normalized, &name);
+            }
+        }
+        MACHO_FILE => {
+            for name in symbols {
+                let logical = normalize_macho(&name)
+                    .with_context(|| format!("{file} 包含非法 Mach-O 符号: {name:?}"))?;
+                normalized.insert(logical.to_owned());
+            }
+        }
+        _ => {
+            for name in symbols {
+                ensure!(is_c_abi_name(&name), "{file} 包含非法 C ABI 符号: {name:?}");
+                normalized.insert(name);
+            }
+        }
+    }
+    Ok(normalized)
+}
+
 fn extract_legacy(text: &str, static_name: &str) -> Result<BTreeSet<String>> {
     let marker = format!("pub static {static_name}");
     let start = text
@@ -442,5 +492,33 @@ pub static MACHO_WHITELIST: &[&str] = &[];
             vec!["free".to_owned(), "malloc".to_owned()]
         );
         assert!(extract_legacy(text, "MACHO_WHITELIST").unwrap().is_empty());
+    }
+
+    #[test]
+    fn normalizes_and_validates_legacy_symbols() {
+        let mut elf_raw = BTreeSet::new();
+        elf_raw.insert("malloc".to_owned());
+        let elf = normalize_legacy_symbols(ELF_FILE, elf_raw).unwrap();
+        assert!(elf.contains("malloc"));
+
+        let mut bad_elf = BTreeSet::new();
+        bad_elf.insert("_Z3foov".to_owned());
+        assert!(normalize_legacy_symbols(ELF_FILE, bad_elf).is_err());
+
+        let mut coff_raw = BTreeSet::new();
+        coff_raw.insert("_foo@12".to_owned());
+        let coff = normalize_legacy_symbols(COFF_FILE, coff_raw).unwrap();
+        assert!(coff.contains("foo"));
+        assert!(coff.contains("_foo@12"));
+
+        let mut bad_coff = BTreeSet::new();
+        bad_coff.insert("?foo@@YAXH@Z".to_owned());
+        assert!(normalize_legacy_symbols(COFF_FILE, bad_coff).is_err());
+
+        let mut macho_raw = BTreeSet::new();
+        macho_raw.insert("_malloc".to_owned());
+        let macho = normalize_legacy_symbols(MACHO_FILE, macho_raw).unwrap();
+        assert!(macho.contains("malloc"));
+        assert!(!macho.contains("_malloc"));
     }
 }

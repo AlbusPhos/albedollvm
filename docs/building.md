@@ -35,6 +35,23 @@ LLVM_SYS_221_PREFIX=/opt/llvm-22 \
 - `LLVM_SYS_*_PREFIX` 映射为 `211` / `221` / `231`；
 - Windows 使用 `llvm21-link` 等 `llvm*-link` 特性，因双 LLVM 实例限制，加载型测试不可行（详见 [CONTRIBUTING.md](../CONTRIBUTING.md) 的平台限制）。
 
+## rs2ir 构建与缓存
+
+- 临时 Cargo 工程清单包含空 `[workspace]` 表，避免 `target_dir` 位于其他 workspace 内时被误判为成员。
+- 构建根目录、共享 `target_cache` 与临时单元目录都会 canonicalize 并校验包含关系；单元目录通过 `fs::create_dir` 独占创建，名称冲突时换名重试；`target_cache` 与清理路径拒绝符号链接，产物清理只按当前单元前缀删除对应文件，不删除整个 `<triple>` 目录。
+- 锁缓存路径为 `target_cache/Cargo.lock.<allocator>[-x<fnv1a64>].cache`：`extra_deps` 内容按 FNV-1a 64 稳定哈希隔离，不同额外依赖（谓词、控制流平坦化各随机族、反反汇编模板）不会互相覆盖锁缓存。
+- 恢复非空有效锁缓存后以 `--locked` 构建；若构建失败则记录告警，删除锁缓存与工程内 `Cargo.lock`，去掉 `--locked` 重试一次并重新写回缓存；首次无锁缓存时正常解析并原子落盘。锁缓存、`compiler_builtins::mem` IR 缓存均通过同目录临时文件 + rename 写入，损坏或为空的缓存会被清理后重建。
+- `mem_builtins` 缓存读取时校验非空、包含 `define` 特征与至少一个期望的 mem/str 符号；进程内只缓存成功结果，失败可重试。
+- cargo 构建与 `rustc --print sysroot` / `--print target-libdir` 等探测命令统一带 600 秒超时；超时终止子进程并在错误中附带 stderr 尾部。
+- `OLLVM_TEST_TARGET` 必须通过 Target Triple 正则校验（拒绝路径分隔符、`..`、绝对路径等），非法值记录警告并忽略，回退到配置 `target` 或宿主。
+- 链接临时 IR 前为源模块的函数与全局变量定义直接写入 `!guid`；GUID 与 LLVM `GlobalValue::getGUID()` 对齐，取符号名 MD5 摘要前 8 字节的小端 u64（不把 0 映射为 1）。
+
+## 符号资产构建期校验
+
+`build.rs` 与 `cargo xtask symbols check` 执行一致的校验：纯 ASCII、LF 换行、末尾换行、无空行、严格字节序递增（排序且无重复）、C ABI / COFF 符号格式、最低条数，并按 `deny-exact.txt` / `deny-prefixes.txt` 拒绝禁止符号；`deny-*` 文件变化同样触发重建。
+
+LLVM 安装前缀环境变量由启用的 Cargo 特性决定：`llvm21` / `llvm21-link` 使用 `LLVM_SYS_211_PREFIX`，`llvm22` / `llvm22-link` 使用 `LLVM_SYS_221_PREFIX`，`llvm23` / `llvm23-link` 使用 `LLVM_SYS_231_PREFIX`；`build.rs` 通过 `CARGO_FEATURE_*` 检测并输出对应的 `cargo:rerun-if-env-changed`，macOS 上据此写入 LLVM 库 rpath。
+
 ## 持续集成
 
 `.github/workflows/ci.yml` 在 push / pull request 到 `main` 时执行以下验证（不含发布）：

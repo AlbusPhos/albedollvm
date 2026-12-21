@@ -10,18 +10,20 @@
 
 use std::collections::BTreeSet;
 use std::fs;
+use std::io::ErrorKind;
 use std::path::Path;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use object::Object;
 use walkdir::WalkDir;
 
-use super::util::{add_macho_name, normalize_macho};
+use super::util::{CollectedSymbols, ScanStats, add_macho_name, finish_collected, normalize_macho};
 
 /// 从 macOS SDK 的 `.tbd` 收集导出符号；默认仅扫 resolver auto-open 目录，
 /// `include_frameworks` 为 true 时额外扫描 Frameworks。
-pub(crate) fn collect_tbd_dir(root: &Path, include_frameworks: bool) -> Result<BTreeSet<String>> {
+pub(crate) fn collect_tbd_dir(root: &Path, include_frameworks: bool) -> Result<CollectedSymbols> {
     let mut symbols = BTreeSet::new();
+    let mut stats = ScanStats::default();
     for entry in WalkDir::new(root).follow_links(false) {
         let entry = entry.with_context(|| format!("遍历 macOS SDK 失败: {}", root.display()))?;
         if !entry.file_type().is_file() {
@@ -34,37 +36,46 @@ pub(crate) fn collect_tbd_dir(root: &Path, include_frameworks: bool) -> Result<B
         if !in_resolver_scope(root, path, include_frameworks) {
             continue;
         }
-        let Ok(text) = fs::read_to_string(path) else {
-            continue;
-        };
-        collect_tbd_text(&text, &mut symbols);
+        stats.scanned += 1;
+        match fs::read_to_string(path) {
+            Ok(text) => {
+                stats.parsed += 1;
+                collect_tbd_text(&text, &mut symbols);
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => stats.skipped += 1,
+            Err(_) => stats.parse_failures += 1,
+        }
     }
-    Ok(symbols)
+    finish_collected(&format!("Mach-O SDK {}", root.display()), symbols, stats)
 }
 
 /// 直接从 Mach-O 文件收集导出符号（可选，主要供非 SDK 根目录使用）。
 pub(crate) fn collect_macho_root(
     root: &Path,
     include_frameworks: bool,
-) -> Result<BTreeSet<String>> {
+) -> Result<CollectedSymbols> {
+    if !root.is_dir() {
+        bail!("macOS 根目录不存在: {}", root.display());
+    }
     let mut symbols = BTreeSet::new();
+    let mut stats = ScanStats::default();
     for dir in [
         root.join("usr/lib"),
         root.join("usr/lib/system"),
         root.join("System/Cryptexes/OS/usr/lib"),
         root.join("Library/Apple/usr/lib"),
     ] {
-        collect_dylibs(&dir, &mut symbols);
+        collect_dylibs(&dir, &mut symbols, &mut stats)?;
     }
     if include_frameworks {
         for dir in [
             root.join("System/Library/Frameworks"),
             root.join("System/Library/PrivateFrameworks"),
         ] {
-            collect_frameworks(&dir, &mut symbols);
+            collect_frameworks(&dir, &mut symbols, &mut stats)?;
         }
     }
-    Ok(symbols)
+    finish_collected(&format!("Mach-O 根目录 {}", root.display()), symbols, stats)
 }
 
 fn in_resolver_scope(root: &Path, path: &Path, include_frameworks: bool) -> bool {
@@ -139,57 +150,95 @@ fn collect_tbd_tokens(text: &str, symbols: &mut BTreeSet<String>) {
     }
 }
 
-fn collect_dylibs(dir: &Path, symbols: &mut BTreeSet<String>) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
+fn read_dir_optional(dir: &Path) -> Result<Option<fs::ReadDir>> {
+    match fs::read_dir(dir) {
+        Ok(entries) => Ok(Some(entries)),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err).with_context(|| format!("无法读取目录 {}", dir.display())),
+    }
+}
+
+fn collect_dylibs(dir: &Path, symbols: &mut BTreeSet<String>, stats: &mut ScanStats) -> Result<()> {
+    let Some(entries) = read_dir_optional(dir)? else {
+        return Ok(());
     };
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = entry.with_context(|| format!("读取目录 {} 失败", dir.display()))?;
         let path = entry.path();
         if path.extension().and_then(|ext| ext.to_str()) != Some("dylib") {
             continue;
         }
-        add_macho_exports(&path, symbols);
+        add_macho_exports(&path, symbols, stats);
     }
+    Ok(())
 }
 
-fn collect_frameworks(dir: &Path, symbols: &mut BTreeSet<String>) {
-    let Ok(frameworks) = fs::read_dir(dir) else {
-        return;
+fn collect_frameworks(
+    dir: &Path,
+    symbols: &mut BTreeSet<String>,
+    stats: &mut ScanStats,
+) -> Result<()> {
+    let Some(frameworks) = read_dir_optional(dir)? else {
+        return Ok(());
     };
-    for framework in frameworks.flatten() {
+    for framework in frameworks {
+        let framework = framework.with_context(|| format!("读取目录 {} 失败", dir.display()))?;
         let version_dir = framework.path().join("Versions/A");
-        let Ok(entries) = fs::read_dir(version_dir) else {
+        let Some(entries) = read_dir_optional(&version_dir)? else {
             continue;
         };
-        for entry in entries.flatten() {
+        for entry in entries {
+            let entry =
+                entry.with_context(|| format!("读取目录 {} 失败", version_dir.display()))?;
             let path = entry.path();
             if path.is_file() {
-                add_macho_exports(&path, symbols);
+                add_macho_exports(&path, symbols, stats);
             }
         }
     }
+    Ok(())
 }
 
-fn add_macho_exports(path: &Path, symbols: &mut BTreeSet<String>) {
-    let Ok(data) = fs::read(path) else {
-        return;
+fn add_macho_exports(path: &Path, symbols: &mut BTreeSet<String>, stats: &mut ScanStats) {
+    stats.scanned += 1;
+    let data = match fs::read(path) {
+        Ok(data) => data,
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            stats.skipped += 1;
+            return;
+        }
+        Err(_) => {
+            stats.parse_failures += 1;
+            return;
+        }
     };
-    let Ok(file) = object::File::parse(&*data) else {
-        return;
+    let file = match object::File::parse(&*data) {
+        Ok(file) => file,
+        Err(_) => {
+            stats.parse_failures += 1;
+            return;
+        }
     };
-    let Ok(exports) = file.exports() else {
-        return;
+    let exports = match file.exports() {
+        Ok(exports) => exports,
+        Err(_) => {
+            stats.parse_failures += 1;
+            return;
+        }
     };
+    stats.parsed += 1;
     for export in exports {
         let Ok(export) = export else {
+            stats.parse_failures += 1;
             continue;
         };
         let name_or_ordinal = export.name();
         let Some(raw_name) = name_or_ordinal.name() else {
             continue;
         };
-        if let Ok(name) = std::str::from_utf8(raw_name) {
-            add_macho_name(symbols, name);
+        match std::str::from_utf8(raw_name) {
+            Ok(name) => add_macho_name(symbols, name),
+            Err(_) => stats.skipped_symbols += 1,
         }
     }
 }
@@ -197,6 +246,20 @@ fn add_macho_exports(path: &Path, symbols: &mut BTreeSet<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static NEXT_TEMP: AtomicUsize = AtomicUsize::new(0);
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "albedollvm_macho_test_{tag}_{}_{}",
+            std::process::id(),
+            NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).expect("创建测试目录");
+        dir
+    }
 
     #[test]
     fn parses_inline_and_block_symbol_lists() {
@@ -225,5 +288,33 @@ reexported-libraries:
         assert!(!symbols.contains("not_exported"));
         assert!(!symbols.iter().any(|name| name.contains('$')));
         assert!(!symbols.iter().any(|name| name.starts_with('/')));
+    }
+
+    #[test]
+    fn unreadable_tbd_fails_instead_of_silently_skipping() {
+        let root = temp_dir("bad_tbd");
+        let lib_dir = root.join("usr/lib");
+        fs::create_dir_all(&lib_dir).expect("创建 SDK 目录");
+        fs::write(lib_dir.join("libbad.tbd"), [0xff, 0xfe, 0xfd]).expect("写入无效 UTF-8");
+        let err = collect_tbd_dir(&root, false).expect_err("损坏 .tbd 必须报错");
+        assert!(
+            err.to_string().contains("解析失败"),
+            "错误应当报告解析失败统计: {err}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn corrupt_dylib_fails_instead_of_silently_skipping() {
+        let root = temp_dir("bad_dylib");
+        let lib_dir = root.join("usr/lib");
+        fs::create_dir_all(&lib_dir).expect("创建根目录");
+        fs::write(lib_dir.join("libbad.dylib"), b"not macho").expect("写入损坏 dylib");
+        let err = collect_macho_root(&root, false).expect_err("损坏 dylib 必须报错");
+        assert!(
+            err.to_string().contains("解析失败"),
+            "错误应当报告解析失败统计: {err}"
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 }

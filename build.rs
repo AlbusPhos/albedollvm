@@ -8,13 +8,29 @@
 
 // build.rs
 
-// 将 assets/symbols/*.symbols 压缩到 OUT_DIR，供 include_bytes! 嵌入。
+// 将 assets/symbols/*.symbols 校验并压缩到 OUT_DIR，供 include_bytes! 嵌入。
 
-use std::{env, fs, path::PathBuf};
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+const SYMBOL_DIR: &str = "assets/symbols";
+const DENY_EXACT_FILE: &str = "deny-exact.txt";
+const DENY_PREFIX_FILE: &str = "deny-prefixes.txt";
+const MIN_ELF_SYMBOLS: usize = 5_000;
+const MIN_COFF_SYMBOLS: usize = 10_000;
+
+#[derive(Clone, Copy)]
+enum SymbolKind {
+    CAbi,
+    Coff,
+}
 
 struct Asset {
     name: &'static str,
     file: &'static str,
+    kind: SymbolKind,
+    min_count: usize,
     allow_empty: bool,
 }
 
@@ -22,33 +38,52 @@ const ASSETS: &[Asset] = &[
     Asset {
         name: "elf",
         file: "elf.symbols",
+        kind: SymbolKind::CAbi,
+        min_count: MIN_ELF_SYMBOLS,
         allow_empty: false,
     },
     Asset {
         name: "macho",
         file: "macho.symbols",
+        kind: SymbolKind::CAbi,
+        min_count: 0,
         allow_empty: true,
     },
     Asset {
         name: "coff",
         file: "coff.symbols",
+        kind: SymbolKind::Coff,
+        min_count: MIN_COFF_SYMBOLS,
         allow_empty: false,
     },
+];
+
+const LLVM_PREFIX_ENVS: &[(&str, &str)] = &[
+    ("CARGO_FEATURE_LLVM21", "LLVM_SYS_211_PREFIX"),
+    ("CARGO_FEATURE_LLVM21_LINK", "LLVM_SYS_211_PREFIX"),
+    ("CARGO_FEATURE_LLVM22", "LLVM_SYS_221_PREFIX"),
+    ("CARGO_FEATURE_LLVM22_LINK", "LLVM_SYS_221_PREFIX"),
+    ("CARGO_FEATURE_LLVM23", "LLVM_SYS_231_PREFIX"),
+    ("CARGO_FEATURE_LLVM23_LINK", "LLVM_SYS_231_PREFIX"),
 ];
 
 fn main() {
     add_llvm_rpath();
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR 未设置"));
 
-    for asset in ASSETS {
-        println!("cargo:rerun-if-changed=assets/symbols/{}", asset.file);
+    let symbol_dir = Path::new(SYMBOL_DIR);
+    println!("cargo:rerun-if-changed={SYMBOL_DIR}/{DENY_EXACT_FILE}");
+    println!("cargo:rerun-if-changed={SYMBOL_DIR}/{DENY_PREFIX_FILE}");
+    let deny_exact = read_list(&symbol_dir.join(DENY_EXACT_FILE));
+    let deny_prefixes = read_list(&symbol_dir.join(DENY_PREFIX_FILE));
 
-        let path = PathBuf::from("assets/symbols").join(asset.file);
-        let raw =
+    for asset in ASSETS {
+        println!("cargo:rerun-if-changed={SYMBOL_DIR}/{}", asset.file);
+
+        let path = symbol_dir.join(asset.file);
+        let bytes =
             fs::read(&path).unwrap_or_else(|err| panic!("读取 {} 失败: {err}", path.display()));
-        // Windows 下 Git 可能转为 CRLF，统一归一化为 LF。
-        let bytes: Vec<u8> = raw.into_iter().filter(|&byte| byte != b'\r').collect();
-        validate(&bytes, asset.file, asset.allow_empty);
+        validate(&bytes, &path, asset, &deny_exact, &deny_prefixes);
 
         let compressed = lz4_flex::compress_prepend_size(&bytes);
         let out = out_dir.join(format!("{}.symbols.lz4", asset.name));
@@ -57,43 +92,153 @@ fn main() {
     }
 }
 
+/// 按启用的 `llvm*` Cargo 特性选择对应的 `LLVM_SYS_*_PREFIX` 环境变量。
+fn selected_llvm_prefix_env() -> Option<&'static str> {
+    let mut selected: Option<&'static str> = None;
+    for &(feature_env, prefix_env) in LLVM_PREFIX_ENVS {
+        if env::var_os(feature_env).is_some() {
+            match selected {
+                Some(previous) if previous != prefix_env => {
+                    panic!(
+                        "必须且只能启用一个 llvm* Cargo 特性（同时启用了 {previous} 与 {prefix_env} 对应特性）"
+                    );
+                }
+                _ => selected = Some(prefix_env),
+            }
+        }
+    }
+    selected
+}
+
 /// 在 macOS 上给插件写入 LLVM rpath，避免全局 DYLD_LIBRARY_PATH 干扰宿主 rustc。
 fn add_llvm_rpath() {
+    let Some(prefix_env) = selected_llvm_prefix_env() else {
+        return;
+    };
+    println!("cargo:rerun-if-env-changed={prefix_env}");
     if !cfg!(target_os = "macos") {
         return;
     }
-    let Some(prefix) = env::vars().find_map(|(key, value)| {
-        (key.starts_with("LLVM_SYS_") && key.ends_with("_PREFIX")).then_some(value)
-    }) else {
+    let Some(prefix) = env::var_os(prefix_env) else {
         return;
     };
+    if prefix.as_os_str().is_empty() {
+        return;
+    }
     let lib = PathBuf::from(prefix).join("lib");
     println!("cargo:rustc-link-arg=-Wl,-rpath,{}", lib.display());
 }
 
-fn validate(bytes: &[u8], file: &str, allow_empty: bool) {
-    assert!(bytes.is_ascii(), "{file} 必须是纯 ASCII");
-    assert!(!bytes.contains(&b'\r'), "{file} 必须使用 LF 换行");
+fn read_list(path: &Path) -> Vec<String> {
+    let text = fs::read_to_string(path)
+        .unwrap_or_else(|err| panic!("读取 {} 失败: {err}", path.display()));
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+fn validate(
+    bytes: &[u8],
+    path: &Path,
+    asset: &Asset,
+    deny_exact: &[String],
+    deny_prefixes: &[String],
+) {
+    let display = path.display();
+    assert!(bytes.is_ascii(), "{display} 必须是纯 ASCII");
+    assert!(
+        !bytes.contains(&b'\r'),
+        "{display} 必须使用 LF 换行，不能包含 CR"
+    );
 
     if bytes.is_empty() {
-        assert!(allow_empty, "{file} 不能为空");
-        return;
+        assert!(asset.allow_empty, "{display} 不能为空");
+    } else {
+        assert!(bytes.ends_with(b"\n"), "{display} 末尾必须有一个换行符");
     }
 
-    assert!(bytes.ends_with(b"\n"), "{file} 末尾必须有一个换行符");
+    let text = std::str::from_utf8(bytes).expect("已确认纯 ASCII");
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.is_empty() {
+        assert!(asset.allow_empty, "{display} 不能为空");
+    }
+    assert!(
+        lines.len() >= asset.min_count,
+        "{display} 只有 {} 条符号，低于最低要求 {}；请重新运行 cargo xtask symbols fetch",
+        lines.len(),
+        asset.min_count
+    );
 
-    let body = &bytes[..bytes.len() - 1];
-    let mut prev: Option<&[u8]> = None;
-    for line in body.split(|&byte| byte == b'\n') {
-        assert!(!line.is_empty(), "{file} 包含空行");
-        if let Some(prev) = prev {
+    let mut previous: Option<&str> = None;
+    for (index, &line) in lines.iter().enumerate() {
+        assert!(!line.is_empty(), "{display}:{} 包含空行", index + 1);
+        assert!(
+            validate_symbol(asset.kind, line),
+            "{display}:{} 不是合法的 {} 符号: {line:?}",
+            index + 1,
+            asset.name
+        );
+        assert!(
+            !deny_exact.iter().any(|denied| denied.as_str() == line),
+            "{display}:{} 包含应被剔除的符号 {line:?}",
+            index + 1
+        );
+        for prefix in deny_prefixes {
             assert!(
-                prev < line,
-                "{file} 必须严格递增: {:?} >= {:?}",
-                String::from_utf8_lossy(prev),
-                String::from_utf8_lossy(line)
+                !line.starts_with(prefix.as_str()),
+                "{display}:{} 命中应被剔除的前缀 {prefix:?}: {line:?}",
+                index + 1
             );
         }
-        prev = Some(line);
+        if let Some(previous) = previous {
+            assert!(
+                previous < line,
+                "{display} 必须严格递增（排序且无重复）: {previous:?} vs {line:?}"
+            );
+        }
+        previous = Some(line);
     }
+}
+
+fn validate_symbol(kind: SymbolKind, name: &str) -> bool {
+    match kind {
+        SymbolKind::CAbi => is_c_abi_name(name),
+        SymbolKind::Coff => is_coff_symbol(name),
+    }
+}
+
+fn is_c_ident(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    let Some((first, rest)) = bytes.split_first() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || *first == b'_')
+        && rest
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+}
+
+/// COFF 允许的符号形式：C 标识符，或 `_foo@12` / `foo@12` / `@foo@12`。
+fn is_coff_symbol(name: &str) -> bool {
+    if is_c_ident(name) {
+        return true;
+    }
+    let Some((base, count)) = name.rsplit_once('@') else {
+        return false;
+    };
+    if count.is_empty() || !count.bytes().all(|byte| byte.is_ascii_digit()) {
+        return false;
+    }
+    let base = base
+        .strip_prefix('_')
+        .or_else(|| base.strip_prefix('@'))
+        .unwrap_or(base);
+    is_c_ident(base)
+}
+
+/// 系统 C ABI 名称（拒绝 Itanium C++ mangling）。
+fn is_c_abi_name(name: &str) -> bool {
+    is_c_ident(name) && !name.starts_with("_Z") && !name.starts_with("__Z")
 }
