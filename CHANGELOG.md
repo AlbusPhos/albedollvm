@@ -59,6 +59,8 @@
 - 修复 `[rust_toolchain] target_dir` 校验接受绝对路径中 `.` / `..` 段的问题，拒绝路径穿越并补充对应单测。
 - 修复 `RustRemovePanic` 在目标仅被间接引用、无实际改写时仍创建/修改 `exit` / `llvm.trap` 声明却返回 `PreservedAnalyses::All` 的问题；无改写时保持 IR 不变。
 - `BasicBlockSplit` 在无可切分函数时不修改 IR 并返回 `PreservedAnalyses::All`；整函数跳过新增 `naked` 与 `returns_twice` 属性保护。
+- `ControlFlowFlattening` 整函数跳过含 target extension / `x86_amx` 等不支持栈槽降级结果类型（含聚合嵌套）的函数，避免跨块降级时触发 LLVM 崩溃；`returns_twice` 与 intrinsic 名称门控改为穿透 `GlobalAlias` 链。
+- `ControlFlowFlattening` 将 `max_fix_stack_iters` 有效下限归一为 `2`（`0` / `1` 修正为 `2`），修复跨块使用 PHI 结果需两轮降级时配置 `1` 误报未收敛并留下部分降级 IR 的问题。
 - 删除未文档化的临时环境变量开关 `OLLVM_TEMP_NO_HIDDEN`。
 - 更正文档与 CHANGELOG 中的若干事实偏差：`ControlFlowFlattening` 的 `max_native_switch_cases` 按单个原生 switch 的 case 数判定、`v0.1.1-rc3` 发布说明中的 `-nostartfiles` 链接参数（实际使用 `-lc`，原文误写为 `-lm`）、`CACHEDIR.TAG` 由 Cargo 生成而非测试 harness 写入。
 - 统一 `ResolveDeclare` 动态解析失败语义：删除 Pass 内的 `trap_fn_ref` 与跳板判空，

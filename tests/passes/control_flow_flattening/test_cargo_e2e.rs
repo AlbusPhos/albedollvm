@@ -33,6 +33,6 @@ fn run() {
         exclude = false
     "#;
 
-    let bin_path = common::build_demo("control_flow_flattening", "cff", "cff", Some(toml));
+    let bin_path = common::build_demo("control_flow_flattening", "cff", "bbs,cff", Some(toml));
     common::run_demo(&bin_path, &[]);
 }

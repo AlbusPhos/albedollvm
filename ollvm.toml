@@ -78,7 +78,7 @@ enabled = true
 other_pct = 65             # 未命中 target_func 规则时的函数抽样概率 (%)
 skip_total_blocks = 4096   # 函数基本块数超过此值整函数跳过
 max_native_switch_cases = 2048 # 原生 switch case 数超过此值整函数跳过
-max_fix_stack_iters = 1024 # SSA 降级最大迭代次数
+max_fix_stack_iters = 1024 # SSA 降级最大迭代次数（最低 2；0/1 修正为 2）
 decoy_cases_pct = 25       # 诱饵 case 数量占基本块数的百分比 (%)
 dispatch = "xoshiro"       # PRNG 调度器：splitmix64 | xoshiro | cwg
 

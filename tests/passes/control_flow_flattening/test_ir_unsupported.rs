@@ -10,8 +10,9 @@
 
 //
 // 场景：入口块非静态 alloca、非 entry 块 alloca（含 lifetime 结构约束）、
-// llvm.localescape、returns_twice 调用、coro intrinsic 与 presplitcoroutine
-// 应整函数跳过；无使用者 PHI 应被清理并正常平坦化。
+// llvm.localescape、returns_twice 调用（含 GlobalAlias 链）、coro intrinsic、
+// presplitcoroutine 与不支持栈槽降级的 target extension 结果类型应整函数跳过；
+// 无使用者 PHI 应被清理并正常平坦化。
 
 #[path = "../../common/mod.rs"]
 mod common;
@@ -51,6 +52,14 @@ fn run() {
     assert!(logs.contains("returns_twice 调用点"), "logs:\n{logs}");
     assert!(logs.contains("llvm.coro.resume"), "logs:\n{logs}");
     assert!(logs.contains("presplitcoroutine"), "logs:\n{logs}");
+    assert!(
+        logs.contains("不支持栈槽降级的指令结果类型"),
+        "应输出 target extension 类型跳过日志:\n{logs}"
+    );
+    assert!(
+        logs.contains("alias_rt_caller 跳过") && logs.contains("returns_twice 调用点"),
+        "应输出 alias returns_twice 跳过日志:\n{logs}"
+    );
 
     for skipped in [
         "dyn_alloca_cross",
@@ -59,6 +68,10 @@ fn run() {
         "returns_twice_caller",
         "coro_call",
         "presplit_fn",
+        "amx_value",
+        "amx_aggregate",
+        "alias_rt_impl",
+        "alias_rt_caller",
     ] {
         let region = func_region(&ir, skipped);
         assert!(

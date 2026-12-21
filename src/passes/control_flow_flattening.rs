@@ -26,11 +26,14 @@ use llvm_pass::inkwell::values::{
 #[allow(deprecated)] // LLVM 23 将旧分支判定 C API 标记为 deprecated，但 21/22 仍需使用。
 use llvm_pass::llvm_sys::core::LLVMIsABranchInst;
 use llvm_pass::llvm_sys::core::{
+    LLVMAliasGetAliasee, LLVMCountStructElementTypes, LLVMGetCalledValue, LLVMGetElementType,
     LLVMGetFirstUse, LLVMGetInstructionOpcode, LLVMGetInstructionParent, LLVMGetNextUse,
-    LLVMGetTailCallKind, LLVMGetUser, LLVMIsAInstruction, LLVMIsASwitchInst, LLVMSetAlignment,
-    LLVMSetVolatile,
+    LLVMGetTailCallKind, LLVMGetTypeKind, LLVMGetUser, LLVMIsAFunction, LLVMIsAGlobalAlias,
+    LLVMIsAInstruction, LLVMIsASwitchInst, LLVMIsOpaqueStruct, LLVMSetAlignment, LLVMSetVolatile,
+    LLVMStructGetTypeAtIndex, LLVMTypeOf,
 };
-use llvm_pass::llvm_sys::{LLVMOpcode, LLVMTailCallKind};
+use llvm_pass::llvm_sys::prelude::LLVMTypeRef;
+use llvm_pass::llvm_sys::{LLVMOpcode, LLVMTailCallKind, LLVMTypeKind};
 use llvm_pass::{BasicBlockExt, InstructionExt, ModulePass, ModuleRef, PreservedAnalyses};
 
 use crate::utils::conf::CONFIG;
@@ -219,14 +222,89 @@ fn function_has_enum_attribute(func: FunctionValue<'_>, name: &str) -> bool {
         .is_some()
 }
 
-/// 若指令是直接调用，返回被调函数名。
+/// 递归判断指令结果类型是否可安全降级为同类型栈槽。
+///
+/// target extension / x86_amx 等类型不能作为 alloca/load/store 载体，且可能
+/// 嵌在聚合类型中；必须在 `fix_stack`/`DemoteRegToStack` 前整函数跳过。
+fn llvm_type_supports_stack_slot(ty: LLVMTypeRef, depth: u32) -> bool {
+    const MAX_TYPE_DEPTH: u32 = 64;
+    if ty.is_null() || depth > MAX_TYPE_DEPTH {
+        return false;
+    }
+    // SAFETY: ty 来自指令结果类型或递归取得的有效子类型。
+    let kind = unsafe { LLVMGetTypeKind(ty) };
+    match kind {
+        LLVMTypeKind::LLVMVoidTypeKind
+        | LLVMTypeKind::LLVMHalfTypeKind
+        | LLVMTypeKind::LLVMFloatTypeKind
+        | LLVMTypeKind::LLVMDoubleTypeKind
+        | LLVMTypeKind::LLVMX86_FP80TypeKind
+        | LLVMTypeKind::LLVMFP128TypeKind
+        | LLVMTypeKind::LLVMPPC_FP128TypeKind
+        | LLVMTypeKind::LLVMBFloatTypeKind
+        | LLVMTypeKind::LLVMIntegerTypeKind
+        | LLVMTypeKind::LLVMPointerTypeKind => true,
+        LLVMTypeKind::LLVMArrayTypeKind
+        | LLVMTypeKind::LLVMVectorTypeKind
+        | LLVMTypeKind::LLVMScalableVectorTypeKind => {
+            // SAFETY: 已按类型 kind 确认是数组/向量；读取元素类型只读。
+            let elem = unsafe { LLVMGetElementType(ty) };
+            llvm_type_supports_stack_slot(elem, depth + 1)
+        }
+        LLVMTypeKind::LLVMStructTypeKind => {
+            // SAFETY: 已确认是 struct 类型；opaque struct 不可作为值类型，保守拒绝。
+            if unsafe { LLVMIsOpaqueStruct(ty) } != 0 {
+                return false;
+            }
+            let count = unsafe { LLVMCountStructElementTypes(ty) };
+            (0..count).all(|idx| {
+                // SAFETY: idx < count，类型有效。
+                let elem = unsafe { LLVMStructGetTypeAtIndex(ty, idx) };
+                llvm_type_supports_stack_slot(elem, depth + 1)
+            })
+        }
+        _ => false,
+    }
+}
+
+/// 指令结果类型是否可安全降级为栈槽。
+fn instruction_result_type_supports_stack_slot(inst: InstructionValue<'_>) -> bool {
+    // SAFETY: inst 是存活指令，LLVMTypeOf 对无效/void 指令也返回有效类型。
+    let ty = unsafe { LLVMTypeOf(inst.as_value_ref()) };
+    llvm_type_supports_stack_slot(ty, 0)
+}
+
+/// 解析调用目标；穿透 GlobalAlias 链，返回可确认的函数值。
+fn resolve_called_function<'ctx>(inst: InstructionValue<'ctx>) -> Option<FunctionValue<'ctx>> {
+    // SAFETY: 调用方仅在 Call 指令上调用；LLVMGetCalledValue 读取被调操作数。
+    let mut raw = unsafe { LLVMGetCalledValue(inst.as_value_ref()) };
+    for _ in 0..64 {
+        if raw.is_null() {
+            return None;
+        }
+        // SAFETY: raw 是有效 ValueRef；LLVMIsAFunction 只读类型判定。
+        if !unsafe { LLVMIsAFunction(raw) }.is_null() {
+            // SAFETY: 已确认 raw 是 Function 值。
+            return unsafe { FunctionValue::new(raw) };
+        }
+        // SAFETY: 只读判定 raw 是否为 GlobalAlias。
+        let alias = unsafe { LLVMIsAGlobalAlias(raw) };
+        if alias.is_null() {
+            return None;
+        }
+        // SAFETY: alias 是有效 GlobalAlias；读取 aliasee 不改变 IR。
+        raw = unsafe { LLVMAliasGetAliasee(alias) };
+    }
+    None
+}
+
+/// 若指令是直接调用（含 GlobalAlias 链），返回被调函数名。
 fn called_function_name(inst: InstructionValue<'_>) -> Option<String> {
-    let call = CallSiteValue::try_from(inst).ok()?;
-    let callee = call.get_called_fn_value()?;
+    let callee = resolve_called_function(inst)?;
     Some(callee.get_name().to_string_lossy().into_owned())
 }
 
-/// 调用点或其直接被调函数是否声明了 `returns_twice`。
+/// 调用点或其被调函数（含 GlobalAlias 链）是否声明了 `returns_twice`。
 fn call_is_returns_twice(inst: InstructionValue<'_>) -> bool {
     let Ok(call) = CallSiteValue::try_from(inst) else {
         return false;
@@ -234,11 +312,8 @@ fn call_is_returns_twice(inst: InstructionValue<'_>) -> bool {
     let kind = Attribute::get_named_enum_kind_id("returns_twice");
     call.get_enum_attribute(AttributeLoc::Function, kind)
         .is_some()
-        || call.get_called_fn_value().is_some_and(|callee| {
-            callee
-                .get_enum_attribute(AttributeLoc::Function, kind)
-                .is_some()
-        })
+        || resolve_called_function(inst)
+            .is_some_and(|callee| function_has_enum_attribute(callee, "returns_twice"))
 }
 
 /// 终结符/指令形态门控：不满足平坦化前提的整函数跳过。
@@ -339,6 +414,16 @@ fn should_skip_shape(
                     module,
                     "函数 {} 跳过: 含 token/EH pad 类型指令, 暂不支持异常路径",
                     name
+                );
+                return true;
+            }
+            if !instruction_result_type_supports_stack_slot(inst) {
+                pdebug!(
+                    tag,
+                    module,
+                    "函数 {} 跳过: 基本块 {} 含不支持栈槽降级的指令结果类型",
+                    name,
+                    bb.get_name().to_string_lossy()
                 );
                 return true;
             }
@@ -601,13 +686,16 @@ fn flatten_function<'ctx>(
     }
 
     hoist_static_allocas(func);
-    if !fix_stack(func, cfg.max_fix_stack_iters) {
+    // 跨块使用的 PHI 结果经 DemotePHIToStack 后会产生新 reload，需要第二轮降级；
+    // 配置已归一为 >= 2，这里再兜底防止绕过 finalize 的规则覆盖低于有效下限。
+    let max_fix_stack_iters = cfg.max_fix_stack_iters.max(2);
+    if !fix_stack(func, max_fix_stack_iters) {
         pdebug!(
             tag,
             module,
             "函数 {} 跳过: fixStack 超过 {} 轮未收敛",
             func_name,
-            cfg.max_fix_stack_iters
+            max_fix_stack_iters
         );
         return (true, false);
     }

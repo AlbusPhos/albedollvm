@@ -21,7 +21,7 @@ dispatch = "xoshiro"
 | `other_pct` | `u8` | `65` | 未命中 `target_func` 规则的函数参与平坦化的概率（`0..=100`，越界截断） |
 | `skip_total_blocks` | `usize` | `4096` | 函数原始基本块数超过该值时整函数跳过（安全阀）；`0` 表示跳过所有非空函数 |
 | `max_native_switch_cases` | `usize` | `2048` | 原生 switch 的 case 数超过该值时整函数跳过；`0` 表示不允许含 switch 的函数 |
-| `max_fix_stack_iters` | `usize` | `1024` | SSA 降级（PHI/跨块值降为栈槽）最大迭代次数；`0` 修正为 `1` |
+| `max_fix_stack_iters` | `usize` | `1024` | SSA 降级（PHI/跨块值降为栈槽）最大迭代次数；跨块使用的 PHI 结果需要两轮降级，有效下限为 `2`，`0` / `1` 修正为 `2` |
 | `decoy_cases_pct` | `u8` | `25` | 诱饵 case 数量占函数原始基本块数的百分比（`0..=100`，越界截断）；诱饵数 `= ceil(blocks * decoy_cases_pct / 100)`，`0` 表示不生成诱饵 |
 | `dispatch` | `"splitmix64"` / `"xoshiro"` / `"cwg"` | `"xoshiro"` | 直接指定使用的 PRNG 调度器：`SplitMix64` / `Xoshiro256PlusPlus` / `Cwg64` |
 
@@ -35,8 +35,8 @@ dispatch = "xoshiro"
 - 含 `naked` / `returns_twice` / `presplitcoroutine` 属性、`_llvm_cff_*` PRNG helper 函数；
 - 入口块含非静态 alloca（动态大小、`inalloca` 等）的函数；这类 alloca 在切分入口块时会被移出入口块，无法保证跨块支配关系；
 - 任意非 entry 块含 alloca 的函数；这类 alloca 无法安全提升，若被 `fixStack` 降级为栈槽会破坏 `llvm.lifetime` / `llvm.gcroot` / `llvm.stackprotector` 等要求操作数直接指向 alloca 的结构约束；
-- 含 token 型指令（`catchpad` / `cleanuppad` 等）、`landingpad` 或 `musttail` 调用的函数；
-- 含 `returns_twice` 调用点（如 `setjmp` / `llvm.eh.sjlj.*`）或 `llvm.localescape` / `llvm.localrecover` / `llvm.coro.*` 等入口块/协程敏感 intrinsic 的函数；
+- 含 token 型指令（`catchpad` / `cleanuppad` 等）、`landingpad`、`musttail` 调用，或含 target extension / `x86_amx` 等不支持栈槽降级结果类型（含嵌套在聚合类型中）的函数；
+- 含 `returns_twice` 调用点（如 `setjmp` / `llvm.eh.sjlj.*`；经 `GlobalAlias` 链调用同样识别）或 `llvm.localescape` / `llvm.localrecover` / `llvm.coro.*` 等入口块/协程敏感 intrinsic 的函数；
 - 含 `invoke` / `catchswitch` / `cleanupret` / `catchret` / `resume` / `indirectbr` / `callbr` 或未知带后继终结指令的函数；
 - 含原生 switch 且其 case 数超过 `max_native_switch_cases` 的函数（`0` 表示禁止任何 switch，包括无 case 的 switch）；
 - 缺少终结指令或终结符形态（switch 条件/默认目标/case、分支后继/条件）无法安全改写的函数；
@@ -76,7 +76,7 @@ dispatch = "splitmix64"
 
 ## 状态机与 PRNG helper
 
-- 先把 PHI（含无使用者 PHI 的清理）与跨块 SSA 值降级为入口块栈槽（`fixStack`），并将 entry 内的静态 alloca 归位到入口块头部；含非 entry 块 alloca 的函数已在门控阶段跳过，因此 `fixStack` 不会降级这类 alloca 指针；降级栈槽的访问均使用 volatile，避免后续 SROA/mem2reg 将其重新提升为 SSA；
+- 先把 PHI（含无使用者 PHI 的清理）与跨块 SSA 值降级为入口块栈槽（`fixStack`），并将 entry 内的静态 alloca 归位到入口块头部；含非 entry 块 alloca 的函数已在门控阶段跳过，因此 `fixStack` 不会降级这类 alloca 指针；跨块使用的 PHI 结果经 `DemotePHIToStack` 会产生需二次降级的 reload，因此有效迭代下限为 `2`；降级栈槽的访问均使用 volatile，避免后续 SROA/mem2reg 将其重新提升为 SSA；
 - 在入口块分配不透明 PRNG 状态槽（`256 B`、`align 16`）与 switch 密文槽，初始化时生成初始状态与首轮密文；
 - 原基本块随机排序并分配非 0 且互异的 case 值，switch 默认目标为 `cff.loopEnd`；
 - 每个原基本块末尾将下一 case 值编码写回密文槽并跳回循环（`ret` / `unreachable` 等无后继终结块保持原终结符不变）；原生 switch 改写为 `icmp/select` 链；

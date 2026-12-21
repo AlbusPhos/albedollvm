@@ -67,14 +67,15 @@ impl ControlFlowFlatteningRuleConfig {
         let context = format!("[[target_func.rules]] #{rule_index} passes.control_flow_flattening");
 
         if let Some(v) = self.max_fix_stack_iters
-            && v == 0
+            && v < 2
         {
             pwarn!(
                 TAG,
-                "{} max_fix_stack_iters = 0 无意义，已修正为 1。",
-                context
+                "{} max_fix_stack_iters = {} 小于 2（跨块 PHI 结果需两轮降级），已修正为 2。",
+                context,
+                v
             );
-            self.max_fix_stack_iters = Some(1);
+            self.max_fix_stack_iters = Some(2);
         }
         if let Some(v) = self.decoy_cases_pct
             && v > 100
@@ -100,7 +101,7 @@ pub struct ControlFlowFlatteningConfig {
     pub skip_total_blocks: usize,
     /// 原生 switch 的 case 数超过该值时整函数跳过；0 表示不允许含 switch 的函数。
     pub max_native_switch_cases: usize,
-    /// fixStack 降级 SSA 的最大迭代次数。
+    /// fixStack 降级 SSA 的最大迭代次数；有效下限为 2（0/1 归一为 2）。
     pub max_fix_stack_iters: usize,
     /// 诱饵 case 数量占函数原始基本块数的百分比 (0..=100)；0 表示不生成诱饵。
     pub decoy_cases_pct: u8,
@@ -135,12 +136,13 @@ impl ControlFlowFlatteningConfig {
             );
             self.other_pct = 100;
         }
-        if self.max_fix_stack_iters == 0 {
+        if self.max_fix_stack_iters < 2 {
             pwarn!(
                 TAG,
-                "[control_flow_flattening] max_fix_stack_iters = 0 无意义，已修正为 1。"
+                "[control_flow_flattening] max_fix_stack_iters = {} 小于 2（跨块 PHI 结果需两轮降级），已修正为 2。",
+                self.max_fix_stack_iters
             );
-            self.max_fix_stack_iters = 1;
+            self.max_fix_stack_iters = 2;
         }
         if self.decoy_cases_pct > 100 {
             pwarn!(
@@ -168,8 +170,15 @@ mod tests {
         };
         cfg.finalize();
         assert_eq!(cfg.other_pct, 100);
-        assert_eq!(cfg.max_fix_stack_iters, 1);
+        assert_eq!(cfg.max_fix_stack_iters, 2);
         assert_eq!(cfg.decoy_cases_pct, 100);
+
+        let mut one_iter = ControlFlowFlatteningConfig {
+            max_fix_stack_iters: 1,
+            ..Default::default()
+        };
+        one_iter.finalize();
+        assert_eq!(one_iter.max_fix_stack_iters, 2);
     }
 
     #[test]
@@ -229,7 +238,7 @@ mod tests {
             .expect("存在 control_flow_flattening 规则");
         assert_eq!(rule.skip_total_blocks, Some(0));
         assert_eq!(rule.max_native_switch_cases, Some(0));
-        assert_eq!(rule.max_fix_stack_iters, Some(1));
+        assert_eq!(rule.max_fix_stack_iters, Some(2));
         assert_eq!(rule.decoy_cases_pct, Some(100));
         assert_eq!(rule.dispatch, Some(CffDispatch::SplitMix64));
     }

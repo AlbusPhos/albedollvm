@@ -6,6 +6,8 @@
 ; - returns_twice_caller: 调用 returns_twice 声明，应跳过
 ; - coro_call: 含 llvm.coro.* 调用，应跳过
 ; - presplit_fn: presplitcoroutine 函数，应跳过
+; - amx_value / amx_aggregate: 跨块 target("x86_amx") 值及聚合值不支持栈槽降级，应跳过而不崩溃
+; - alias_rt_caller: 经 GlobalAlias 调用 returns_twice 函数，应跳过
 ; - dead_phi: 无使用者 PHI 应被清理并正常平坦化
 ; - normal: 普通函数应被平坦化
 
@@ -81,6 +83,65 @@ entry:
   br i1 %c, label %a, label %b
 a:
   ret i32 %x
+b:
+  ret i32 0
+}
+
+declare target("x86_amx") @get_tile()
+declare void @use_tile(target("x86_amx"))
+
+define i32 @amx_value(i32 %x) {
+entry:
+  %c = icmp sgt i32 %x, 0
+  br i1 %c, label %a, label %b
+a:
+  %t1 = call target("x86_amx") @get_tile()
+  br label %j
+b:
+  %t2 = call target("x86_amx") @get_tile()
+  br label %j
+j:
+  %r = phi target("x86_amx") [ %t1, %a ], [ %t2, %b ]
+  call void @use_tile(target("x86_amx") %r)
+  ret i32 0
+}
+
+define i32 @amx_aggregate(i32 %x) {
+entry:
+  %c = icmp sgt i32 %x, 0
+  br i1 %c, label %a, label %b
+a:
+  %t = call target("x86_amx") @get_tile()
+  %s1 = insertvalue { target("x86_amx"), i32 } undef, target("x86_amx") %t, 0
+  br label %j
+b:
+  %s2 = insertvalue { target("x86_amx"), i32 } undef, i32 0, 1
+  br label %j
+j:
+  %s = phi { target("x86_amx"), i32 } [ %s1, %a ], [ %s2, %b ]
+  %v = extractvalue { target("x86_amx"), i32 } %s, 1
+  ret i32 %v
+}
+
+define i32 @alias_rt_impl(i32 %x) returns_twice {
+entry:
+  %c = icmp sgt i32 %x, 0
+  br i1 %c, label %a, label %b
+a:
+  ret i32 1
+b:
+  ret i32 0
+}
+
+@alias_rt = alias i32(i32), ptr @alias_rt_impl
+
+define i32 @alias_rt_caller(i32 %x) {
+entry:
+  %r = call i32 @alias_rt(i32 %x)
+  %c = icmp sgt i32 %r, 0
+  br i1 %c, label %a, label %b
+a:
+  ret i32 %r
 b:
   ret i32 0
 }
