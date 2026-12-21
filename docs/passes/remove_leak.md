@@ -14,7 +14,7 @@ enable_builtins = true
 | 字段 | 类型 | 默认值 | 说明 |
 |---|---|---|---|
 | `enabled` | `bool` | `true` | 关闭时直接跳过并输出跳过日志 |
-| `enable_builtins` | `bool` | `true` | 是否合并内置规则；同名自定义规则会覆盖内置规则 |
+| `enable_builtins` | `bool` | `true` | 是否合并内置规则；同名且校验通过的自定义规则会在原位置覆盖内置规则，校验失败时保留内置规则 |
 | `rules` | `Vec<LeakRuleConfig>` | `[]` | 自定义规则列表，别名 `rule` |
 
 内置规则（`enable_builtins = true` 时生效）：
@@ -31,7 +31,7 @@ enable_builtins = true
 
 | 字段 | 类型 | 默认值 | 说明 |
 |---|---|---|---|
-| `name` | `String` | 空则生成 `unnamed_N` | 规则名；与内置规则同名时覆盖内置规则 |
+| `name` | `String` | 空则生成 `unnamed_N` | 规则名；与内置规则同名且校验通过时覆盖内置规则 |
 | `min_len` | `usize` | `1` | 匹配跨度的最小字节长度；若配置了子串预筛，会被收紧到最短子串长度 |
 | `max_len` | 可选整数 | 无上限 | 匹配跨度的最大字节长度（不影响整串长度快筛）；`max_len < min_len` 时规则被跳过并告警 |
 | `substrings` | `Vec<String>` | `[]` | 非空时需至少包含其中一个子串才进入正则匹配 |

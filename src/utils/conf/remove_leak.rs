@@ -49,27 +49,44 @@ impl RemoveLeakConfig {
             return;
         }
 
+        let mut custom_rules = std::mem::take(&mut self.rules);
+        // 先校验自定义规则：无效规则不得先删除同名内置规则，否则会静默丢失内置擦除能力。
+        custom_rules.retain_mut(|rule| rule.finalize_rule());
+
         if self.enable_builtins {
-            let custom_rules = std::mem::take(&mut self.rules);
-            let mut merged = Self::builtin_rules();
-            merged.reserve(custom_rules.len());
+            let builtins = Self::builtin_rules();
+            let mut merged = Vec::with_capacity(builtins.len() + custom_rules.len());
+            let mut custom_slots: Vec<Option<LeakRuleConfig>> =
+                custom_rules.into_iter().map(Some).collect();
 
-            // 同名自定义规则覆盖内置规则。
-            merged.retain(|builtin| !custom_rules.iter().any(|c| c.name == builtin.name));
-            merged.extend(custom_rules);
-
+            // 同名有效自定义规则在原内置槽位覆盖，保持规则顺序语义不变。
+            for mut builtin in builtins {
+                if !builtin.finalize_rule() {
+                    continue;
+                }
+                if let Some(slot) = custom_slots
+                    .iter_mut()
+                    .find(|c| c.as_ref().is_some_and(|c| c.name == builtin.name))
+                {
+                    merged.push(slot.take().expect("匹配到有效自定义规则"));
+                } else {
+                    merged.push(builtin);
+                }
+            }
+            merged.extend(custom_slots.into_iter().flatten());
             self.rules = merged;
+        } else {
+            self.rules = custom_rules;
         }
 
         let mut idx = 0usize;
-        self.rules.retain_mut(|rule| {
+        for rule in &mut self.rules {
             let current_idx = idx;
             idx += 1;
             if rule.name.trim().is_empty() {
                 rule.name = format!("unnamed_{current_idx}");
             }
-            rule.finalize_rule()
-        });
+        }
 
         self.global_min_len = self
             .rules
@@ -346,6 +363,33 @@ mod tests {
         assert_eq!(
             &sample[m.start()..m.end()],
             b"builder@corp.internal:/work/repo"
+        );
+    }
+
+    #[test]
+    fn test_invalid_custom_rule_keeps_builtin() {
+        let toml_str = r#"
+            enabled = true
+            enable_builtins = true
+
+            [[rules]]
+            name = "SrcPath"
+            regex = ""
+        "#;
+
+        let mut cfg: RemoveLeakConfig = toml::from_str(toml_str).unwrap();
+        cfg.finalize();
+
+        let src_path = cfg
+            .rules
+            .iter()
+            .find(|r| r.name == "SrcPath")
+            .expect("内置 SrcPath 规则必须保留");
+        assert!(src_path.compiled_regex.is_some());
+        assert_eq!(
+            cfg.rules.iter().filter(|r| r.name == "SrcPath").count(),
+            1,
+            "无效自定义规则不应残留或重复"
         );
     }
 }
