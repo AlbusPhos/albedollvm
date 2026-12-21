@@ -18,7 +18,7 @@ use std::ffi::c_char;
 use lib_unknown::rand::core::{random_range, shuffle};
 use llvm_pass::inkwell::attributes::{Attribute, AttributeLoc};
 use llvm_pass::inkwell::basic_block::BasicBlock;
-use llvm_pass::inkwell::module::Module;
+use llvm_pass::inkwell::module::{Linkage, Module};
 use llvm_pass::inkwell::values::{AsValueRef, FunctionValue};
 use llvm_pass::llvm_sys::core::{
     LLVMAliasGetAliasee, LLVMGetInstructionOpcode, LLVMGetNamedGlobalAlias, LLVMGetTailCallKind,
@@ -395,44 +395,43 @@ impl ModulePass for AntiDisassemblyPass {
             }
         }
 
-        // 模板可能被 MergeFunctions 合并为 alias：解析出规范函数名用于设置属性，
-        // 并把别名设为 internal（后续 GlobalDCE 会清理未使用的别名）。
-        let resolved_marker_names: HashSet<String> = {
+        // 模板可能被 MergeFunctions 合并为 alias：解析出规范函数并在该函数上设置
+        // 属性与 internal 链接。直接遍历 marker 名称查函数，不经过 module.for_each_function
+        // 与 func.name()，避免模块中存在非 UTF-8 函数名时触发字符串假设问题。
+        {
             let inkwell_module = module.as_inkwell();
             let m = &*inkwell_module;
-            let mut names = HashSet::new();
+            let ctx = m.get_context();
+            let marker_nounwind =
+                ctx.create_enum_attribute(Attribute::get_named_enum_kind_id("nounwind"), 0);
+            let alwaysinline_attr =
+                ctx.create_enum_attribute(Attribute::get_named_enum_kind_id("alwaysinline"), 0);
+            let noinline_kind = Attribute::get_named_enum_kind_id("noinline");
+            let mut resolved_funcs: Vec<FunctionValue<'_>> = Vec::new();
+            let mut seen_refs: HashSet<usize> = HashSet::new();
             for marker_name in &marker_names {
                 internalize_marker_alias(m, marker_name);
                 if let Some(func) = resolve_marker_function(m, marker_name)
-                    && let Ok(name) = func.get_name().to_str()
+                    && seen_refs.insert(func.as_value_ref() as usize)
                 {
-                    names.insert(name.to_owned());
+                    resolved_funcs.push(func);
                 }
             }
-            names
-        };
-        let marker_nounwind = {
-            let inkwell_module = module.as_inkwell();
-            let m = &*inkwell_module;
-            m.get_context()
-                .create_enum_attribute(Attribute::get_named_enum_kind_id("nounwind"), 0)
-        };
-        module.for_each_function(|func| {
-            if resolved_marker_names.contains(func.name()) {
+            for func in resolved_funcs {
                 // 临时工程函数自带的 target-cpu / target-features 可能与宿主函数属性
                 // 不一致，导致 AlwaysInliner 因目标属性不兼容而拒绝内联。
-                func.with_inkwell(|f, _| {
-                    f.remove_string_attribute(AttributeLoc::Function, "target-cpu");
-                    f.remove_string_attribute(AttributeLoc::Function, "target-features");
-                    f.remove_string_attribute(AttributeLoc::Function, "tune-cpu");
-                    // 允许向以 invoke 终结的块注入的前提：模板函数保证不 unwind。
-                    f.add_attribute(AttributeLoc::Function, marker_nounwind);
-                });
-                func.clear_noinline();
-                func.set_alwaysinline();
-                func.set_internal_linkage();
+                func.remove_string_attribute(AttributeLoc::Function, "target-cpu");
+                func.remove_string_attribute(AttributeLoc::Function, "target-features");
+                func.remove_string_attribute(AttributeLoc::Function, "tune-cpu");
+                // 允许向以 invoke 终结的块注入的前提：模板函数保证不 unwind。
+                func.add_attribute(AttributeLoc::Function, marker_nounwind);
+                if noinline_kind != 0 {
+                    func.remove_enum_attribute(AttributeLoc::Function, noinline_kind);
+                }
+                func.add_attribute(AttributeLoc::Function, alwaysinline_attr);
+                func.set_linkage(Linkage::Internal);
             }
-        });
+        }
 
         {
             let inkwell_module = module.as_inkwell();
