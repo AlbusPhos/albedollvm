@@ -17,6 +17,8 @@ mod inline_asm;
 mod intrinsics_fp;
 mod regex_dfa;
 mod simd;
+mod unknown_vm;
+mod unknown_vm_checks;
 #[cfg(feature = "panic-probes")]
 mod unwind;
 mod web;

@@ -30,6 +30,7 @@
 - 测试 harness：嵌套 Cargo 构建统一启用 `--locked`；rustflags 改用 `CARGO_ENCODED_RUSTFLAGS` 传递并保留宿主 flags；`opt` / 插件构建 / 端到端构建 / `cargo clean` 增加超时与输出尾部诊断；target 缓存加入覆盖构建参数与配置文件内容哈希的 `.config_stamp` 失效机制；`default_target()` 按宿主架构推导（Windows 默认 MSVC）；`remove_leak` 与 `rust_remove_panic` 的 Cargo e2e / stress / 交叉测试改用自包含内联 TOML 配置。
 - `ControlFlowEntanglement` 限制单次真实块候选模拟次数（32 → 8）、新增单函数累计模拟预算（4096），并对超过 512 块的函数禁用真实块/假回边模拟；函数纠缠后块数超过 `skip_total_blocks` 的 2 倍时截断后续站点并记录日志。
 - `ControlFlowFlattening` 将 case 值查找改为只读哈希索引，降低入口/分发/终结符改写路径上的线性查找开销（行为不变）。
+- 语义压测样例 `stress_cargo` 新增内嵌字节码 VM / 解释器负载，覆盖 CRC32 差分、宿主 FFI 回调、VM 符号导出嵌套调用、寄存器视图与错误语义检查。
 - rs2ir：临时 Cargo 工程清单加入空 `[workspace]` 表；锁定缓存按 `extra_deps` 哈希隔离；恢复锁缓存后以 `--locked` 构建，失败时清理失效缓存并去 `--locked` 重试重建；`OLLVM_TEST_TARGET` 非法值告警并忽略；cargo/rustc 命令增加 600 秒超时；`mem_builtins` 编译失败不再永久缓存；构建根目录、`target_cache` 与单元目录增加 canonicalize / 独占创建 / 符号链接防护。
 - 根 `build.rs` 按启用 LLVM 特性选择对应 `LLVM_SYS_*_PREFIX` 并输出 `rerun-if-env-changed`；符号资产构建期校验与 `cargo xtask symbols check` 对齐，并补充 deny 清单检查。
 - `xtask symbols fetch` 统计并报告跳过文件/解析失败，解析失败或跳过超阈值时拒绝产出白名单；`write_symbols` 改为原子替换；`import_legacy` 复用现有符号格式校验。

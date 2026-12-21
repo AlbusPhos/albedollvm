@@ -25,7 +25,7 @@ Cargo 目标名统一为 `<pass>_<layer>_<scenario>`；场景配置就近内联�
 | IR 级 | `tests/passes/<pass>/demo_llvm_ir/` + `test_ir_*.rs` | 验证 IR 变换形态、跳过条件、配置开关；通过 `opt-<LLVM_VERSION_MAJOR>`（如 `opt-23`）加载插件运行指定 Pass | 每次改动 IR 生成或改写逻辑 |
 | Cargo 效果 | `demo_cargo/` + `test_cargo_e2e.rs` | 验证编译期与运行期可见效果（字符串擦除、运行期解密、panic 终止、导入表收敛、零导入等） | 每次改动用户可见功能 |
 | 交叉编译 | `demo_cargo/` + `test_cargo_cross_{linux,macos}_x86_64-pc-windows-gnu.rs` | 以 `x86_64-pc-windows-gnu` 交叉编译每个 Pass 的 demo，在 Linux / macOS 上通过 Wine 运行验证效果与运行期正确性；部分 Pass 另做 PE 静态断言 | 改动 Cargo 构建、目标平台相关代码或 Pass 行为时 |
-| 语义压测 | `tests/samples/stress_cargo` + `test_cargo_stress.rs` | 验证**不破坏程序语义**：控制流与 PHI、并发与 TLS、原子操作、FFI 与 C++ 桥接、内联汇编、SIMD、unwind、正则与压缩、本地 HTTP 服务 | 每次改动 Pass 本体或共享 `ir_utils` |
+| 语义压测 | `tests/samples/stress_cargo` + `test_cargo_stress.rs` | 验证**不破坏程序语义**：控制流与 PHI、并发与 TLS、原子操作、FFI 与 C++ 桥接、内联汇编、SIMD、unwind、正则与压缩、本地 HTTP 服务、内嵌字节码 VM/解释器 | 每次改动 Pass 本体或共享 `ir_utils` |
 
 - `demo_cargo` 是各 Pass 独立的最小 Cargo 工程，使用与所选 LLVM 版本匹配的 Rust 工具链（自动探测，可用 `OLLVM_TEST_TOOLCHAIN` 覆盖）+ `-Z build-std` 编译。
 - `stress_cargo` 是独立于所有 Pass 的真实负载工程，使用 `gate` profile：`opt-level = 3` + fat LTO + 单 CGU + `panic = "unwind"`。
