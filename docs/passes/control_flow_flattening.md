@@ -32,11 +32,12 @@ dispatch = "xoshiro"
 
 - 只有声明、没有任何基本块的函数；
 - 基本块数小于 2 或超过 `skip_total_blocks` 的函数；
+- 存在不可达基本块的函数（不可达块内的 SSA 使用不满足常规支配关系，平坦化后会变为可达并触发 verifier 错误），或存在指向入口块后继的函数；
 - 含 `naked` / `returns_twice` / `presplitcoroutine` 属性、`_llvm_cff_*` PRNG helper 函数；
 - 入口块含非静态 alloca（动态大小、`inalloca` 等）的函数；这类 alloca 在切分入口块时会被移出入口块，无法保证跨块支配关系；
 - 任意非 entry 块含 alloca 的函数；这类 alloca 无法安全提升，若被 `fixStack` 降级为栈槽会破坏 `llvm.lifetime` / `llvm.gcroot` / `llvm.stackprotector` 等要求操作数直接指向 alloca 的结构约束；
 - 含 token 型指令（`catchpad` / `cleanuppad` 等）、`landingpad`、`musttail` 调用，或含 target extension / `x86_amx` 等不支持栈槽降级结果类型（含嵌套在聚合类型中）的函数；
-- 含 `returns_twice` 调用点（如 `setjmp` / `llvm.eh.sjlj.*`；经 `GlobalAlias` 链调用同样识别）或 `llvm.localescape` / `llvm.localrecover` / `llvm.coro.*` 等入口块/协程敏感 intrinsic 的函数；
+- 含 `returns_twice` 调用点（如 `setjmp` / `llvm.eh.sjlj.*`；经 `GlobalAlias` 链调用同样识别）或 `llvm.localescape` / `llvm.localrecover` / `llvm.coro.*` / `llvm.experimental.deoptimize` 等入口块/协程/去优化敏感 intrinsic 的函数；
 - 含 `invoke` / `catchswitch` / `cleanupret` / `catchret` / `resume` / `indirectbr` / `callbr` 或未知带后继终结指令的函数；
 - 含原生 switch 且其 case 数超过 `max_native_switch_cases` 的函数（`0` 表示禁止任何 switch，包括无 case 的 switch）；
 - 缺少终结指令或终结符形态（switch 条件/默认目标/case、分支后继/条件）无法安全改写的函数；
@@ -93,5 +94,5 @@ dispatch = "splitmix64"
 - 每次函数调用都会执行一次 helper init（`from_seed` 开销随生成器族不同），热路径极高频调用的小函数应结合 `target_func` 排除或选择轻量生成器；
 - 每个被平坦化函数固定增加 `256 B`（align 16）PRNG 状态槽以及若干 SSA 降级栈槽；深递归、中断/受限栈环境需评估栈帧膨胀风险；
 - 函数平坦化会显著增加基本块数量与编译时间，建议通过 `skip_total_blocks`、`decoy_cases_pct` 与 `other_pct` 控制规模；原生 switch 会按 case 数线性展开为 `icmp/select` 链，请关注 `max_native_switch_cases` 对指令数的影响；
-- 若模块中已存在本次需要使用的生成器族对应的部分 `_llvm_cff_*` helper 定义（不完整符号集），Pass 会跳过平坦化以避免符号冲突；未使用的生成器族存在不完整定义不影响本次平坦化；完整 helper 定义会被复用，仅有声明时会重新链接 helper 定义覆盖声明；
+- 若模块中已存在本次需要使用的生成器族对应的部分 `_llvm_cff_*` helper 定义（不完整符号集），Pass 会跳过平坦化以避免符号冲突；未使用的生成器族存在不完整定义不影响本次平坦化；完整且签名匹配的 helper 定义会被复用（签名不匹配时告警并跳过平坦化），仅有声明时会重新链接 helper 定义覆盖声明；
 - 改写涉及函数控制流图时必须返回 `PreservedAnalyses::None`。

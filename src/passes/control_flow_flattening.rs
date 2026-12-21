@@ -14,10 +14,12 @@
 use std::collections::BTreeSet;
 
 use lib_unknown::rand::core::{random, random_range};
+use llvm_pass::inkwell::AddressSpace;
 use llvm_pass::inkwell::attributes::{Attribute, AttributeLoc};
 use llvm_pass::inkwell::basic_block::BasicBlock;
 use llvm_pass::inkwell::builder::Builder;
 use llvm_pass::inkwell::context::ContextRef;
+use llvm_pass::inkwell::module::Module;
 use llvm_pass::inkwell::types::IntType;
 use llvm_pass::inkwell::values::{
     AsValueRef, BasicValue, BasicValueEnum, CallSiteValue, FunctionValue, InstructionValue,
@@ -35,6 +37,7 @@ use llvm_pass::llvm_sys::core::{
 use llvm_pass::llvm_sys::prelude::LLVMTypeRef;
 use llvm_pass::llvm_sys::{LLVMOpcode, LLVMTailCallKind, LLVMTypeKind};
 use llvm_pass::{BasicBlockExt, InstructionExt, ModulePass, ModuleRef, PreservedAnalyses};
+use rustc_hash::FxHashSet;
 
 use crate::utils::conf::CONFIG;
 use crate::utils::conf::control_flow_flattening::{CffDispatch, ControlFlowFlatteningConfig};
@@ -316,6 +319,29 @@ fn call_is_returns_twice(inst: InstructionValue<'_>) -> bool {
             .is_some_and(|callee| function_has_enum_attribute(callee, "returns_twice"))
 }
 
+/// 校验模块内已存在的 CFF helper 是否与预期 ABI 一致，避免按错误签名生成调用。
+fn helper_signatures_match(module: &Module<'_>, family: CffRngFamily) -> bool {
+    let symbols = family.symbols();
+    let ctx = module.get_context();
+    let ptr_ty = ctx.ptr_type(AddressSpace::default());
+    let i64_ty = ctx.i64_type();
+    let i32_ty = ctx.i32_type();
+    let init_ty = ctx
+        .void_type()
+        .fn_type(&[ptr_ty.into(), i64_ty.into(), i64_ty.into()], false);
+    let next_ty = i32_ty.fn_type(&[ptr_ty.into()], false);
+    let init_ok = module
+        .get_function(symbols.init)
+        .is_some_and(|func| func.get_type() == init_ty);
+    let peek_ok = module
+        .get_function(symbols.peek)
+        .is_some_and(|func| func.get_type() == next_ty);
+    let consume_ok = module
+        .get_function(symbols.consume)
+        .is_some_and(|func| func.get_type() == next_ty);
+    init_ok && peek_ok && consume_ok
+}
+
 /// 终结符/指令形态门控：不满足平坦化前提的整函数跳过。
 fn should_skip_shape(
     tag: &str,
@@ -443,12 +469,13 @@ fn should_skip_shape(
                     && (callee_name.starts_with("llvm.localescape")
                         || callee_name.starts_with("llvm.localrecover")
                         || callee_name.starts_with("llvm.coro.")
-                        || callee_name.starts_with("llvm.eh.sjlj."))
+                        || callee_name.starts_with("llvm.eh.sjlj.")
+                        || callee_name.starts_with("llvm.experimental.deoptimize"))
                 {
                     pdebug!(
                         tag,
                         module,
-                        "函数 {} 跳过: 含入口/协程敏感 intrinsic {}",
+                        "函数 {} 跳过: 含入口/协程/去优化敏感 intrinsic {}",
                         name,
                         callee_name
                     );
@@ -537,6 +564,54 @@ fn should_skip_shape(
             );
             return true;
         }
+    }
+
+    // 入口块不能有前驱；不可达块内的 SSA 使用不受常规支配约束，平坦化后会变成
+    // 可达并触发 verifier 错误（如非 PHI 自引用/前向引用），必须整函数跳过。
+    let Some(entry_block) = entry_block else {
+        pdebug!(tag, module, "函数 {} 跳过: 函数没有入口块", name);
+        return true;
+    };
+    let mut reachable: FxHashSet<usize> = FxHashSet::default();
+    let mut stack = vec![entry_block];
+    let mut entry_has_predecessor = false;
+    while let Some(bb) = stack.pop() {
+        if !reachable.insert(bb.as_mut_ptr() as usize) {
+            continue;
+        }
+        let Some(term) = bb.get_terminator() else {
+            continue;
+        };
+        for idx in 0..term.num_successors() {
+            let Some(target) = term.get_successor(idx) else {
+                continue;
+            };
+            if target == entry_block {
+                entry_has_predecessor = true;
+            }
+            if !reachable.contains(&(target.as_mut_ptr() as usize)) {
+                stack.push(target);
+            }
+        }
+    }
+    if entry_has_predecessor {
+        pdebug!(
+            tag,
+            module,
+            "函数 {} 跳过: 基本块存在指向入口块的后继",
+            name
+        );
+        return true;
+    }
+    if reachable.len() != block_count {
+        pdebug!(
+            tag,
+            module,
+            "函数 {} 跳过: 存在 {} 个不可达基本块",
+            name,
+            block_count - reachable.len()
+        );
+        return true;
     }
     false
 }
@@ -659,30 +734,6 @@ fn flatten_function<'ctx>(
             func_name
         );
         return (false, false);
-    }
-    // 在产生任何改写前先确认没有指向 entry 的后继，避免切分后才失败留下半改写函数。
-    for bb in func.get_basic_blocks() {
-        let Some(term) = bb.get_terminator() else {
-            pdebug!(
-                tag,
-                module,
-                "函数 {} 跳过: 基本块 {} 缺少终结指令",
-                func_name,
-                bb.get_name().to_string_lossy()
-            );
-            return (false, false);
-        };
-        for idx in 0..term.num_successors() {
-            if term.get_successor(idx) == Some(entry) {
-                pdebug!(
-                    tag,
-                    module,
-                    "函数 {} 跳过: 基本块存在指向入口块的后继",
-                    func_name
-                );
-                return (false, false);
-            }
-        }
     }
 
     hoist_static_allocas(func);
@@ -1121,7 +1172,16 @@ impl ModulePass for ControlFlowFlatteningPass {
                 })
                 .count();
             if defined_count == 3 {
-                continue;
+                if helper_signatures_match(&inkwell_module, family) {
+                    continue;
+                }
+                pwarn!(
+                    tag,
+                    module,
+                    "模块已存在签名不匹配的 CFF 生成器 {} helper 定义，跳过平坦化以避免生成非法调用",
+                    family.display_name()
+                );
+                return PreservedAnalyses::All;
             }
             if defined_count != 0 {
                 pwarn!(
