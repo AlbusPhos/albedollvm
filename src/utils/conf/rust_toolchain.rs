@@ -50,6 +50,7 @@ pub struct RustToolchainConfig {
     pub allocator: Allocator,
     /// 可选：`talc` 分配器的静态堆空间大小（单位：字节，亦支持别名 `heap_size`），默认 4 MiB (`4_194_304`)
     #[serde(alias = "heap_size")]
+    #[serde(deserialize_with = "crate::utils::conf::clamped_de::usize")]
     pub talc_heap_size: usize,
 }
 

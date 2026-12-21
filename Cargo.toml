@@ -81,6 +81,10 @@ name = "remove_leak_ir_invalid_override"
 path = "tests/passes/remove_leak/test_ir_invalid_override.rs"
 
 [[test]]
+name = "remove_leak_ir_config_clamp"
+path = "tests/passes/remove_leak/test_ir_config_clamp.rs"
+
+[[test]]
 name = "remove_leak_cargo_e2e"
 path = "tests/passes/remove_leak/test_cargo_e2e.rs"
 

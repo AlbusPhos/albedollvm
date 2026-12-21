@@ -30,6 +30,45 @@ use std::sync::LazyLock;
 use crate::{pdebug, pinfo, pwarn};
 use serde::Deserialize;
 
+/// 宽容数值反序列化：接受越界/负数并饱和到目标类型范围，避免单个字段越界导致整份配置回退默认。
+pub(crate) mod clamped_de {
+    use serde::de::Error as _;
+    use serde::{Deserialize, Deserializer};
+
+    /// 有符号整数饱和到 `u8` 范围（负数截为 0，过大截为 255），具体上限交由 `finalize()` 处理。
+    pub fn u8<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u8, D::Error> {
+        let value = i64::deserialize(deserializer)?;
+        Ok(value.clamp(0, i64::from(u8::MAX)) as u8)
+    }
+
+    /// 有符号整数饱和到 `usize` 范围（负数截为 0）。
+    pub fn usize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<usize, D::Error> {
+        let value = i64::deserialize(deserializer)?;
+        if value <= 0 {
+            return Ok(0);
+        }
+        usize::try_from(value).map_err(D::Error::custom)
+    }
+
+    /// `Option<u8>` 版本：缺失保持 `None`，存在值饱和到 `u8` 范围。
+    pub fn opt_u8<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<u8>, D::Error> {
+        let value = Option::<i64>::deserialize(deserializer)?;
+        Ok(value.map(|v| v.clamp(0, i64::from(u8::MAX)) as u8))
+    }
+
+    /// `Option<usize>` 版本：缺失保持 `None`，负值截为 0。
+    pub fn opt_usize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<usize>, D::Error> {
+        let value = Option::<i64>::deserialize(deserializer)?;
+        match value {
+            None => Ok(None),
+            Some(v) if v <= 0 => Ok(Some(0)),
+            Some(v) => usize::try_from(v).map(Some).map_err(D::Error::custom),
+        }
+    }
+}
+
 const TAG: &str = "OLLVM_CONFIG";
 const CONFIG_PATH_ENV: &str = "OLLVM_CONFIG";
 const DEFAULT_CONFIG_FILE: &str = "ollvm.toml";
@@ -232,5 +271,36 @@ mod tests {
             "#,
         );
         assert!(mixed.is_err());
+    }
+
+    #[test]
+    fn test_out_of_range_numeric_fields_are_clamped() {
+        let cfg: OllvmConfig = toml::from_str(
+            r#"
+            [rust_toolchain]
+            talc_heap_size = -1
+
+            [resolve_declare]
+            other_pct = 256
+            other_level = 300
+
+            [remove_leak]
+            enabled = false
+
+            [[remove_leak.rules]]
+            name = "ClampRule"
+            min_len = -5
+            max_len = 999
+
+            [[target_func.rules]]
+            passes = { basic_block_split = { split_pct = 200, max_added_blocks = -3 } }
+            "#,
+        )
+        .expect("越界数值字段应可反序列化并截断");
+        assert_eq!(cfg.rust_toolchain.talc_heap_size, 0);
+        assert_eq!(cfg.resolve_declare.other_pct, 255);
+        assert_eq!(cfg.resolve_declare.other_level, 255);
+        assert_eq!(cfg.remove_leak.rules[0].min_len, 0);
+        assert_eq!(cfg.remove_leak.rules[0].max_len, Some(999));
     }
 }

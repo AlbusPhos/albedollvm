@@ -23,10 +23,15 @@ use crate::pwarn;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AffineEncodingRuleConfig {
+    #[serde(deserialize_with = "crate::utils::conf::clamped_de::opt_usize")]
     pub skip_total_insts: Option<usize>,
+    #[serde(deserialize_with = "crate::utils::conf::clamped_de::opt_usize")]
     pub max_replaced_insts: Option<usize>,
+    #[serde(deserialize_with = "crate::utils::conf::clamped_de::opt_usize")]
     pub min_bitwidth: Option<usize>,
+    #[serde(deserialize_with = "crate::utils::conf::clamped_de::opt_u8")]
     pub encode_pct: Option<u8>,
+    #[serde(deserialize_with = "crate::utils::conf::clamped_de::opt_u8")]
     pub rekey_pct: Option<u8>,
 }
 
@@ -85,16 +90,22 @@ impl AffineEncodingRuleConfig {
 pub struct AffineEncodingConfig {
     pub enabled: bool,
     /// 未命中 target_func 规则的函数参与编码的概率 (0..=100)。
+    #[serde(deserialize_with = "crate::utils::conf::clamped_de::u8")]
     pub other_pct: u8,
     /// 函数原始指令总数超过该值时整函数跳过（安全阀）；`0` 表示跳过所有非空函数。
+    #[serde(deserialize_with = "crate::utils::conf::clamped_de::usize")]
     pub skip_total_insts: usize,
     /// 单函数最多替换（进入编码域）的原始指令数（非 `icmp eq/ne`）。
+    #[serde(deserialize_with = "crate::utils::conf::clamped_de::usize")]
     pub max_replaced_insts: usize,
     /// 参与编码的最小整数位宽（下限 2）。
+    #[serde(deserialize_with = "crate::utils::conf::clamped_de::usize")]
     pub min_bitwidth: usize,
     /// 候选指令进入编码域的概率 (0..=100)。
+    #[serde(deserialize_with = "crate::utils::conf::clamped_de::u8")]
     pub encode_pct: u8,
     /// 生成新密钥而非继承操作数密钥的概率 (0..=100)。
+    #[serde(deserialize_with = "crate::utils::conf::clamped_de::u8")]
     pub rekey_pct: u8,
 }
 

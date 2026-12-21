@@ -66,10 +66,13 @@ impl ObfDataElement for u128 {
 pub struct SliceObfuscationConfig {
     pub enabled: bool,
     /// 单函数栈解密最大字节预算（0 表示全部使用 Lazy 静态堆模式）。
+    #[serde(deserialize_with = "crate::utils::conf::clamped_de::usize")]
     pub stack_budget: usize,
     /// 未命中规则的 8-bit 字节串抽样概率 (0..=100)。
+    #[serde(deserialize_with = "crate::utils::conf::clamped_de::u8")]
     pub other_pct: u8,
     /// `other_pct` 命中时使用的等级。
+    #[serde(deserialize_with = "crate::utils::conf::clamped_de::u8")]
     pub other_level: u8,
     #[serde(alias = "rule")]
     pub rules: Vec<SliceRuleConfig>,
@@ -92,10 +95,14 @@ impl Default for SliceObfuscationConfig {
 #[serde(default)]
 pub struct SliceRuleConfig {
     pub name: String,
+    #[serde(deserialize_with = "crate::utils::conf::clamped_de::u8")]
     pub width: u8,
     /// 精确字节长度；与 `min_len` / `max_len` 互斥。
+    #[serde(deserialize_with = "crate::utils::conf::clamped_de::opt_usize")]
     pub len: Option<usize>,
+    #[serde(deserialize_with = "crate::utils::conf::clamped_de::opt_usize")]
     pub min_len: Option<usize>,
+    #[serde(deserialize_with = "crate::utils::conf::clamped_de::opt_usize")]
     pub max_len: Option<usize>,
     /// 匹配的 LLVM 模块名子串。
     pub module: Option<String>,
@@ -110,6 +117,7 @@ pub struct SliceRuleConfig {
     /// 要求以元素级 NUL 结尾。
     pub with_nul: bool,
     pub exclude: bool,
+    #[serde(deserialize_with = "crate::utils::conf::clamped_de::u8")]
     pub level: u8,
 
     #[serde(skip)]

@@ -23,8 +23,11 @@ use crate::pwarn;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct BasicBlockSplitRuleConfig {
+    #[serde(deserialize_with = "crate::utils::conf::clamped_de::opt_usize")]
     pub max_added_blocks: Option<usize>,
+    #[serde(deserialize_with = "crate::utils::conf::clamped_de::opt_u8")]
     pub split_pct: Option<u8>,
+    #[serde(deserialize_with = "crate::utils::conf::clamped_de::opt_usize")]
     pub skip_total_blocks: Option<usize>,
 }
 
@@ -65,12 +68,16 @@ impl BasicBlockSplitRuleConfig {
 pub struct BasicBlockSplitConfig {
     pub enabled: bool,
     /// 未命中 target_func 规则的函数参与切分的概率 (0..=100)。
+    #[serde(deserialize_with = "crate::utils::conf::clamped_de::u8")]
     pub other_pct: u8,
     /// 单函数新增切分子块预算上限。
+    #[serde(deserialize_with = "crate::utils::conf::clamped_de::usize")]
     pub max_added_blocks: usize,
     /// 单函数目标新增块预算利用率 (0..=100)；0 表示不切分。
+    #[serde(deserialize_with = "crate::utils::conf::clamped_de::u8")]
     pub split_pct: u8,
     /// 函数原始基本块数超过该值时整函数跳过（安全阀）；`0` 表示跳过所有非空函数。
+    #[serde(deserialize_with = "crate::utils::conf::clamped_de::usize")]
     pub skip_total_blocks: usize,
 }
 

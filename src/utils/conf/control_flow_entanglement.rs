@@ -49,13 +49,20 @@ pub enum PredLevel {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ControlFlowEntanglementRuleConfig {
+    #[serde(deserialize_with = "crate::utils::conf::clamped_de::opt_usize")]
     pub skip_total_blocks: Option<usize>,
+    #[serde(deserialize_with = "crate::utils::conf::clamped_de::opt_u8")]
     pub uncond_pct: Option<u8>,
     pub pred_level: Option<PredLevel>,
+    #[serde(deserialize_with = "crate::utils::conf::clamped_de::opt_u8")]
     pub real_block_pct: Option<u8>,
+    #[serde(deserialize_with = "crate::utils::conf::clamped_de::opt_u8")]
     pub cond_br_pct: Option<u8>,
+    #[serde(deserialize_with = "crate::utils::conf::clamped_de::opt_u8")]
     pub switch_pct: Option<u8>,
+    #[serde(deserialize_with = "crate::utils::conf::clamped_de::opt_u8")]
     pub invoke_pct: Option<u8>,
+    #[serde(deserialize_with = "crate::utils::conf::clamped_de::opt_u8")]
     pub twin_pct: Option<u8>,
 }
 
@@ -122,21 +129,29 @@ impl ControlFlowEntanglementRuleConfig {
 pub struct ControlFlowEntanglementConfig {
     pub enabled: bool,
     /// 未命中 target_func 规则的函数参与纠缠的概率 (0..=100)。
+    #[serde(deserialize_with = "crate::utils::conf::clamped_de::u8")]
     pub other_pct: u8,
     /// 函数原始基本块数超过该值时整函数跳过（安全阀）。
+    #[serde(deserialize_with = "crate::utils::conf::clamped_de::usize")]
     pub skip_total_blocks: usize,
     /// 无条件 `br` 参与纠缠的概率 (0..=100)。
+    #[serde(deserialize_with = "crate::utils::conf::clamped_de::u8")]
     pub uncond_pct: u8,
     pub pred_level: PredLevel,
     /// 每条受守卫边的假分支使用同函数内真实基本块作为目标的概率 (0..=100)。
+    #[serde(deserialize_with = "crate::utils::conf::clamped_de::u8")]
     pub real_block_pct: u8,
     /// 条件分支 `br i1` 参与纠缠的概率 (0..=100)。
+    #[serde(deserialize_with = "crate::utils::conf::clamped_de::u8")]
     pub cond_br_pct: u8,
     /// `switch` 目标 trampoline 纠缠的概率 (0..=100)。
+    #[serde(deserialize_with = "crate::utils::conf::clamped_de::u8")]
     pub switch_pct: u8,
     /// `invoke` 正常后继边参与纠缠的概率 (0..=100)。
+    #[serde(deserialize_with = "crate::utils::conf::clamped_de::u8")]
     pub invoke_pct: u8,
     /// 无条件边改写为运行期可变语义双胞胎分支的概率 (0..=100)。
+    #[serde(deserialize_with = "crate::utils::conf::clamped_de::u8")]
     pub twin_pct: u8,
 }
 

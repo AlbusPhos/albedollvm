@@ -183,8 +183,10 @@ impl RemoveLeakConfig {
 pub struct LeakRuleConfig {
     /// 规则名（与内置规则同名可覆盖内置规则）。
     pub name: String,
+    #[serde(deserialize_with = "crate::utils::conf::clamped_de::usize")]
     pub min_len: usize,
     /// 不填则无上限。
+    #[serde(deserialize_with = "crate::utils::conf::clamped_de::opt_usize")]
     pub max_len: Option<usize>,
     /// 非空时需至少包含其中一个子串才进入正则匹配。
     pub substrings: Vec<String>,

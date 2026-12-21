@@ -24,6 +24,7 @@ const MAX_OBF_LEVEL: u8 = 3;
 #[serde(default, deny_unknown_fields)]
 pub struct ResolveDeclareRuleConfig {
     /// 覆盖全局 `resolve_declare.other_level`；未设置时回退全局默认。
+    #[serde(deserialize_with = "crate::utils::conf::clamped_de::opt_u8")]
     pub level: Option<u8>,
 }
 
@@ -43,8 +44,10 @@ impl ResolveDeclareRuleConfig {
 pub struct ResolveDeclareConfig {
     pub enabled: bool,
     /// 未命中 target_func 规则时的默认混淆等级：`0` 为 `obfstr`，`1..=3` 为 `obfstr2`。
+    #[serde(deserialize_with = "crate::utils::conf::clamped_de::u8")]
     pub other_level: u8,
     /// 未命中 target_func 规则时的启用概率 (0..=100)。
+    #[serde(deserialize_with = "crate::utils::conf::clamped_de::u8")]
     pub other_pct: u8,
     /// 将 `compiler_builtins::mem` 编译为 IR 注入每个 CGU，本地化 mem/str 符号（默认 false）。
     pub stub_mem_builtins: bool,
