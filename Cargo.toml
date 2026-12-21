@@ -149,6 +149,10 @@ path = "tests/passes/resolve_declare/test_no_import_strict_zero.rs"
 # ---- rust_remove_panic ----
 
 [[test]]
+name = "rust_remove_panic_ir_callconv"
+path = "tests/passes/rust_remove_panic/test_ir_callconv.rs"
+
+[[test]]
 name = "rust_remove_panic_ir_trap"
 path = "tests/passes/rust_remove_panic/test_ir_trap.rs"
 

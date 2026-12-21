@@ -21,7 +21,7 @@ exit_code = 101
 
 - 通过 demangle 后的名称识别 panic 相关函数，模式覆盖 `core::panicking`、`::panic_fmt`、`panic_bounds_check` / `panic_display` / `panic_const` / `panic_nounwind`、`rust_begin_unwind`、`__rust_start_panic`、`rust_panic_with_hook`、`::begin_panic`、`unwrap_failed` / `expect_failed` / `assert_failed` 等。
 - 对已定义的 panic 相关函数：清空原函数体，重建入口块并插入终止调用 + `unreachable`，函数本体标记 `noreturn`，同时清理 comdat、设为 `dso_local` 并改为内部链接/默认可见性；`exit` / `llvm.trap` 声明标注 `noreturn` / `nounwind` / `cold`，插入的终止调用标注 `noreturn`。
-- 对直接调用点（`call` / `invoke` / `callbr`）：在原指令前插入终止调用，并把原指令改为 `unreachable`；保留原有 operand bundle。
+- 对直接调用点（`call` / `invoke` / `callbr`）：在原指令前插入终止调用，并把原指令改为 `unreachable`；保留原有 operand bundle，终止调用统一使用被调函数的调用约定（C）。
 - 未命中任何目标或无需改写时保持 IR 不变；有改写时输出统计日志并返回 `PreservedAnalyses::None`。
 - 插件注册时在该 Pass 后还会追加 LLVM 的 `adce` 与 `globaldce` 清理死代码。
 

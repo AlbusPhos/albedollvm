@@ -137,7 +137,16 @@ impl<'ctx> Terminator<'ctx> {
             )
         {
             // SAFETY: `original` 是块内合法的 Call/Invoke 指令。
-            unsafe { original.build_call_preserving_bundles(self.callee_fn, args, "") }
+            let call = unsafe { original.build_call_preserving_bundles(self.callee_fn, args, "") };
+            // 该助手沿用原调用点调用约定（如 fastcc），终止调用必须改为被调函数约定（C）。
+            // SAFETY: call 是刚插入的存活调用指令，callee_fn 属于当前模块。
+            unsafe {
+                LLVMSetInstructionCallConv(
+                    call.as_value_ref(),
+                    LLVMGetFunctionCallConv(self.callee_fn.as_value_ref()),
+                );
+            }
+            call
         } else {
             // SAFETY: 显式指定函数类型以兼容签名不一致的已有声明与 CallBr。
             unsafe { self.build_call_with_explicit_type(original) }
