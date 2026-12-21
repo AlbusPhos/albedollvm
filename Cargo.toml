@@ -195,6 +195,10 @@ name = "slice_obfuscation_ir_lazy_alignment"
 path = "tests/passes/slice_obfuscation/test_ir_lazy_alignment.rs"
 
 [[test]]
+name = "slice_obfuscation_ir_cross_target"
+path = "tests/passes/slice_obfuscation/test_ir_cross_target.rs"
+
+[[test]]
 name = "slice_obfuscation_ir_rules_phi"
 path = "tests/passes/slice_obfuscation/test_ir_rules_phi.rs"
 

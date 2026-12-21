@@ -88,8 +88,37 @@ fn parse_ir_module<'ctx>(
     drop(_discard_guard);
 
     src_mod.strip_debug_info();
-    src_mod.set_triple(&target_module.get_triple());
-    src_mod.set_data_layout(&target_module.get_data_layout());
+    let target_triple = target_module.get_triple();
+    let src_triple = src_mod.get_triple();
+    // rs2ir 生成的模块按编译期 target 固化了 usize 宽度与结构布局；
+    // 与宿主模块不一致时强行覆盖 triple/DataLayout 会产出布局错误的 IR，必须拒绝链接。
+    if !target_triple.as_str().to_bytes().is_empty()
+        && !src_triple.as_str().to_bytes().is_empty()
+        && target_triple.as_str() != src_triple.as_str()
+    {
+        return Err(format!(
+            "临时 IR 目标三元组 ({}) 与宿主模块 ({}) 不一致，已跳过链接",
+            src_triple.as_str().to_string_lossy(),
+            target_triple.as_str().to_string_lossy()
+        ));
+    }
+    let target_layout = target_module.get_data_layout();
+    {
+        let src_layout = src_mod.get_data_layout();
+        if !target_layout.as_str().to_bytes().is_empty()
+            && !src_layout.as_str().to_bytes().is_empty()
+            && target_layout.as_str() != src_layout.as_str()
+        {
+            return Err(format!(
+                "临时 IR DataLayout ({}) 与宿主模块 ({}) 不一致，已跳过链接",
+                src_layout.as_str().to_string_lossy(),
+                target_layout.as_str().to_string_lossy()
+            ));
+        }
+    }
+    src_mod.set_triple(&target_triple);
+    src_mod.set_data_layout(&target_layout);
+    drop(target_layout);
     Ok(src_mod)
 }
 

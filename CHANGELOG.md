@@ -28,6 +28,7 @@
 - 修复 `SliceObfuscation` 无法识别 `[N x i128]` 常量数组（LLVM 中表示为 `ConstantArray` 而非 `ConstantDataArray`）的问题，`width = 128` 规则现可正常命中并混淆。
 - 修复 `SliceObfuscation` 无法混淆经 `ConstantExpr`（如非零偏移 GEP）间接引用的常量数组、且链接失败路径返回 `PreservedAnalyses::All` 的问题；现以运行期解密调用为叶子物化 ConstantExpr 为普通指令，并保守作废分析。
 - 修复 `SliceObfuscation` Lazy 堆缓冲区仅自然对齐、但经 GEP 派生链的超对齐 Load/Store 与调用参数 `align` 属性未降级的问题（可能触发对齐假设 UB / SIGSEGV）；现沿指针派生链统一降级到自然对齐。
+- 修复 rs2ir 生成模块与宿主模块 target triple / DataLayout 不一致时仍强行覆盖并链接、可能产出错误布局 IR 的问题；现于链接前校验并拒绝不匹配模块（同样覆盖 `AntiDisassembly` 等 rs2ir Pass）。
 
 ### Security
 
