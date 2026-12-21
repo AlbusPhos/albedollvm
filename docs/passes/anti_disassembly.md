@@ -92,9 +92,10 @@ asm_garbage = 16
 - **额外中间注入点**：仅当 `insert_count_max > 0` 且按 `insert_pct` 概率命中时，从除入口块外的安全基本块中均匀随机抽取至多 `insert_count_max` 个，插入到各基本块终结符之前；
 - 允许以 `invoke` 终结的块参与入口与中间注入（插入点位于 `invoke` 之前）；模板函数与插入调用均显式标记 `nounwind`，不改变异常边；
 - `musttail` 调用：入口注入可正常进行（位于 `musttail call` 之前，不破坏与 `ret` 的相邻关系）；包含 `musttail` 的中间块仍跳过；
-- 跳过首条指令为 `landingpad`、含 token 型指令的块；
+- 跳过含 `landingpad`（允许前导 PHI）或含 token 型指令（结果或操作数）的块；
 - 跳过以 `catchswitch` / `cleanupret` / `catchret` / `resume` / `indirectbr` / `callbr` 终结的块；
 - 每个注入点对应一次独立的 `anti_disassembly!` 宏展开模板，避免所有位置复用同一份随机汇编；模板编译按目标三元组传入 `arch = "x86" | "x86_64" | "aarch64"`，`arm64-*` 三元组归一为 `aarch64`；
+- 注入前校验模块目标架构与 rs2ir 实际编译目标（`OLLVM_TEST_TARGET` 优先于 `[rust_toolchain].target`，缺省为宿主）一致，且生成的模板 IR 必须包含内联汇编；不一致或模板为空时报错并跳过注入，不修改 IR；
 - 模板函数链接后设为 `internal`，清除 `noinline` 并显式设置 `alwaysinline` 与 `nounwind`，同时移除临时函数自带的 `target-cpu` / `target-features` / `tune-cpu` 字符串属性，避免与宿主函数的属性不兼容导致 `AlwaysInliner` 拒绝内联。
 
 ## 原生管线

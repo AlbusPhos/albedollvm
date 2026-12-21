@@ -21,6 +21,11 @@ use crate::{pdebug, pwarn};
 
 pub(crate) use mem_builtins::mem_builtins_ir;
 
+/// 当前 rs2ir 实际使用的编译 target（`OLLVM_TEST_TARGET` 优先于配置 target；None 表示宿主）。
+pub(crate) fn effective_target_triple() -> Option<String> {
+    build::effective_target(&CONFIG.rust_toolchain)
+}
+
 const TAG: &str = "RS2IR";
 
 /// 将 Rust 函数源码数组按配置的分配器策略编译为 LLVM IR。

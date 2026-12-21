@@ -48,7 +48,7 @@ pub(crate) use rewrite::{
     replace_instruction_operand,
 };
 
-pub(crate) use rs2ir::{mem_builtins_ir, to_ir};
+pub(crate) use rs2ir::{effective_target_triple as rs2ir_effective_target, mem_builtins_ir, to_ir};
 
 pub(crate) use stubs::{
     CffHelperSymbols, CffRngFamily, OpaquePredicatePolarity, OpaquePredicateTier, PREDICATES,

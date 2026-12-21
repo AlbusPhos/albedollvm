@@ -38,6 +38,7 @@
 - 修复 `MixedBooleanArithmetic` 仅对字面 `undef`/`poison` 插入 `freeze`、派生 undef（如 PHI/select 结果）在 MBA 展开中被重复求值导致误编译的问题；现对所有非常量操作数无条件 `freeze`，并在失败路径仍返回 `PreservedAnalyses::None`。
 - 修复 `AffineEncoding` 在重编码结果位型恰为已有编码 SSA 值时覆盖其密钥映射导致后续使用者按错误密钥解码的问题；冲突时现复制独立 SSA 值并绑定新密钥，同时清理被替换指令的过期缓存。
 - 修复 `AffineEncoding` 将 i64 大移位量常量截断为 `u32` 后误判为合法移位并改写的问题，以及未跳过不可达块、失败路径已插入指令仍按未修改返回 `PreservedAnalyses::All` 的问题。
+- 修复 `AntiDisassembly` 对非 UTF-8 函数名使用 lossy 字符串回查导致 panic/进程 abort 的问题（现保留原始函数句柄），并修正 `landingpad` 门控只检查首条指令遗漏前导 PHI、token 仅检查结果类型遗漏操作数的问题；模块目标架构与 rs2ir 编译目标不一致或模板不含内联汇编时现报错并跳过注入。
 
 ### Security
 

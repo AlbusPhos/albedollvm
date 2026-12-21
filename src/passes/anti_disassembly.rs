@@ -24,13 +24,17 @@ use llvm_pass::llvm_sys::core::{
     LLVMAliasGetAliasee, LLVMGetInstructionOpcode, LLVMGetNamedGlobalAlias, LLVMGetTailCallKind,
     LLVMGetTypeKind, LLVMIsAFunction, LLVMSetLinkage, LLVMTypeOf,
 };
+use llvm_pass::llvm_sys::prelude::LLVMValueRef;
 use llvm_pass::llvm_sys::{LLVMLinkage, LLVMOpcode, LLVMTailCallKind, LLVMTypeKind};
 use llvm_pass::{ModulePass, ModuleRef, PreservedAnalyses};
 
 use crate::utils::conf::CONFIG;
 use crate::utils::conf::anti_disassembly::AntiDisassemblyConfig;
 use crate::utils::conf::target_func::{FuncSymbol, PassRule, TargetDecision};
-use crate::utils::ir_utils::{LinkOptions, anti_disassembly_markers_ir, link_ir_to_module};
+use crate::utils::ir_utils::{
+    LinkOptions, anti_disassembly_markers_ir, instruction_has_token, link_ir_to_module,
+    rs2ir_effective_target,
+};
 use crate::{pdebug, perror, pinfo, pwarn};
 
 pub const PASS_NAME: &str = "AntiDisassembly";
@@ -38,10 +42,30 @@ pub const PASS_NAME: &str = "AntiDisassembly";
 const RULE_NAME: &str = "anti_disassembly";
 
 struct PlannedSite {
-    func_name: String,
+    /// 直接持有规划期函数原始句柄，避免非 UTF-8 符号名经 lossy 转换后回查失败或误命中；
+    /// 原始引用不携带 Rust 借用生命周期，跨模板链接后仍指向同一模块对象。
+    func_ref: LLVMValueRef,
     block_index: usize,
+    /// 仅用于日志展示（lossy 名称）。
+    func_name: String,
     /// 入口块注入点：无条件插入到函数入口区域；其余为中间额外注入点。
     is_entry: bool,
+}
+
+/// rs2ir 实际编译目标架构是否与模块目标架构一致。
+fn target_arch_matches(module_arch: &str, effective_target: Option<&str>) -> bool {
+    match effective_target {
+        Some(triple) => arch_from_triple(triple) == Some(module_arch),
+        None => {
+            let host_arch = match std::env::consts::ARCH {
+                "x86_64" => Some("x86_64"),
+                "x86" => Some("x86"),
+                "aarch64" => Some("aarch64"),
+                _ => None,
+            };
+            host_arch == Some(module_arch)
+        }
+    }
 }
 
 fn arch_from_triple(triple: &str) -> Option<&'static str> {
@@ -64,7 +88,7 @@ enum InjectionSiteKind {
 enum BlockRejectReason {
     EmptyBlock,
     MissingTerminator,
-    LandingPadFirst,
+    HasLandingPad,
     TokenValue,
     MustTailInMiddle,
     UnsupportedTerminator(&'static str),
@@ -75,7 +99,7 @@ impl BlockRejectReason {
         match self {
             Self::EmptyBlock => "入口/基本块为空",
             Self::MissingTerminator => "基本块缺少终结符",
-            Self::LandingPadFirst => "首条指令为 landingpad",
+            Self::HasLandingPad => "包含 landingpad",
             Self::TokenValue => "包含 token 型指令",
             Self::MustTailInMiddle => "中间块包含 musttail 调用",
             Self::UnsupportedTerminator(name) => name,
@@ -105,22 +129,26 @@ fn check_block_for_injection(
     bb: BasicBlock<'_>,
     kind: InjectionSiteKind,
 ) -> Result<(), BlockRejectReason> {
-    let Some(first) = bb.get_first_instruction() else {
+    if bb.get_first_instruction().is_none() {
         return Err(BlockRejectReason::EmptyBlock);
-    };
-    if unsafe { LLVMGetInstructionOpcode(first.as_value_ref()) } == LLVMOpcode::LLVMLandingPad {
-        return Err(BlockRejectReason::LandingPadFirst);
     }
 
     for inst in bb.get_instructions() {
         let raw = inst.as_value_ref();
         // SAFETY: inst 是当前基本块内的存活指令。
-        if unsafe { LLVMGetTypeKind(LLVMTypeOf(raw)) } == LLVMTypeKind::LLVMTokenTypeKind {
+        let opcode = unsafe { LLVMGetInstructionOpcode(raw) };
+        // landingpad 允许前导 PHI，必须扫描块内所有指令而非只看首条。
+        if opcode == LLVMOpcode::LLVMLandingPad {
+            return Err(BlockRejectReason::HasLandingPad);
+        }
+        if unsafe { LLVMGetTypeKind(LLVMTypeOf(raw)) } == LLVMTypeKind::LLVMTokenTypeKind
+            || instruction_has_token(inst)
+        {
             return Err(BlockRejectReason::TokenValue);
         }
         // SAFETY: 同上；中间注入位于终结符之前，不能插到 musttail 与 ret 之间。
         if kind == InjectionSiteKind::Middle
-            && unsafe { LLVMGetInstructionOpcode(raw) } == LLVMOpcode::LLVMCall
+            && opcode == LLVMOpcode::LLVMCall
             && unsafe { LLVMGetTailCallKind(raw) } == LLVMTailCallKind::LLVMTailCallKindMustTail
         {
             return Err(BlockRejectReason::MustTailInMiddle);
@@ -221,6 +249,17 @@ impl ModulePass for AntiDisassemblyPass {
             );
             return PreservedAnalyses::All;
         };
+        let effective_target = rs2ir_effective_target();
+        if !target_arch_matches(arch, effective_target.as_deref()) {
+            perror!(
+                tag,
+                module,
+                "模块目标架构 ({}) 与 rs2ir 编译目标 ({}) 不一致，跳过 anti-disassembly 注入以避免空模板或错误架构汇编。",
+                arch,
+                effective_target.as_deref().unwrap_or("host")
+            );
+            return PreservedAnalyses::All;
+        }
 
         let mut sites: Vec<PlannedSite> = Vec::new();
         let mut marker_specs: Vec<(u8, u8)> = Vec::new();
@@ -280,8 +319,9 @@ impl ModulePass for AntiDisassemblyPass {
 
                 // 被选中的函数入口始终注入，不受 insert_count_max / insert_pct 影响。
                 sites.push(PlannedSite {
-                    func_name: func_name.clone(),
+                    func_ref: func.as_value_ref(),
                     block_index: 0,
+                    func_name: func_name.clone(),
                     is_entry: true,
                 });
                 marker_specs.push((effective_cfg.asm_count, effective_cfg.asm_garbage));
@@ -304,8 +344,9 @@ impl ModulePass for AntiDisassemblyPass {
                         candidates.truncate(effective_cfg.insert_count_max);
                         for block_index in candidates {
                             sites.push(PlannedSite {
-                                func_name: func_name.clone(),
+                                func_ref: func.as_value_ref(),
                                 block_index,
+                                func_name: func_name.clone(),
                                 is_entry: false,
                             });
                             marker_specs.push((effective_cfg.asm_count, effective_cfg.asm_garbage));
@@ -335,6 +376,14 @@ impl ModulePass for AntiDisassemblyPass {
                 return PreservedAnalyses::All;
             }
         };
+        if !marker_ir.contains("asm sideeffect") {
+            perror!(
+                tag,
+                module,
+                "生成的 anti-disassembly 模板不含内联汇编（可能目标架构不匹配），跳过注入。"
+            );
+            return PreservedAnalyses::All;
+        }
 
         {
             let inkwell_module = module.as_inkwell();
@@ -393,13 +442,22 @@ impl ModulePass for AntiDisassemblyPass {
             let call_nounwind =
                 ctx.create_enum_attribute(Attribute::get_named_enum_kind_id("nounwind"), 0);
             for (site, marker_name) in sites.iter().zip(marker_names.iter()) {
-                let func = m
-                    .get_function(&site.func_name)
-                    .unwrap_or_else(|| panic!("目标函数 {} 应仍存在于模块中", site.func_name));
+                // SAFETY: func_ref 来自本模块规划期存活函数，模板链接不会销毁既有 Function。
+                let Some(func) = (unsafe { FunctionValue::new(site.func_ref) }) else {
+                    perror!(tag, module, "目标函数句柄失效，跳过该注入点");
+                    continue;
+                };
                 let blocks = func.get_basic_blocks();
-                let block = *blocks
-                    .get(site.block_index)
-                    .unwrap_or_else(|| panic!("目标基本块索引 {} 越界", site.block_index));
+                let Some(block) = blocks.get(site.block_index).copied() else {
+                    perror!(
+                        tag,
+                        module,
+                        "目标函数 {} 基本块索引 {} 越界，跳过该注入点",
+                        site.func_name,
+                        site.block_index
+                    );
+                    continue;
+                };
                 let Some(marker) = resolve_marker_function(m, marker_name) else {
                     perror!(
                         tag,
@@ -411,30 +469,49 @@ impl ModulePass for AntiDisassemblyPass {
                 };
                 if site.is_entry {
                     // 入口注入到入口块开头（跳过 PHI 与前导静态 alloca）。
-                    let insert_before = block
-                        .get_instructions()
-                        .find(|inst| {
-                            let opcode = unsafe { LLVMGetInstructionOpcode(inst.as_value_ref()) };
-                            !matches!(opcode, LLVMOpcode::LLVMPHI | LLVMOpcode::LLVMAlloca)
-                        })
-                        .unwrap_or_else(|| panic!("目标入口块应存在可插指令"));
+                    let Some(insert_before) = block.get_instructions().find(|inst| {
+                        let opcode = unsafe { LLVMGetInstructionOpcode(inst.as_value_ref()) };
+                        !matches!(opcode, LLVMOpcode::LLVMPHI | LLVMOpcode::LLVMAlloca)
+                    }) else {
+                        perror!(
+                            tag,
+                            module,
+                            "目标函数 {} 入口块没有可插入指令，跳过该注入点",
+                            site.func_name
+                        );
+                        continue;
+                    };
                     builder.position_before(&insert_before);
                 } else {
-                    let terminator = block.get_terminator().expect("目标基本块应存在终结符");
+                    let Some(terminator) = block.get_terminator() else {
+                        perror!(
+                            tag,
+                            module,
+                            "目标函数 {} 基本块缺少终结符，跳过该注入点",
+                            site.func_name
+                        );
+                        continue;
+                    };
                     builder.position_before(&terminator);
                 }
-                let call = builder
-                    .build_call(marker, &[], "")
-                    .expect("应能在目标基本块中插入 anti-disassembly 模板调用");
+                let Ok(call) = builder.build_call(marker, &[], "") else {
+                    perror!(
+                        tag,
+                        module,
+                        "在目标函数 {} 中插入 anti-disassembly 模板调用失败，跳过该注入点",
+                        site.func_name
+                    );
+                    continue;
+                };
                 call.add_attribute(AttributeLoc::Function, call_nounwind);
             }
         }
 
+        let mut seen_funcs: HashSet<usize> = HashSet::new();
         let func_count = sites
             .iter()
-            .map(|site| site.func_name.as_str())
-            .collect::<HashSet<_>>()
-            .len();
+            .filter(|site| seen_funcs.insert(site.func_ref as usize))
+            .count();
         pdebug!(
             tag,
             module,
