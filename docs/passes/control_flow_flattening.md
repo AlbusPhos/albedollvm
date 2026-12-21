@@ -1,6 +1,6 @@
 # ControlFlowFlattening (`cff`)
 
-将函数控制流改写为状态机分发器：入口块切出原函数体并初始化栈上 PRNG 状态，所有原基本块被随机排序并由 switch 分发；编码/解码由函数外的 `lib-unknown-rand` helper 推进状态，不迁移旧实现中的 XorDelta 编码器。
+将函数控制流改写为状态机分发器：入口块切出原函数体并初始化栈上 PRNG 状态，所有原基本块被随机排序并由 switch 分发；编码/解码由函数外的 `lib-unknown-rand` helper 推进状态。
 
 ## 配置
 
@@ -23,7 +23,7 @@ dispatch = "xoshiro"
 | `max_native_switch_cases` | `usize` | `2048` | 原生 switch 的 case 数超过该值时整函数跳过；`0` 表示不允许含 switch 的函数 |
 | `max_fix_stack_iters` | `usize` | `1024` | SSA 降级（PHI/跨块值降为栈槽）最大迭代次数；`0` 修正为 `1` |
 | `decoy_cases_pct` | `u8` | `10` | 诱饵 case 数量占函数原始基本块数的百分比（`0..=100`，越界截断）；诱饵数 `= ceil(blocks * decoy_cases_pct / 100)`，`0` 表示不生成诱饵 |
-| `dispatch` | `"splitmix64"` / `"xoshiro"` / `"cwg"` | `"xoshiro"` | 直接指定使用的 PRNG 调度器：`SplitMix64` / `Xoshiro256PlusPlus` / `Cwg64`；不再按权重随机选择 |
+| `dispatch` | `"splitmix64"` / `"xoshiro"` / `"cwg"` | `"xoshiro"` | 直接指定使用的 PRNG 调度器：`SplitMix64` / `Xoshiro256PlusPlus` / `Cwg64` |
 
 
 ## 门控语义
@@ -83,15 +83,13 @@ dispatch = "splitmix64"
 - `dispatch` 指定使用的 PRNG 调度器，其 `init` / `peek` / `consume` helper 由 `rs2ir` 编译 `lib-unknown-rand` 源码生成并内部化链接进当前模块：
   - `dispatch = "splitmix64"` → `rngs::splitmix64::SplitMix64`；
   - `dispatch = "xoshiro"` → `rngs::xoshiro::Xoshiro256PlusPlus`；
-  - `dispatch = "cwg"` → `rngs::cwg::Cwg64`（不再保留基本块数 `>= 15` 门槛）。
+  - `dispatch = "cwg"` → `rngs::cwg::Cwg64`。
 - `peek` 生成并缓存下一个 key（不消费 pending），`consume` 取回 pending 并清空；该协议保证 `encodeNext` 与下一轮 `loopEntry` 解码使用同一个 key。
 - PRNG 状态位于被处理函数的栈上而非全局静态，重复递归调用、多线程并发调用与异步状态机交错时互不影响；仅当当前模块确实需要平坦化函数时才按需编译并链接对应族的 helper IR。
 
 ## 限制与注意事项
 
 - 本 Pass 依赖 `rs2ir` 编译 helper 桩，需要与当前工具链匹配的 Rust 工具链（触发 `-Z build-std` 回退时还需 `rust-src`）；测试配置中需提供 `[rust_toolchain] toolchain = "__TEST_TOOLCHAIN__"`；
-- 旧 `CFO_*` 环境变量不再读取，旧 `__OLLVM_PASS_OBFUSCATE_FORCE__` 内联汇编强制标记也不再识别，请迁移到 `[control_flow_flattening]` 配置段与显式 `target_func` 规则；
-- 不迁移旧 XorDelta 编码器；旧 PCG32 编码器由 `Cwg64` 取代，不再设置基本块数门槛，由 `dispatch` 直接指定；
 - 每次函数调用都会执行一次 helper init（`from_seed` 开销随生成器族不同），热路径极高频调用的小函数应结合 `target_func` 排除或选择轻量生成器；
 - 每个被平坦化函数固定增加 `256 B`（align 16）PRNG 状态槽以及若干 SSA 降级栈槽；深递归、中断/受限栈环境需评估栈帧膨胀风险；
 - 函数平坦化会显著增加基本块数量与编译时间，建议通过 `skip_total_blocks`、`decoy_cases_pct` 与 `other_pct` 控制规模；原生 switch 会按 case 数线性展开为 `icmp/select` 链，请关注 `max_native_switch_cases` 对指令数的影响；

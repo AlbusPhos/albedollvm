@@ -116,7 +116,7 @@ skip_total_blocks = 64
 > 注意：`target_func` 的规则是显式分配的；如果希望同一函数同时参与 `bbs` 与 `cfe`，`passes` 中需要同时列出 `basic_block_split` 与 `control_flow_entanglement`（或使用空 `passes` 通配规则），否则 cfe 会因函数被“指定给其他 Pass”而跳过。
 - 只有第一条命中的启用规则生效；规则级配置只作用于该规则匹配到的函数，不会合并多条规则。
 - 示例中常用 `target_func` 仅指向自身 crate 并把 `other_pct` 设为 `0`，避免把 `std` / `core` 依赖一起纳入切分。
-- `[basic_block_split]` 全局段与规则覆盖表均使用 `deny_unknown_fields`，已移除的旧字段会在配置解析时报错。
+- `[basic_block_split]` 全局段与规则覆盖表均使用 `deny_unknown_fields`，未知字段会在配置解析时报错。
 
 ## 切分不变量
 

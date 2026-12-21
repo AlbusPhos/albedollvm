@@ -7,189 +7,65 @@
 
 > **版本号说明（0.x 阶段）**：在 1.0.0 发布之前，次版本号（`0.MINOR.0`）的变更
 > 也可能包含破坏性改动，请留意标注为 **[BREAKING]** 的条目。
+>
+> **发布基线**：`[BREAKING]` 判定与 `[Unreleased]` 整合均以最近已发布版本（git tag）为基线；
+> 未随任一 tag 发布过的新功能 / 新配置 / 新 Pass 的内部迭代请合并为最终态，不按提交堆叠或标注 BREAKING。
+> 完整规则见 [CONTRIBUTING.md §2.1](CONTRIBUTING.md#21-强制落点与同步项)。
 
 ---
 
 ## [Unreleased]
 
+<!-- 仅相对上一已发布 tag 判定 BREAKING；未发布新功能的多次迭代请合并收敛为最终态，勿按提交堆叠 -->
+
 ### Added
 
-- 加强 `ControlFlowEntanglement` CFG 拓扑与调度：
-  - 假块终结符不再生成双目标相同 / 所有 case 同一目标的退化分支；末尾假块保证包含至少两个不同目标；
-  - 新增多出口假簇与假回边/局部假环，并随机打散假块插入位置（现收敛为内部固定 rich 假块拓扑）；
-  - `real_block_pct` 假边支持含 PHI 的真实目标块（自动补 `undef` incoming），放宽目标块终结符限制，并按循环头 / 多前驱汇合块 / PHI 块加权选择候选；
-  - 新增边级采样（现为 `uncond_pct` 与各类型独立概率），并随机化候选边处理顺序；
-  - 每个改写函数使用独立随机命名的 state 全局量（`v*`）与按需创建的 scratch 缓冲区（`w*`），假块统一使用 `__llvm_cfe_blk` 前缀；
-  - 假块终结符统一按后继边数同步所有 PHI incoming，支持多出口/回边/同目标多 case；
-  - 新增 `test_ir_topology`、`test_ir_real_target_phi`、`test_ir_gating` 测试。
-- `ControlFlowEntanglement` 边类型泛化（Phase 3）：
-  - 新增 `cond_br_pct`、`switch_pct`、`invoke_pct` 配置（默认 `70`，规则级可覆盖）：条件分支与 `switch` 目标通过受守卫 trampoline 改写，`invoke` 正常后继通过 trampoline 守卫，`unwind` / `landingpad` 保持不变；
-  - 新增 `replace_phi_predecessor` 通用 PHI 前驱替换；trampoline 块纳入改写并经 `verify` 校验，守卫谓词调用显式标记 `nounwind`；
-  - 条件分支两个目标相同 / `switch` 重复 case 目标 / EH pad 或 funclet 目标保持跳过；
-  - 新增 `test_ir_cond_br`、`test_ir_switch`、`test_ir_invoke` 测试，CFE e2e 开启全部边类型验证。
-- `ControlFlowEntanglement` 守卫与谓词去指纹化（Phase 4）：
-  - 谓词桩链接后立即重命名为无共享语义的随机内部符号（`q<hex>_<idx>`），不再暴露 `_llvm_pred_*` 语义名；
-  - 每个守卫随机选择状态混合模板（`xor` / `add` / `mul` / 复合运算）、32→64 位扩展方式与额外混合，并随机取反谓词比较方向与分支标签顺序，消除统一守卫模板指纹；
-  - 函数级 state / scratch 全局量改为纯随机命名（`v*` / `w*`）；
-  - 更新相关 IR 测试与跨平台 PE 静态断言。
-- `ControlFlowEntanglement` 新增运行期语义双胞胎分支（Phase 5）：
-  - 新增 `twin_pct` 配置（全局与规则级覆盖，默认 `70`）：命中概率的无条件 `br` 改写为基于 volatile state 的运行期可变分支，一侧直达真实后继、另一侧经过包含纯计算克隆指令与状态更新的 `__llvm_cfe_blk` 前缀 twin 块；
-  - 新增 `duplicate_phi_incoming_for_new_predecessor`，为 twin 新前驱复制原 `prev` 的 PHI incoming 值；
-  - 纯 twin 模式不链接不透明谓词桩；非 twin 站点仍按原逻辑链接；
-  - 新增 `test_ir_twin` 测试，CFE e2e 开启 `twin_pct = 40` 验证运行期语义。
-- 新增 `ControlFlowEntanglement`（`cfe`）Pass：将选中函数中的无条件 `br` 改写为不透明谓词守卫的条件分支，假边按 `real_block_pct` 概率指向同函数原始真实基本块或克隆垃圾块。
-  - 配置段 `[control_flow_entanglement]`（字段见下方激进版简化条目），并接入 `target_func` 规则键 `control_flow_entanglement` 与规则级覆盖；
-  - 承接原 `BasicBlockSplit` 的不透明谓词桩、幽灵状态、克隆垃圾块池（含副作用指令克隆、安全操作数合成、scratch 全局量）、真实块假边支配关系校验与谓词极性守卫方向不变量；
-  - 支持目标块含 PHI 的无条件边：为克隆垃圾块前驱按后继边数补入 `undef` incoming，保持 IR 合法；
-  - 共享基础设施抽取到 `src/utils/ir_utils/entangle.rs` 与 `src/utils/ir_utils/cfg.rs`，谓词桩类型更名为 `OpaquePredicate*`；
-  - 提供完整 IR 级、Cargo e2e、`poj_cargo` 压测与 Linux / macOS → Windows 交叉编译测试矩阵。
-- 新增 `MixedBooleanArithmetic`（`mba`，替代并重命名自旧 `InstructionSubstitute`）纯 MBA Pass：将整数标量及整数向量（固定宽度 `<N x iM>` 与可扩展 `<vscale x N x iM>`）的 `add/sub/xor/and/or`
-  与 `icmp eq/ne` 替换为等价混合布尔算术表达式，不做常量分裂、不创建噪音池。
-  - 配置段 `[mixed_boolean_arithmetic]`：`enabled`、`other_pct = 32`、
-    `skip_total_insts = 20000`、`max_replaced_insts = 4096`、`inst_pct = 60`、`min_bitwidth = 8`、`simd_enabled = true`、
-    `poison_refinement_enabled = true`；
-  - 向量运算按 lane 并行展开，不拆分为标量；`min_bitwidth` 对向量按元素位宽判断；`simd_enabled`（默认 `true`）可关闭向量替换；
-  - 默认 `poison_refinement_enabled = true` 时允许将 `nsw`/`nuw` 的 `add`/`sub` 与 `disjoint` 的 `or` 替换为无 flag 包裹算术（合法 poison refinement）；关闭时保持旧跳过行为，`icmp samesign` 始终跳过；
-  - 同一 opcode 的 MBA 变体在内部完全等概率随机选择，不暴露权重配置；
-  - 接入 `target_func` 规则键 `mixed_boolean_arithmetic` 与规则级覆盖配置
-    （仅可覆盖 `skip_total_insts`、`max_replaced_insts`、`inst_pct`、`min_bitwidth`、`simd_enabled`、`poison_refinement_enabled`）；
-  - 保留标量/向量元素位宽门控、`simd_enabled` 开关、`naked` 函数跳过、声明 / 空函数跳过与指令总数上限；
-  - 提供 IR 级、配置单测、Cargo e2e、`poj_cargo` 压测与 Linux / macOS →
-    Windows 交叉编译测试矩阵，内含固定宽度与可扩展向量 SIMD IR 测试。
-- 新增 `AffineEncoding`（`ae`）Pass：模 `2^n` 仿射编码运算替换，将整数标量运算改写为
-  `E_K(x) = a*x + b (mod 2^n)` 编码域运算，支持逐 SSA 值随机密钥与重编码融合、常量折叠、
-  `and/or/xor` 等不封闭操作的边界解码、`icmp eq/ne` 编码域比较、`phi` 入边解码与 `trunc`
-  低位兼容密钥。配置段 `[affine_encoding]` 提供 `other_pct`、`skip_total_insts`、`max_replaced_insts`、
-  `min_bitwidth`、`encode_pct`、`rekey_pct`，接入 `target_func` 规则键 `affine_encoding` 与规则级覆盖；
-  提供 IR 级、Cargo e2e、`poj_cargo` 压测与 Linux / macOS → Windows 交叉编译测试矩阵。
-- 新增 `ControlFlowFlattening`（`cff`）Pass：移植旧 C++ PRNG 控制流平坦化思想（不迁移 XorDelta），
-  通过 `rs2ir` 编译 `lib-unknown-rand` 的 `SplitMix64` / `Xoshiro256PlusPlus` / `Cwg64`
-  `init`/`peek`/`consume` helper，函数入口在栈上分配不透明 PRNG 状态槽并通过指针调用 helper 推进状态；
-  PHI 与跨块 SSA 值先降级到栈槽，原基本块随机排序后生成 switch 状态机分发器，支持诱饵 case 与
-  `target_func` 规则键 `control_flow_flattening` 及规则级覆盖配置。
-- 新增 `AntiDisassembly`（`ad`）Pass：通过 `rs2ir` 编译
-  `anti_disassembly!` 模板函数，并借助 `llvm-pass 0.4.2` 原生
-  `AlwaysInlinerPass` 与 `GlobalDCEPass` 在目标函数中注入反反汇编内联汇编；
-  支持 x86 / x86_64 / AArch64（含 `arm64` LLVM 三元组别名），接入 `target_func`
-  规则键 `anti_disassembly` 与规则级覆盖配置。
+- 新增 `ControlFlowEntanglement`（`cfe`）Pass：为无条件 `br`、条件分支 `br i1`、`switch` 目标与 `invoke` 正常后继生成不透明谓词守卫；假边按 `real_block_pct` 指向同函数原始真实基本块或克隆垃圾块（rich 假块拓扑含多出口、假回边/局部假环与随机打散布局，支持含 PHI 目标并同步所有 PHI incoming），条件分支 / `switch` / `invoke` 通过 trampoline 块承接原目标；支持运行期语义双胞胎分支（`twin_pct`），谓词桩、守卫混合模板与函数级 state / scratch 全局量采用随机命名与随机化构建以消除统一指纹。
+  - 配置段 `[control_flow_entanglement]`：`enabled`、`other_pct`、`skip_total_blocks`、`uncond_pct`、`cond_br_pct`、`switch_pct`、`invoke_pct`、`twin_pct`、`pred_level`、`real_block_pct`；接入 `target_func` 规则键 `control_flow_entanglement` 与规则级覆盖；
+  - 与 `bbs` 组合为 `-C passes=bbs,cfe`（先切分、再纠缠）；兼容 LLVM 21 ~ 23，重复运行时排除自生成的 `__llvm_cfe_blk*` 块，垃圾块克隆池清除指令标志与 metadata 并合成安全操作数；EH pad / funclet / 含 token 块、`invoke` unwind 边等保持跳过，真实块假边经 SSA/EH 支配校验。
+- 新增 `MixedBooleanArithmetic`（`mba`）Pass：将整数标量及整数向量（固定宽度 `<N x iM>` 与可扩展 `<vscale x N x iM>`）的 `add/sub/xor/and/or` 与 `icmp eq/ne` 替换为等价混合布尔算术表达式；向量按 lane 并行展开，不引入常量分裂或噪音池。
+  - 配置段 `[mixed_boolean_arithmetic]`：`enabled`、`other_pct`、`skip_total_insts`、`max_replaced_insts`、`inst_pct`、`min_bitwidth`、`simd_enabled`、`poison_refinement_enabled`；接入 `target_func` 规则键 `mixed_boolean_arithmetic` 与规则级覆盖；
+  - 支持标量/向量元素位宽门控、`naked` 函数跳过、`undef`/`poison` 操作数 `freeze`；默认允许带 `nsw`/`nuw`/`disjoint` 标志指令的合法 poison refinement，`icmp samesign` 始终跳过。
+- 新增 `AffineEncoding`（`ae`）Pass：模 `2^n` 仿射编码运算替换，将整数标量运算改写为编码域 `E_K(x) = a*x + b (mod 2^n)` 运算，支持逐 SSA 值独立随机密钥与重编码融合、常量折叠、不封闭操作的边界解码、`icmp eq/ne` 编码域比较、PHI 入边解码与 `trunc` 低位兼容密钥。
+  - 配置段 `[affine_encoding]`：`enabled`、`other_pct`、`skip_total_insts`、`max_replaced_insts`、`min_bitwidth`、`encode_pct`、`rekey_pct`；接入 `target_func` 规则键 `affine_encoding` 与规则级覆盖；
+  - `icmp eq/ne` 改写不消耗 `max_replaced_insts` 预算；带 `nsw`/`nuw` 的 `trunc` 与 `icmp samesign` 等形态按标志约束保持原指令或边界解码，避免引入错误 poison。
+- 新增 `ControlFlowFlattening`（`cff`）Pass：将函数控制流改写为 PRNG 状态机分发器，通过 `rs2ir` 编译 `SplitMix64` / `Xoshiro256PlusPlus` / `Cwg64` 的 `init` / `peek` / `consume` helper，在栈上维护不透明 PRNG 状态；PHI 与跨块 SSA 值降级到栈槽，原基本块随机排序后生成 switch 状态机分发器并支持诱饵 case。
+  - 配置段 `[control_flow_flattening]`：`enabled`、`other_pct`、`skip_total_blocks`、`max_native_switch_cases`、`max_fix_stack_iters`、`decoy_cases_pct`、`dispatch`（`splitmix64` / `xoshiro` / `cwg`，默认 `xoshiro`）；接入 `target_func` 规则键 `control_flow_flattening` 与规则级覆盖；
+  - 跳过含非静态 / 非 entry alloca、token / EH / `musttail`、`returns_twice`、协程敏感 intrinsic、原生 switch 超限或缺少可安全改写终结符的函数，避免产生非法 IR；helper 按生成器族按需编译并复用，存在不完整定义时跳过平坦化以避免符号冲突。
+- 新增 `AntiDisassembly`（`ad`）Pass：通过 `rs2ir` 编译 `anti_disassembly!` 模板函数，并借助 `AlwaysInlinerPass` 与 `GlobalDCEPass` 在选中函数入口及可选中间基本块注入反反汇编内联汇编；支持 x86 / x86_64 / AArch64（含 `arm64` LLVM 三元组别名）。
+  - 配置段 `[anti_disassembly]`：`enabled`、`other_pct`、`insert_count_max`、`insert_pct`、`asm_count`、`asm_garbage`；接入 `target_func` 规则键 `anti_disassembly` 与规则级覆盖；
+  - 命中函数入口必定注入（入口不安全时整函数跳过并告警），允许以 `invoke` 终结的块与含 `musttail` 的入口块注入，`musttail` 中间块跳过；模板与调用点均显式标记 `nounwind`，模板链接后内部化并处理 MergeFunctions 产生的 `GlobalAlias` 以兼容 macOS。
 - 新增 [赞助说明](docs/sponsorship.md) 与 GitHub Sponsor 入口，支持 USDT（TRON TRC-20 / BNB Smart Chain BEP-20）。
 
 ### Changed
 
-- **BREAKING**：重构 `[control_flow_flattening]` 配置：
-  - `max_flatten_blocks` 重命名为 `skip_total_blocks`（默认值改为 `4096`，`0` 表示跳过所有非空函数）；
-  - `max_native_switch_cases` 默认值改为 `2048`，`max_fix_stack_iters` 默认值改为 `1024`；
-  - `decoy_cases` 改为 `decoy_cases_pct`（函数原始基本块数百分比，默认 `10`，`0..=100` 越界截断，诱饵数 `= ceil(blocks * decoy_cases_pct / 100)`）；
-  - 移除 `splitmix64_weight` / `xoshiro_weight` / `cwg_weight`，新增 `dispatch`（`"splitmix64"` / `"xoshiro"` / `"cwg"`，默认 `"xoshiro"`）直接指定 PRNG 调度器，并移除 `Cwg64` 的 `>= 15` 基本块可用门槛；
-  - `[control_flow_flattening]` 全局段新增 `deny_unknown_fields`，旧字段不再接受；`target_func` 规则 `passes.control_flow_flattening` 同步仅支持 `skip_total_blocks`、`max_native_switch_cases`、`max_fix_stack_iters`、`decoy_cases_pct`、`dispatch`。
-- **BREAKING**：`[affine_encoding]` 与 `target_func` 规则中的 `max_rewrites` 重命名为 `max_replaced_insts`（单函数最大指令替换数，默认值仍为 `4096`）；旧字段不再接受。`[mixed_boolean_arithmetic]` 同步新增 `max_replaced_insts` 配置与规则级覆盖（默认 `4096`，`0` 修正为 `1`），限制单函数成功替换的候选指令数。
-- **BREAKING**：`[mixed_boolean_arithmetic]` 与 `[affine_encoding]` 的 `max_total_insts` 重命名为 `skip_total_insts`（默认 `20000`，`0` 表示跳过所有非空函数，命名与 `skip_total_blocks` 对齐）；旧字段不再接受。
-- **BREAKING**：`InstructionSubstitute`（短名 `is`）重命名为 `MixedBooleanArithmetic`，长名 `mixed_boolean_arithmetic`、短名 `mba`；配置段与 `target_func` 规则键同步改为 `[mixed_boolean_arithmetic]` / `mixed_boolean_arithmetic`。移除常量分裂与 `const_pct`，并移除全部 MBA 变体 `*_weight` 配置，变体改为内部完全随机选择；旧 `is` / `instruction_substitute` / `const_pct` / `*_weight` 不再接受。
-- 更新依赖并刷新 `Cargo.lock`：`lz4_flex` 0.13 → 0.14、`object` 0.39 → 0.41（根包测试依赖与 `xtask` 同步升级并适配 `object 0.41` 的迭代器/`NameOrOrdinal`/ELF newtype API）、`llvm-pass` 0.4.2、`rustc-hash` 2.1.5、`memchr` 2.8.4、`toml` 1.2.3、`serde` 1.0.230。
+- **BREAKING**：`TargetFuncRule.passes` 由字符串/数组改为 `HashMap<String, PassRule>`，规则中的 Pass 名统一为 snake_case（`resolve_declare`、`basic_block_split` 等，日志展示用 `PASS_NAME` 保持 PascalCase），语法为 `passes = { resolve_declare = { level = 3 } }`；顶层 `level` 字段移除，`resolve_declare` 规则等级迁至 `passes.resolve_declare.level`。旧 `pass = [...]` / `passes = [...]`、PascalCase 键与顶层 `level` 不再接受，请同步更新配置文件。
+- **BREAKING**：统一 `target_func` 未命中时的配置命名：`resolve_declare` 的 `level` 重命名为 `other_level`，`basic_block_split` 的 `prob_pct` 重命名为 `other_pct`；旧配置键不再识别，请同步更新配置文件。
+- **BREAKING**：将 `BasicBlockSplit` 拆分为纯切分 Pass 与独立的 `ControlFlowEntanglement` 边纠缠 Pass，并简化 `[basic_block_split]` 配置：
+  - `BasicBlockSplit`（`bbs`）仅保留长基本块随机切分并留下无条件 `br`，移除谓词桩链接、垃圾块、真实块假边与 `rs2ir` / `rust-src` 依赖；`max_added_blocks` 仅统计新增切分子块预算；
+  - 保留 `enabled`、`other_pct`、`max_added_blocks`、`split_pct`、`skip_total_blocks`；移除 `mandatory_blocks`、`max_splits_per_block`、`bogus_min`、`bogus_max`、`pred_level`，将 `min_segment_insts = 2`、`min_block_insts = 5` 降为内部常量，并将 `max_total_blocks` 重命名为 `skip_total_blocks`（默认 `4096`）；全局段与规则覆盖表启用 `deny_unknown_fields`，未知字段会在配置解析时报错；
+  - 新增 `split_pct`（默认 `45`，`0..=100`）：单函数目标新增块预算利用率，`target = ceil(max_added_blocks * split_pct / 100)`，`0` 等效不切分；候选块继续按指令数降序处理，单块刀数改由内部凹曲线 `ceil(sqrt(ceil(len / 2))) - 1` 决定并受剩余预算与块容量约束；
+  - `target_func` 规则 `passes.basic_block_split` 可覆盖 `max_added_blocks`、`split_pct` 与 `skip_total_blocks`；
+  - 推荐流水线顺序为 `-C passes=bbs,cfe`（先切分再纠缠）；只显式列出 `basic_block_split` 的 `target_func` 规则不会让 `cfe` 生效，需要同时列出 `control_flow_entanglement` 或使用通配规则；单独运行 `bbs` 仅产生无守卫的无条件 `br` 链，混淆效果依赖 `cfe`。
+- 统一 Pass 命名约定：`ModulePass::name()` 与日志标签使用 PascalCase（`RemoveLeak`、`RustRemovePanic`、`SliceObfuscation`、`ResolveDeclare`、`BasicBlockSplit` 等），配置段、`target_func` 规则键与 `-C passes` 长名统一使用 snake_case（`resolve_declare`、`basic_block_split` 等）。
+- 升级依赖并刷新 `Cargo.lock`：`lz4_flex` 0.13 → 0.14、`object` 0.39 → 0.41、`llvm-pass` 0.4.2、`rustc-hash` 2.1.5、`memchr` 2.8.4、`toml` 1.2.3、`serde` 1.0.230；`llvm-pass 0.4.2` 提供原生 `AlwaysInlinerPass`、`VerifierPass` 与 `FunctionRef` 属性/链接性辅助接口。
+- 升级 `lib-unknown` 依赖链至 `0.8.1`：主项目 `lib-unknown` 由 `0.7.0` 更新，`rs2ir` 临时工程同步升级 `lib-unknown-sys` 0.8.1 与 `obfstr2` 0.8.1；解析桩改用 `lib_unknown_sys::resolve::resolve`。
+- 升级 `rs2ir` 临时工程的 `anti-disassembly` 依赖至 `0.1.2`（保持固定启用 `red-zone-safety` 特性），并接入其新增的 `aarch64` 模板生成支持。
 - 测试 harness 的编译产物符号解析统一改用 `object` crate：替换手写 ELF64 `.dynsym` 与 PE32/PE32+ 导入目录解析，并移除 Mach-O 的 `nm` 外部兜底；现原生支持 ELF 32/64 位、PE 与 Mach-O（含 fat/universal），仅作为 `dev-dependencies` 引入，不影响插件运行期依赖。
-- **BREAKING**：按激进版简化 `[control_flow_entanglement]` 配置，仅保留 `enabled`、`other_pct`、`skip_total_blocks`、`uncond_pct`、`cond_br_pct`、`switch_pct`、`invoke_pct`、`twin_pct`、`pred_level`、`real_block_pct`：
-  - 移除 `max_added_blocks` 与 `max_entangled_edges`，新增块数与单函数纠缠边数不再设上限；
-  - 移除 `bogus_min`、`bogus_max`、`fake_multi_exit_pct`、`fake_backedge_pct`、`scatter_layout`，假块拓扑内部固定为 rich 档（1..=3 垃圾块、多出口 60%、假回边 30%、随机打散布局）；
-  - `edge_pct` 重命名为 `uncond_pct`，仅控制无条件 `br` 的普通谓词守卫；`cond_br_pct` / `switch_pct` / `invoke_pct` / `twin_pct` 独立抽样，不再与总闸门相乘；`twin_pct` 命中优先于 `uncond_pct`；
-  - 默认概率统一为 `uncond_pct = cond_br_pct = switch_pct = invoke_pct = twin_pct = 70`，`real_block_pct = 60`；
-  - `max_total_blocks` 重命名为 `skip_total_blocks`（默认 4096，支持规则级覆盖）；全局段启用 `deny_unknown_fields`，旧字段不再接受；
-  - 仅按可执行站点判定函数、按需构建克隆池并链接谓词桩；
-  - `target_func` 规则 `passes.control_flow_entanglement` 可覆盖 `skip_total_blocks`、`uncond_pct`、`pred_level`、`real_block_pct`、`cond_br_pct`、`switch_pct`、`invoke_pct`、`twin_pct`。
-- **BREAKING**：简化 `[basic_block_split]` 配置，保留 `enabled`、`other_pct`、`max_added_blocks`、`split_pct`、`skip_total_blocks`：
-  - 移除 `mandatory_blocks`、`max_splits_per_block`、`min_block_insts`、`min_segment_insts`；`max_total_blocks` 重命名为 `skip_total_blocks`（默认 `4096`，仍支持全局与规则级配置）；全局段与规则覆盖表启用 `deny_unknown_fields`，旧字段不再接受；
-  - `other_pct` 语义修正为真正的函数抽样参与概率（未命中 `target_func` 规则且抽样未命中时直接跳过，不再强制切分固定块数）；
-  - 新增 `split_pct`（默认 `45`，`0..=100`）：单函数目标新增块预算利用率，`target = ceil(max_added_blocks * split_pct / 100)`，`0` 等效不切分；
-  - 候选块继续按指令数降序处理，单块刀数改由内部凹曲线 `ceil(sqrt(ceil(len / 2))) - 1` 决定并受剩余预算与块容量约束，移除均匀随机 `1..=max_splits_per_block`；
-  - `min_segment_insts = 2`、`min_block_insts = 5` 降为内部常量；
-  - `target_func` 规则 `passes.basic_block_split` 可覆盖 `max_added_blocks`、`split_pct` 与 `skip_total_blocks`。
-- **BREAKING**：将 `BasicBlockSplit` 拆分为纯切分 Pass 与独立的 `ControlFlowEntanglement` 边纠缠 Pass：
-  - `BasicBlockSplit`（`bbs`）仅保留长基本块随机切分并留下无条件 `br`，移除谓词桩链接、垃圾块、真实块假边与 `rs2ir`/`rust-src` 依赖；`max_added_blocks` 仅统计新增切分子块预算；
-  - `[basic_block_split]` 移除 `bogus_min`、`bogus_max`、`pred_level`、`real_block_pct` 字段，规则级 `passes.basic_block_split` 同步移除对应字段，旧字段不再接受；
-  - 新增 `[control_flow_entanglement]` 配置段、`target_func` 规则键 `control_flow_entanglement` 与 `-C passes=cfe` 短名；
-  - 推荐流水线顺序为 `-C passes=bbs,cfe`（先切分再纠缠）；只显式列出 `basic_block_split` 的 `target_func` 规则不会让 `cfe` 生效，需要同时列出 `control_flow_entanglement` 或使用通配规则；
-  - 单独运行 `bbs` 仅产生无守卫的无条件 `br` 链，混淆效果依赖 `cfe`。
-
-- **BREAKING**：重构 `AntiDisassembly` 配置与注入语义：
-  - `max_sites_per_function` 重命名为 `insert_count_max`（仅统计入口之外的额外中间注入点，允许 `0..=128`，`0` 表示仅入口注入）；
-  - `block_pct` 重命名为 `insert_pct`（已选中函数追加中间注入点的概率）；
-  - `count` / `garbage` 重命名为 `asm_count` / `asm_garbage`；旧字段不再接受；
-  - 被选中的函数（显式规则命中或 `other_pct` 抽样命中）入口块始终注入；入口块不满足安全条件时跳过整函数并告警（附带具体原因），不再降级为中间注入；
-  - 额外中间注入点从除入口块外的安全基本块中均匀随机采样；
-  - 入口注入位置改为入口块首个非 PHI / 非前导 `alloca` 指令之前；
-  - 放开以 `invoke` 终结的基本块（入口与中间注入均可），并在模板函数与调用点显式标记 `nounwind`；
-  - 放开包含 `musttail` 的入口块注入；包含 `musttail` 的中间块继续跳过，避免破坏 `musttail call` 与 `ret` 的相邻关系；
-  - 默认配置调整为 `other_pct = 30`、`insert_count_max = 3`、`insert_pct = 30`、`asm_count = 1`、`asm_garbage = 2`。
-- 升级 `llvm-pass` 依赖至 `0.4.2`，使用其新增原生 `AlwaysInlinerPass`、
-  `VerifierPass` 与 `FunctionRef` 属性/链接性辅助接口。
-- 统一 Pass 命名约定：`ModulePass::name()` 与日志标签使用 PascalCase
-  （`RemoveLeak`、`RustRemovePanic`、`SliceObfuscation`、`ResolveDeclare`、
-  `BasicBlockSplit`），配置段、`target_func` 规则键与 `-C passes` 长名统一使用
-  snake_case（`resolve_declare`、`basic_block_split` 等）。
-- **BREAKING**：`TargetFuncRule.passes` 由字符串/数组改为 `HashMap<String, PassRule>`，
-  规则中的 Pass 名统一为 snake_case（`resolve_declare`、`basic_block_split`，
-  日志展示用 `PASS_NAME` 保持原值），语法为
-  `passes = { resolve_declare = { level = 3 } }`；顶层 `level` 字段移除，
-  `resolve_declare` 规则等级迁至 `passes.resolve_declare.level`。
-  旧 `pass = [...]` / `passes = [...]`、`BasicBlockSplit` 键与顶层 `level` 不再接受，
-  请同步更新配置文件。
-- **BREAKING**：统一 `target_func` 未命中时的配置命名：
-  `[basic_block_split]` 的 `prob_pct` 重命名为 `other_pct`，
-  `[resolve_declare]` 的 `level` 重命名为 `other_level`。旧配置键不再识别，
-  请同步更新配置文件。
-- `BasicBlockSplit` 支持在 `target_func` 规则中通过 `passes.basic_block_split`
-  按函数覆盖 `max_added_blocks`、`split_pct`、`skip_total_blocks`；`ControlFlowEntanglement` 通过
-  `passes.control_flow_entanglement` 覆盖 `skip_total_blocks`、`uncond_pct`、`pred_level`、
-  `real_block_pct`、`cond_br_pct`、`switch_pct`、`invoke_pct` 与 `twin_pct`；未设置字段继承各自全局配置段。
-- 升级 `lib-unknown` 依赖链至 `0.8.1`：主项目 `lib-unknown` 由 `0.7.0` 更新，
-  `rs2ir` 临时工程同步升级 `lib-unknown-sys` 0.8.1 与 `obfstr2` 0.8.1；解析桩
-  改用 `lib_unknown_sys::resolve::resolve`。`lib-unknown-opaque` 已为最新的 0.8.1。
-- 升级 `rs2ir` 临时工程的 `anti-disassembly` 依赖至 `0.1.2`（保持固定启用
-  `red-zone-safety` 特性），并接入其新增的 `aarch64` 模板生成支持；新增
-  `test_ir_aarch64` IR 注入用例，原不支持架构用例改用 RISC-V 样本。
 
 ### Fixed
 
 - 修复 `[rust_toolchain] target_dir` 校验接受绝对路径中 `.` / `..` 段的问题，拒绝路径穿越并补充对应单测。
 - 修复 `RustRemovePanic` 在目标仅被间接引用、无实际改写时仍创建/修改 `exit` / `llvm.trap` 声明却返回 `PreservedAnalyses::All` 的问题；无改写时保持 IR 不变。
-- 修复 `ControlFlowEntanglement` 重复运行时未将自生成 `__llvm_cfe_blk*` 假块从目标 / trampoline 与真实块候选池排除的问题；自环无条件边不再被收集为未实际改写的 twin 站点。
-- 修复 `ControlFlowEntanglement` 在 LLVM 21 特性下无法编译的问题：`switch` 改写改为通过 `LLVMSetSuccessor` 原地替换选中后继，不再依赖 LLVM 22 才新增的 `LLVMGetSwitchCaseValue`，同时保留 case 值与分支权重元数据。
-- 修复 `ControlFlowEntanglement` 生成非法 CFG/SSA 导致 LTO 压测在 LLVM SimplifyCFG 中崩溃的问题：`landingpad` 块识别改为扫描块内指令（覆盖 PHI 位于 `landingpad` 之前的 EH pad 块），避免假边/ trampoline 进入 EH pad；真实块假边支配校验补充 `invoke` 结果仅在其正常边可达的边支配约束，拒绝从 unwind 清理路径跳入使用 `invoke` 结果的普通块；新增 `test_ir_landingpad_phi` 与 `test_ir_invoke_result_dominance` 回归测试。
+- `BasicBlockSplit` 在无可切分函数时不修改 IR 并返回 `PreservedAnalyses::All`；整函数跳过新增 `naked` 与 `returns_twice` 属性保护。
 - 删除未文档化的临时环境变量开关 `OLLVM_TEMP_NO_HIDDEN`。
 - 更正文档与 CHANGELOG 中的若干事实偏差：`ControlFlowFlattening` 的 `max_native_switch_cases` 按单个原生 switch 的 case 数判定、`v0.1.1-rc3` 发布说明中的 `-nostartfiles` 链接参数（实际使用 `-lc`，原文误写为 `-lm`）、`CACHEDIR.TAG` 由 Cargo 生成而非测试 harness 写入。
-- 修复 `ControlFlowFlattening` 的多类正确性与边界问题：
-  - 形态门控新增入口块非静态 alloca（动态大小 / `inalloca`）、任意非 entry 块 alloca、`presplitcoroutine`、`returns_twice` 调用点以及 `llvm.localescape` / `llvm.localrecover` / `llvm.coro.*` / `llvm.eh.sjlj.*` intrinsic，避免入口块切分后产生非法 IR（支配关系破坏、`llvm.localescape` 移出 entry 等），以及 `fix_stack` 降级非 entry alloca 指针时破坏 `llvm.lifetime` / `llvm.gcroot` / `llvm.stackprotector` 等要求操作数直接指向 alloca 的结构约束；同时拒绝缺少终结指令或终结符形态无法安全改写的函数；
-  - 修复 `max_fix_stack_iters` 的 off-by-one：收敛校验不再额外消耗一轮；`max_fix_stack_iters = 1` 可正常完成一轮降级，修复前会在完成降级后误报未收敛并留下部分改写；
-  - 修复 `fix_stack` 对无使用者 PHI 的清理，避免 `DemotePHIToStack` 返回空指针触发断言，以及残留 PHI 在 CFG 改写后与新的前驱不匹配；
-  - `fix_stack` 降级栈槽的 load/store 统一标记为 volatile，避免后续 SROA/mem2reg 把降级槽重新提升为带 `undef` 入边的 SSA PHI；修正 `hoist_static_allocas` 注释中关于非 entry alloca 提升的错误描述；
-  - 修复 helper 复用判断：仅在三个 helper 均有定义时复用，存在不完整定义时跳过平坦化以避免符号冲突；仅有声明时会正常链接 helper 定义覆盖声明；
-  - 终结符改写路径不再静默 `continue` 丢弃 case/块：switch 先完成全部条件与目标校验再擦除终结符，异常时中止该函数平坦化；`max_native_switch_cases = 0` 同时禁止无 case 的 switch；`flatten_function` 先完成只读前置检查再执行改写，避免切分后才失败留下半改写函数；
-  - 修正汇总日志漏计 `flatten_function` 阶段跳过函数的问题；
-  - 补充 IR 回归测试覆盖非静态 alloca / 非 entry 块 alloca（含 `llvm.lifetime` 跨块使用）/ `localescape` / `returns_twice` / coroutine 门控、无使用者 PHI、`max_fix_stack_iters = 1`、helper 声明/不完整定义冲突与 `max_native_switch_cases = 0`。
-- 修复 `AffineEncoding` 的两类语义标志错误：`trunc nuw/nsw` 不再进入编码候选（保持原指令并边界解码操作数），`icmp samesign eq/ne` 保持跳过并边界解码操作数，避免旧标志继续作用于编码值而产生错误 poison；新增 `test_ir_flags` 回归测试。
-- 修复 `AffineEncoding` 的 `max_replaced_insts` 预算统计：`icmp eq/ne` 改写不再消耗非 `icmp` 改写预算，保证预算语义与文档一致；新增 `test_ir_rewrite_budget` 回归测试。
-- 修复 `AffineEncoding` 规则级 `skip_total_insts` 覆盖不生效：先解析 `target_func` 规则得到有效配置，再按有效上限检查函数指令数；同时处理截断恒等密钥与不可达块 PHI incoming 的边界一致性，并新增 `test_ir_target_func_max_insts` 回归测试。
-- 修复 `MixedBooleanArithmetic` 的 `undef` 多次求值漏洞：候选替换前通过 `MbaIntValue::freeze_if_needed` 对原始 `a`、`b` 各至多插入一次 `LLVMBuildFreeze`（覆盖标量、固定宽度向量与可扩展向量），后续 MBA 展开图共享冻结后的 SSA 值，不再让 `undef` / `poison` 在展开后的重复操作数中多次独立求值；补充标量/向量/可扩展向量 freeze IR 回归测试。
-- 修复 `MixedBooleanArithmetic` 规则级 `skip_total_insts` 覆盖不生效：先解析 `target_func` 规则得到有效配置，再按有效上限检查函数指令数；补充规则提高 / 降低 `skip_total_insts` 与 `min_bitwidth` 的 IR 回归测试。
-- 调整 `MixedBooleanArithmetic` 对带语义约束标志指令的处理：新增 `poison_refinement_enabled`（默认 `true`，支持 `target_func` 规则级覆盖），默认将带 `nsw` / `nuw` 的 `add` / `sub` 与带 `disjoint` 的 `or` 替换为无 flag 包裹算术等价表达式（LLVM 合法 poison refinement），关闭时恢复跳过；`icmp samesign` 保持跳过。`SubViaNeg` 改为在两个 Add MBA 变体中随机展开，并补充默认精化、开关关闭与向量标志 IR 测试。
-- 修复 `ControlFlowEntanglement` 不透明谓词极性混用与分支方向随机的问题：将谓词桩按 `t_*` / `f_*` 计算族与翻转参数显式分为恒真、恒假两类，每条守卫边先随机选择极性再在对应类别内抽取谓词，并按极性生成标签顺序（恒真 `cond ? real : bogus`、恒假 `cond ? bogus : real`），使垃圾块不再位于实际执行路径上；同步补充守卫方向断言与谓词极性单测。
-- 修复 `ControlFlowEntanglement` 垃圾块克隆的 UB 风险：除/取模改用非零正除数，移位量限制在位宽内，浮点转整数使用安全常量，清除指令的 wrap/exact/disjoint/samesign/nneg/fast-math 标志与指令 metadata，避免垃圾块产生 poison/UB 或触发真实除零异常。
-- 修复 `ControlFlowEntanglement` 的 Pass 契约与资源边界：无任何函数可纠缠时不链接谓词桩、不创建函数级 state / scratch 全局量（`v*` / `w*`）并返回 `PreservedAnalyses::All`；发生链接或改写后返回 `PreservedAnalyses::None`。`BasicBlockSplit` 在无可切分函数时同样返回 `PreservedAnalyses::All`。
-- 放宽 `ControlFlowEntanglement` 垃圾块克隆池以允许更多副作用指令：除纯运算/比较/转换外，可克隆 `load` / `store` / `atomicrmw` / `cmpxchg` / `fence` 等内存操作与直接非 intrinsic 函数调用（跳过内联汇编、operand bundle、尾调用标记及 `naked` / `returns_twice` / `noreturn` 目标；含 token 指令的宿主函数跳过调用克隆）；副作用指令的指针操作数统一指向模块级内部 scratch 缓冲区并合成安全操作数，提升假路径逼真度。
-- `BasicBlockSplit` 与 `ControlFlowEntanglement` 整函数跳过新增 `naked` 与 `returns_twice` 属性保护。
 - 统一 `ResolveDeclare` 动态解析失败语义：删除 Pass 内的 `trap_fn_ref` 与跳板判空，
   失败行为收敛到解析桩并按声明链接属性自动选择——强未定义 / `dllimport` 导入在解析
   失败时通过 `lib_unknown_sys::io::eprint` 输出诊断并执行目标平台 trap，`extern_weak`
   弱导入返回空指针并缓存失败结果；同一符号名下的强弱声明按「符号名 + 失败策略」拆分
   解析桩，跳板、指令级替换与 `__imp_*` 槽共享统一语义。`rs2ir` 临时工程启用
   `lib-unknown-sys` 的 `io` 特性（零分配、Windows 零导入解析）。
-- 为 `AntiDisassembly` 依赖 x86 注入效果的测试（IR 注入、目标排除、
-  Cargo e2e 与压测）补充 `#![cfg(any(target_arch = "x86", target_arch = "x86_64"))]`
-  架构门控，避免在 arm64 等宿主上因 `rs2ir` 生成空模板导致断言失败或无意义跳过；
-  禁用与不支持架构用例保持全架构运行。
-- 修复 `AntiDisassembly` 在 macOS 上的模板编译失败：移除模板函数的 `link_section`
-  属性（Mach-O 不接受 `.text.xxx` 写法），改为在 Pass 中解析 LLVM MergeFunctions
-  合并产生的 `GlobalAlias` 并将别名内部化；受影响的 IR 测试显式指定
-  `x86_64-unknown-linux-gnu` 目标三元组，避免 arm64 宿主机按宿主架构生成空模板。
 
 ## [0.1.1-rc3] - 2026-12-15
 

@@ -31,7 +31,7 @@ exclude = false            # 控制是排除还是启用
 
 [[target_func.rules]]
 path = ["lib_unknown", "core"]
-# 空 passes 表示应用全部 pass
+# 省略 passes 或 passes = {} 表示应用全部 Pass
 
 [[target_func.rules]]
 func = "rpp64"

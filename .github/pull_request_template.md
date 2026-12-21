@@ -5,7 +5,7 @@ PR 自检清单。勾选即可，未覆盖项请写明原因。
 
 ## 改动概述
 
-<!-- 动机、影响范围（涉及哪些 Pass / 配置段 / 资产）、是否 BREAKING -->
+<!-- 动机、影响范围（涉及哪些 Pass / 配置段 / 资产）、是否相对最近已发布版本 BREAKING -->
 
 ## 验证
 
@@ -31,10 +31,11 @@ PR 自检清单。勾选即可，未覆盖项请写明原因。
 
 ## 文档同步
 
-- [ ] CHANGELOG `[Unreleased]`（分类：Added / Changed / Fixed / Security）
-- [ ] 破坏性变更已标注 **BREAKING**
+- [ ] CHANGELOG `[Unreleased]` 已按最终态整合（分类：Added / Changed / Fixed / Security；未发布新功能的中间迭代已合并）
+- [ ] 仅相对最近已发布版本的破坏性变更标注 **BREAKING**
 - [ ] README（Pass 一览 / 快速开始）与对应 `docs/` 页面（`passes/` / `configuration.md` / `architecture.md` / `building.md` 等）
 - [ ] `ollvm.toml` 示例配置
+- [ ] `docs/`、`README.md` 与 `ollvm.toml` 仅描述当前最终态，无未发布中间态的幽灵说明
 - [ ] `assets/symbols/README.md`（资产流程变化时）
 
 ## 其他

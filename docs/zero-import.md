@@ -13,7 +13,7 @@ LLVM 后端会把 `llvm.memcpy` / `llvm.memset` / `llvm.memmove` 和 `core` 的 
 
 `pow` 来自 `llvm.pow.f64`，默认不会出现在 IR 外部声明中。打开 `[resolve_declare] resolve_math_intrinsics = true` 即可将其提升为 `libm` 动态解析。
 
-解析桩默认启用 `lib-unknown-sys` 的 `sys-auto-open`：未命中已加载模块时会在系统库目录中按需加载未载入的 `libm`，不再需要仅为 `pow` 保留 `-lm`。
+解析桩默认启用 `lib-unknown-sys` 的 `sys-auto-open`：未命中已加载模块时会在系统库目录中按需加载未载入的 `libm`，无需仅为 `pow` 保留 `-lm`。
 
 ## 3. CRT 启动符号
 

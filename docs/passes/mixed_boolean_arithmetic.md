@@ -2,7 +2,7 @@
 
 纯 MBA（Mixed Boolean-Arithmetic）指令替换：把整数标量/整数向量（固定宽度 `<N x iM>` 与可扩展 `<vscale x N x iM>`）的 `add` / `sub` / `xor` / `and` / `or` 二元运算与 `icmp eq` / `icmp ne` 比较替换为语义等价的混合布尔算术表达式；每个候选按概率抽样，再从该 opcode 的内部变体表中完全随机选择一种。向量运算保持按 lane 并行展开，不拆分为标量。
 
-本 Pass 只做 MBA 等价改写，不再执行常量分裂或创建噪音池。
+本 Pass 只做 MBA 等价改写，不引入常量分裂或噪音池。
 
 函数选择复用 `target_func` 规则引擎（规则键 `mixed_boolean_arithmetic`）；未命中任何规则时按 `other_pct` 抽样。`-C passes` 长名为 `mixed_boolean_arithmetic`，短名为 `mba`。
 
@@ -29,27 +29,15 @@ poison_refinement_enabled = true
 | `inst_pct` | `u8` | `60` | 候选二元/比较指令被替换的概率（`0..=100`，越界截断）；一条向量指令按 1 个候选抽样，不按 lane 拆分 |
 | `min_bitwidth` | `usize` | `8` | 参与替换的最小整数位宽；下限 `2`；向量按元素位宽判断 |
 | `simd_enabled` | `bool` | `true` | 是否启用整数向量（SIMD）指令的 MBA 替换；关闭时仅处理标量整数 |
-| `poison_refinement_enabled` | `bool` | `true` | 是否允许将带 `nsw` / `nuw` 的 `add` / `sub` 与带 `disjoint` 的 `or` 通过无 flag 包裹算术替换（合法 poison refinement）；关闭时保持旧过滤跳过 |
+| `poison_refinement_enabled` | `bool` | `true` | 是否允许将带 `nsw` / `nuw` 的 `add` / `sub` 与带 `disjoint` 的 `or` 通过无 flag 包裹算术替换（合法 poison refinement）；关闭时跳过这些带标志指令 |
 
-每个 opcode 的 MBA 变体在内部等概率随机选择，不再暴露或读取权重配置：
+每个 opcode 的 MBA 变体在内部等概率随机选择，无权重配置：
 
 - Add：`(A^B) + 2*(A&B)` 或 `(A|B) + (A&B)`（`2*(A&B)` 实现为 `(A&B)+(A&B)`，避免为向量构造 splat 常量）
 - Sub：`(A^B) - 2*((~A)&B)` 或 `A + (-B)`（再在两个 Add MBA 变体中随机展开）
 - Xor：`(A|B) - (A&B)` 或 `(A+B) - 2*(A&B)`
 - And：`(A|B) - (A^B)` 或 `~(~A | ~B)`
 - Or：`(A&B) + (A^B)` 或 `~(~A & ~B)`
-
-
-旧 C++ 环境变量与配置字段的对应关系（仅保留 MBA 相关项）：
-
-| 旧环境变量 | 新配置字段 |
-|---|---|
-| `IS_MAX_TOTAL_INSTS` | `skip_total_insts` |
-| `IS_OBF_PROB` | `other_pct` |
-| `IS_INST_PROB` | `inst_pct` |
-| `IS_MIN_BITWIDTH` | `min_bitwidth` |
-| `IS_ADD_XORAND_W` 等 | 已移除（变体内部完全随机选择） |
-| `IS_CONST_PROB` | 已移除（纯 MBA 不做常量分裂） |
 
 ## 与 `target_func` 的配合
 
@@ -82,7 +70,7 @@ exclude = false
 - 带 `naked` 属性的函数；
 - 非整数类型（指针、浮点等）、非整数元素向量（浮点 / 指针向量）或元素位宽小于 `min_bitwidth` 的指令；
 - `simd_enabled = false` 时的所有整数向量指令；
-- `poison_refinement_enabled = false` 时带 `nsw` / `nuw` 的 `add` / `sub` 与带 `disjoint` 的 `or`（恢复旧过滤并保持原指令与标志）；
+- `poison_refinement_enabled = false` 时带 `nsw` / `nuw` 的 `add` / `sub` 与带 `disjoint` 的 `or`（保持原指令与标志）；
 - `icmp samesign` 比较（始终跳过，不受 `poison_refinement_enabled` 影响）；
 - 除 `icmp eq` / `icmp ne` 以外的比较谓词；
 - 未命中 `inst_pct` 随机抽样的候选指令；

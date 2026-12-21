@@ -1,6 +1,6 @@
 # ResolveDeclare (`rd`)
 
-将外部函数 / 全局数据导入改写为零导入的动态符号解析桩：在运行期通过 `lib-unknown` 按名称解析系统库符号，不再依赖静态导入表。支持 PHI、`ConstantExpr`、`__imp_*` 导入槽与 EH funclet。
+将外部函数 / 全局数据导入改写为零导入的动态符号解析桩：在运行期通过 `lib-unknown` 按名称解析系统库符号，不依赖静态导入表。支持 PHI、`ConstantExpr`、`__imp_*` 导入槽与 EH funclet。
 
 ## 配置
 
@@ -38,7 +38,7 @@ resolve_math_intrinsics = false
 
 ## 改写方式与失败处理
 
-- 非变参强符号函数且无 Comdat / section / 受限属性时，优先原地改写为 `define internal` 跳板，调用点无需改动；跳板直接 tail call 解析结果，不再自行判空或插入 `llvm.trap`。
+- 非变参强符号函数且无 Comdat / section / 受限属性时，优先原地改写为 `define internal` 跳板，调用点无需改动；跳板直接 tail call 解析结果。
 - 无法走跳板的目标（全局变量、变参 / 弱符号等）走指令级替换路径：在首个非 PHI 位置插入解析调用并替换引用。
 - 动态解析失败语义由解析桩按外部声明的 LLVM 语义统一决定：
   - 普通未定义 / `dllimport` 强导入（`External` / `DLLImport` / `dllimport` storage）：解析桩输出诊断（stderr）并执行目标平台 trap，绝不把空指针返回给调用方，等价于原加载期/链接期缺失符号的致命错误；跳板与指令级路径共享同一行为。

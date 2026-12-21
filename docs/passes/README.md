@@ -12,8 +12,8 @@ Albedollvm 当前提供以下 LLVM 树外 Pass，均通过 `-C passes=<短名或
 | `ControlFlowEntanglement` | `cfe` | `[control_flow_entanglement]` | 是（规则键 `control_flow_entanglement`；日志 `PASS_NAME = "ControlFlowEntanglement"`） | [control_flow_entanglement.md](control_flow_entanglement.md) |
 | `ControlFlowFlattening` | `cff` | `[control_flow_flattening]` | 是（规则键 `control_flow_flattening`；日志 `PASS_NAME = "ControlFlowFlattening"`） | [control_flow_flattening.md](control_flow_flattening.md) |
 | `AntiDisassembly` | `ad` | `[anti_disassembly]` | 是（规则键 `anti_disassembly`；日志 `PASS_NAME = "AntiDisassembly"`） | [anti_disassembly.md](anti_disassembly.md) |
-| `AffineEncoding` | `ae` | `[affine_encoding]` | 是（规则键 `affine_encoding`；日志 `PASS_NAME = "AffineEncoding"`） | [affine_encoding.md](affine_encoding.md) |
 | `MixedBooleanArithmetic` | `mba` | `[mixed_boolean_arithmetic]` | 是（规则键 `mixed_boolean_arithmetic`；日志 `PASS_NAME = "MixedBooleanArithmetic"`） | [mixed_boolean_arithmetic.md](mixed_boolean_arithmetic.md) |
+| `AffineEncoding` | `ae` | `[affine_encoding]` | 是（规则键 `affine_encoding`；日志 `PASS_NAME = "AffineEncoding"`） | [affine_encoding.md](affine_encoding.md) |
 
 命名约定：各 Pass 的 `ModulePass::name()` 与日志标签统一使用 PascalCase，配置段、`target_func` 规则键与 `-C passes` 长名统一使用 snake_case；短名（如 `rd`、`bbs`、`cfe`、`cff`、`ad`、`mba`、`ae`）保留为 CLI 别名。
 

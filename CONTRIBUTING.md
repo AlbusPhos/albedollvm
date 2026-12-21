@@ -6,7 +6,7 @@
 - 变更记录与破坏性标注：[CHANGELOG.md](CHANGELOG.md)
 - 符号白名单资产：[assets/symbols/README.md](assets/symbols/README.md)
 
-项目处于 `0.x` 实验阶段：次版本可包含破坏性改动，但必须在 CHANGELOG 中标注 **BREAKING**。许可证为 MPL-2.0。
+项目处于 `0.x` 实验阶段：次版本可包含破坏性改动，但必须相对最近已发布版本在 CHANGELOG 中标注 **BREAKING**（未发布新功能的内部迭代不在此列，见 §2.1 发布基线原则）。许可证为 MPL-2.0。
 
 ## 1. 环境与本地验证
 
@@ -61,12 +61,15 @@ LLVM 主版本通过互斥 Cargo 特性选择（必须且只能启用一个）�
 | 变更类型 | 必须同步的文件 |
 |---|---|
 | 新增 / 删除 Pass | 上表落点 + `src/lib.rs`、`docs/passes/`、`docs/passes/README.md`、`README.md`、`ollvm.toml`、`CHANGELOG.md` |
-| 新增 / 改名 / 删除配置字段 | `ollvm.toml`、`docs/configuration.md`、`docs/passes/<pass>.md`、`CHANGELOG.md`（破坏性标 **BREAKING**） |
+| 新增 / 改名 / 删除配置字段 | `ollvm.toml`、`docs/configuration.md`、`docs/passes/<pass>.md`、`CHANGELOG.md`（仅相对最近已发布版本的破坏性改动标 **BREAKING**） |
 | 新增 / 删除测试文件 | `Cargo.toml` 的 `[[test]]`；涉及目录结构时同步 `docs/architecture.md` / `docs/testing.md` |
-| 用户可见变换行为调整 | `CHANGELOG.md` `[Unreleased]`（按 `Added` / `Changed` / `Fixed` / `Security` 分类），并更新对应 `docs/passes/<pass>.md` |
+| 用户可见变换行为调整 | `CHANGELOG.md` `[Unreleased]`（按 `Added` / `Changed` / `Fixed` / `Security` 分类；仅相对最近已发布版本的破坏性改动标 **BREAKING**），并更新对应 `docs/passes/<pass>.md` |
 | 符号白名单抓取流程调整 | `assets/symbols/README.md`、`docs/passes/resolve_declare.md`、`CHANGELOG.md` |
 
-> **CHANGELOG 原则**：所有用户可见的功能增删、配置改动与 Bug 修复必须写入 `[Unreleased]`；纯内部代码整理、CI 脚本或格式化调整可省略。
+> **发布基线原则（CHANGELOG 与用户向文档）**：所有对外契约判定均以**最近一次已发布版本（git tag，含预发布 tag）**为基线，而非 `[Unreleased]` 期间的任意单次提交。
+>
+> - **CHANGELOG 整合与 `BREAKING`**：所有用户可见的功能增删、配置改动与 Bug 修复必须写入 `[Unreleased]`（纯内部代码整理、CI 脚本或格式化调整可省略）。同一未发布周期内对**尚未随任一 tag 发布过的新功能 / 新配置 / 新 Pass** 的多次调整、改名或破坏性改写，必须在发版前合并收敛为最终对外态，**不按提交粒度堆叠**，也**不标注 BREAKING**。仅当改动破坏了**已发布版本**中的配置、CLI、行为或公开接口时才标 **BREAKING**。若当前周期已发布 `alpha` / `beta` / `rc` 预发布 tag，针对下一个预发布版的说明可相对上一预发布版标注 **BREAKING**；但发布正式版时，其版本节仍须相对上一正式版重新整合，预发布期间首次加入的功能按最终态归入 `Added`，不标 **BREAKING**。
+> - **用户向文档禁写“幽灵说明”**：`docs/`、`README.md` 与 `ollvm.toml` 示例及注释只描述当前最终态，以及面向**已发布版本升级者**的必要迁移信息（须能在对应已发布 tag 中找到旧行为）。严禁写入未发布中间态的历史痕迹（如“原字段名为 `foo`”“此前提交曾使用 `bar` 语义”“已移除旧选项（仅存在于未发布提交）”等迁移说明、废弃提示或变更流水账），避免误导用户以为存在历史兼容负担。
 
 各 Pass 的 `ModulePass::name()` 与日志标签统一使用 PascalCase（如 `ResolveDeclare`、`BasicBlockSplit`）；配置段、`-C passes` 长名与 `target_func` 规则中 `passes` 表的键统一使用 snake_case（如 `resolve_declare`、`basic_block_split`），并与日志展示名解耦。TOML 键名 `passes`（别名 `pass`）的值为 Pass 名到专有配置表的映射，如 `passes = { resolve_declare = { level = 3 } }`，空表或省略表示全部 Pass 通配。新接入 Pass 的规则键须为 snake_case，并须在 `PassRule` 枚举中注册对应专有配置结构，避免未知名被静默接受。
 
@@ -137,7 +140,7 @@ path = "tests/passes/slice_obfuscation/test_cargo_e2e.rs"
 - 参数校验与归一统一放在 `finalize(&mut self)`：**只 `pwarn!` 并就地修正**（截断或回退默认值），禁止 panic；当 `enabled == false` 时应提前返回。凡实现 `finalize()` 的配置模块，必须在 `OllvmConfig::load()` 的初始化链中显式调用。
 - 接入 `target_func` 规则引擎时：`exclude = true` 的排除规则优先于启用规则；未命中任何规则时返回 `Abstain`，交由 Pass 自身的 `other_pct` 概率参数决定；`scope` 支持 `any`（默认）/ `import` / `definition`；Pass 专有规则配置通过 `PassRule` 枚举包装并在 `TargetFuncConfig::finalize()` 中校验（例如 `resolve_declare.level` 有效范围 `0..=3`，越界值截断为 `3`）。
 - 概率类字段统一使用 `u8` 百分比并在 `finalize()` 中截断至 `100`；预算类字段需明确上限与作用域语义（单函数 / 单基本块 / 单控制流边）。
-- 删除或重命名配置字段属于破坏性变更：`0.x` 阶段不保留废弃兼容层，但必须在 `CHANGELOG.md` 中显式标注 **BREAKING**。临时调试用环境变量开关不得作为正式配置接口，合并前必须清理或收敛为 `ollvm.toml` 中的正式配置项。
+- 删除或重命名**已发布版本中存在**的配置字段属于破坏性变更：`0.x` 阶段不保留废弃兼容层，但必须相对最近已发布版本在 `CHANGELOG.md` 中显式标注 **BREAKING**。若字段仅在当前 `[Unreleased]` 周期内新增且尚未随任一 tag 发布，直接就地修改并同步更新 `ollvm.toml`、文档与 `[Unreleased]` 条目为最终态，不标 **BREAKING**，也不在用户向文档中保留原名或迁移说明（见 §2.1 发布基线原则）。临时调试用环境变量开关不得作为正式配置接口，合并前必须清理或收敛为 `ollvm.toml` 中的正式配置项。
 
 ### 4.2 文件头、格式化与静态检查
 
@@ -167,12 +170,12 @@ path = "tests/passes/slice_obfuscation/test_cargo_e2e.rs"
 |---|---|---|
 | 1 能实现 | 先编写 `demo_llvm_ir` 与 `demo_cargo` 锚定预期输入输出，再实现 Pass；完成 §2.1 全部落点与同步项；交付至少一个 `test_ir_<scenario>` + `test_cargo_e2e`（推荐同时提供 `test_ir_disabled`）；配置仅暴露跑通核心路径所需的最小字段；CHANGELOG 只客观描述已实现效果，不承诺对抗强度或全语法覆盖 | 新增测试目标全绿；`fmt` 与 `clippy -D warnings` 零警告 |
 | 2 稳定 | 交付 `test_cargo_stress`（`poj_cargo` 在 `gate` profile 下全部通过）；补齐边界 IR 用例（空/仅声明函数、复杂 PHI、`ConstantExpr`、共享常量、Comdat、WinEH funclet、变参、超大函数、`invoke`/`landingpad`、`musttail` 等）；至少在当前与另一 LLVM 主版本各跑一次全量测试，三特性 `check`/`clippy` 零警告且 `doc -D warnings` 通过；跳过形态写注释与文档；每个 Bug 修复配最小回归测试 | CI 全矩阵通过；无无理由 `#[allow]`、无遗留临时调试开关 |
-| 3 扩展 | 每轮只扩展一个正交维度（`level`、`other_pct`、预算上限、平台/符号覆盖、LLVM 主版本）；配置项变更同步默认值、`finalize()`、`ollvm.toml`、`docs/configuration.md`、`docs/passes/<pass>.md` 与 CHANGELOG（破坏性标 **BREAKING**）；符号扩展须写明数据源并通过 `cargo xtask symbols check`；LLVM 版本扩展须同步 Cargo 特性、`LLVM_SYS_*_PREFIX`、CI 矩阵与 `tests/common/toolchain.rs`；每轮完整重跑阶段 2 全部压测与边界用例，不得降低既有断言强度 | 阶段 2 全量回归通过 + 文档同步 |
+| 3 扩展 | 每轮只扩展一个正交维度（`level`、`other_pct`、预算上限、平台/符号覆盖、LLVM 主版本）；配置项变更同步默认值、`finalize()`、`ollvm.toml`、`docs/configuration.md`、`docs/passes/<pass>.md` 与 CHANGELOG（仅相对最近已发布版本的破坏性改动标 **BREAKING**，见 §2.1 发布基线原则）；符号扩展须写明数据源并通过 `cargo xtask symbols check`；LLVM 版本扩展须同步 Cargo 特性、`LLVM_SYS_*_PREFIX`、CI 矩阵与 `tests/common/toolchain.rs`；每轮完整重跑阶段 2 全部压测与边界用例，不得降低既有断言强度 | 阶段 2 全量回归通过 + 文档同步 |
 
-**Commit Message**：英文 Conventional Commits，坚持单一主题（不要将全局格式化、CI 调整与功能开发混杂）；破坏性配置或接口变更在 type/scope 后加 `!`（或附 `BREAKING CHANGE:` footer），并与 `CHANGELOG.md` 保持一致：
+**Commit Message**：英文 Conventional Commits，坚持单一主题（不要将全局格式化、CI 调整与功能开发混杂）；破坏性配置或接口变更（**仅限破坏已发布版本中的既有契约**）在 type/scope 后加 `!`（或附 `BREAKING CHANGE:` footer），并与 `CHANGELOG.md` 保持一致。调整 `[Unreleased]` 期间尚未随任一 tag 发布过的新功能 / 新配置时**不要**加 `!` 或 `BREAKING CHANGE:`，直接使用 `feat(...)` / `refactor(...)` / `fix(...)`：
 
 ```text
-feat: add BasicBlockSplit pass with opaque-predicate guarded edges
+feat: add ControlFlowEntanglement pass with opaque-predicate guarded edges
 feat(conf)!: rename slice_obfuscation legacy threshold field
 ```
 
@@ -180,7 +183,7 @@ feat(conf)!: rename slice_obfuscation legacy threshold field
 1. 改动动机与影响范围（涉及哪些 Pass、配置段、共享 `ir_utils` 或符号资产）；
 2. 本地验证层级、实际执行命令与 LLVM 版本；
 3. 三层测试覆盖情况（IR 级 / Cargo e2e / 压测，未覆盖层说明原因）；
-4. 文档与配置同步情况（`ollvm.toml`、`README.md`、`CHANGELOG.md`）及 **BREAKING** 声明与迁移说明。
+4. 文档与配置同步情况（`ollvm.toml`、`README.md`、`CHANGELOG.md`）及 **BREAKING** 声明与迁移说明（如适用；仅相对最近已发布版本）。
 
 **合并前自查**：
 - [ ] 新 Pass 四个落点 + `lib.rs` 长短名 + 示例配置 + README + CHANGELOG 齐全
@@ -188,7 +191,14 @@ feat(conf)!: rename slice_obfuscation legacy threshold field
 - [ ] `fmt` / `clippy -D warnings` / `doc -D warnings` 零警告；无无理由 `#[allow]`、无遗留临时调试环境变量开关
 - [ ] 新增 `unsafe` 有安全前提注释；影响 IR 布局的遍历不依赖 `HashMap` 随机顺序；Pass 正确返回 `PreservedAnalyses`
 - [ ] 关键日志文案与统计口径同测试断言一致；测试夹具与示例配置只用假密钥与虚拟路径
-- [ ] 用户可见变更已写入 CHANGELOG；破坏性变更标 **BREAKING**
+- [ ] 用户可见变更已写入 CHANGELOG；**BREAKING** 与 `!` 仅用于相对最近已发布版本的破坏性变更，未发布新功能的多次迭代已收敛为最终态
+- [ ] `docs/`、`README.md` 与 `ollvm.toml` 只描述当前最终态，未遗留未发布中间态的“旧名 / 曾行为 / 迁移提示”等幽灵说明
+
+**发版前收口**（打 tag 前执行）：
+- [ ] 通读 `[Unreleased]`，合并同一新功能 / 新配置 / 新 Pass 的中间条目，删除只属于未发布实现的调试或修复记录，按最终对外态重写
+- [ ] 逐条核对 **BREAKING**：仅保留相对目标基线（正式版相对上一正式版；预发布版相对上一预发布版）真正破坏既有契约的变更
+- [ ] 检查 `docs/`、`README.md` 与 `ollvm.toml` 无未发布中间态幽灵说明
+- [ ] 将 `[Unreleased]` 移至新版本节（更新日期与版本号），保持空的 `[Unreleased]` 供后续开发
 
 ## 6. 符号资产、Issue 与安全边界
 

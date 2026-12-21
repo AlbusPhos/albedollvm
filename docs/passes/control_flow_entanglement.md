@@ -39,9 +39,7 @@ real_block_pct = 60
 | `pred_level` | `"fast"` / `"medium"` / `"heavy"` / `"mixed"` | `"fast"` | 不透明谓词强度层级；`mixed` 按 `fast:medium:heavy = 4:2:1` 加权随机选择 |
 | `real_block_pct` | `u8` | `60` | 每条受守卫边的假分支目标使用同函数原始真实基本块的概率（`0..=100`，越界截断）。命中且存在满足 SSA/EH 约束的候选真实块时直接连到该真实块且不生成垃圾块；允许目标块含 PHI（补 `undef` incoming）；未命中或无候选时回退生成克隆垃圾块 |
 
-`max_added_blocks` 与 `max_entangled_edges` 已移除：新增块数与单函数纠缠边数均不设上限，所有命中的候选边都会被改写（受函数 `skip_total_blocks` 与顶层选择规则约束）。
-
-
+新增块数与单函数纠缠边数均不设上限：所有命中的候选边都会被改写（受函数 `skip_total_blocks` 与顶层选择规则约束）。
 
 ## 门控语义
 
@@ -95,7 +93,7 @@ pred_level = "heavy"
 可覆盖字段：`skip_total_blocks`、`uncond_pct`、`pred_level`、`real_block_pct`、`cond_br_pct`、`switch_pct`、`invoke_pct`、`twin_pct`。未设置的字段以及空表 `control_flow_entanglement = {}` 都继承全局 `[control_flow_entanglement]` 配置；`enabled` 与 `other_pct` 仅属于全局配置，不能在规则内覆盖。
 - 只有第一条命中的启用规则生效；规则级配置只作用于该规则匹配到的函数，不会合并多条规则。
 - 只有存在需要不透明谓词的站点时才会编译并链接谓词桩；纯语义双胞胎站点无需谓词桩。谓词桩由 `rs2ir` 在 Pass 运行期编译，需要匹配的 Rust 工具链（触发 `-Z build-std` 回退时还需 `rust-src`）。生成 / 链接失败会记录错误并放弃本次改写。
-- 候选边按随机顺序处理，所有被概率选中的站点都会被改写，不再受新增块或边数预算截断。
+- 候选边按随机顺序处理，所有被概率选中的站点都会被改写，不设新增块或边数预算上限。
 - 与 `bbs` 常成对使用：仅显式列出 `basic_block_split` 的规则会把函数“指定给其他 Pass”，导致 `cfe` 跳过该函数；请在规则中同时列出两个 Pass 键或使用通配规则。
 
 ## 条件分支 / switch / invoke 的 trampoline 改写
@@ -119,7 +117,7 @@ pred_level = "heavy"
 
 - 守卫谓词按 `t_*` / `f_*` 计算族与 `n` 翻转参数分成恒真、恒假两类（每个强度层级均同时具备两类候选）。每条守卫边先 50/50 随机选择极性，再在该极性候选内随机抽取谓词：恒真谓词生成 `br cond, real_next, bogus`（cond 恒 true），恒假谓词生成 `br cond, bogus, real_next`（cond 恒 false），假目标始终位于谓词实际取值之外且在运行期不可达。
 - 垃圾块克隆池允许：整数/浮点运算与比较转换、`load` / `store` / `atomicrmw` / `cmpxchg` / `fence` 等内存副作用指令，以及直接非 intrinsic 调用（跳过内联汇编、operand bundle 与 `naked` / `returns_twice` / `noreturn` 目标；允许克隆直接调用时清除其 tail / musttail 标记；宿主函数含 token 指令时跳过调用克隆）。
-- 每个改写函数使用独立随机命名的内部 state 全局量（`v*`）与按需创建的私有 scratch 缓冲区（`w*`，4096 字节、64 字节对齐），不再共享单一模块级全局量；克隆操作数全部重新合成，整数从局部值或随机常量选取，浮点使用有限常量，聚合/向量使用零初始化；除/取模使用非零正除数，移位量限制在位宽内，浮点转整数使用安全输入，避免在垃圾块中产生 UB/poison。
+- 每个改写函数使用独立随机命名的内部 state 全局量（`v*`）与按需创建的私有 scratch 缓冲区（`w*`，4096 字节、64 字节对齐）；克隆操作数全部重新合成，整数从局部值或随机常量选取，浮点使用有限常量，聚合/向量使用零初始化；除/取模使用非零正除数，移位量限制在位宽内，浮点转整数使用安全输入，避免在垃圾块中产生 UB/poison。
 - 克隆指令会清除 `nsw` / `nuw` / `exact` / `disjoint` / `samesign` / `nneg` / fast-math 等可能被任意操作数违反的标志，并剥离指令 metadata 与调试位置。
 - 目标块含 PHI 时，克隆假块/真实块假边作为新前驱会为 PHI 按后继边数补入对应 incoming（`undef`，运行期不会抵达该路径），确保 IR 合法。
 - 假块簇（内部 rich 档位）默认生成带多出口的随机子图：中间假块总是保留通往下一假块的路径，并以一定概率附带指向真实后继的出口；末尾假块至少包含真实后继与第二个不同目标（额外真实块、guard 源块回边或指向首假块的局部假环），绝不生成双目标相同或所有 case 指向同一目标的退化终结符。

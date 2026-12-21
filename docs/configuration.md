@@ -45,14 +45,14 @@ talc_heap_size = 4194304            # 4096..=1 GiB，别名 heap_size
 | `toolchain` | `"stable"` | 合法形式：`stable`、`beta`、`nightly`（三者均可带 `-YYYY-MM-DD` 日期后缀）或版本号 `X.Y[.Z]`；可带前导 `+`；无效值告警并回退 `stable` |
 | `target` | 无 | 可选目标三元组（2~4 段）；空值视为未设置 |
 | `target_dir` | 临时目录下 `albedollvm/target_YYYY_MM_DD` | 必须是 POSIX / Windows 盘符 / UNC 绝对路径，不能包含 `.` / `..` 段；别名 `build_dir` |
-| `allocator` | `"talc"` | `"talc"` / `"libc"` / `"std"`；用于运行期桩的临时 no_std 工程 |
+| `allocator` | `"talc"` | `"talc"` / `"libc"` / `"std"`；用于运行期桩生成的临时工程（`talc` / `libc` 为 no_std 工程） |
 | `talc_heap_size` | `4194304`（4 MiB） | `talc` 静态堆大小，合法范围 `4096` ~ `1073741824` 字节；别名 `heap_size` |
 
 `target_dir` 下的 `target_cache` 会被复用于 rs2ir 生成的临时工程；分配器变化会切换 `Cargo.lock` 缓存标签（`Cargo.lock.<allocator>.cache`），`mem_builtins` 缓存按工具链 + 目标隔离，其余临时工程共享同一 target 缓存目录（由 Cargo 自身指纹处理工具链变化）。
 
 ### `[[target_func.rules]]`
 
-用于显式选择或排除函数 / 符号；`passes` 现在是以 Pass 名为键的表，值为对应 Pass 的专有覆盖配置。未设置 `passes` 或 `passes = {}` 表示全部 Pass 通配。
+用于显式选择或排除函数 / 符号；`passes` 是以 Pass 名为键的表，值为对应 Pass 的专有覆盖配置。未设置 `passes` 或 `passes = {}` 表示全部 Pass 通配。
 
 ```toml
 [[target_func.rules]]
@@ -75,7 +75,7 @@ path = ["lib_unknown", "core"]
 # 省略 passes 或 passes = {} 表示全部 Pass 通配
 ```
 
-> **BREAKING**：旧的 `passes = ["resolve_declare"]` / `pass = "resolve_declare"` 字符串或数组语法以及顶层 `level` 字段已移除，必须迁移为上述 map 语法。
+> **BREAKING（相对已发布版本）**：旧的 `passes = ["resolve_declare"]` / `pass = "resolve_declare"` 字符串或数组语法以及顶层 `level` 字段已移除，必须迁移为上述 map 语法。
 
 #### `passes` 子表写法与规则归属
 
@@ -111,7 +111,7 @@ pred_level = "mixed"
 | `exclude` | `bool` | `false` | 排除规则；命中后优先于启用规则 |
 | `scope` | 字符串 | `"any"` | `any` / `import`（别名 `imports`、`external`）/ `definition`（别名 `declaration`、`def`、`defined`） |
 
-`passes` 的键统一使用 snake_case（不再接受 `BasicBlockSplit` 等旧写法），与 `ModulePass::name()` / 日志展示用的 PascalCase `PASS_NAME` 解耦（例如规则键 `resolve_declare` 对应日志标签 `ResolveDeclare`，`basic_block_split` 对应 `BasicBlockSplit`，`control_flow_entanglement` 对应 `ControlFlowEntanglement`，`anti_disassembly` 对应 `AntiDisassembly`）；当前仅支持以下键：
+`passes` 的键统一使用 snake_case（已发布版本中的 `BasicBlockSplit` 等 PascalCase 写法不再接受），与 `ModulePass::name()` / 日志展示用的 PascalCase `PASS_NAME` 解耦（例如规则键 `resolve_declare` 对应日志标签 `ResolveDeclare`，`basic_block_split` 对应 `BasicBlockSplit`，`control_flow_entanglement` 对应 `ControlFlowEntanglement`，`anti_disassembly` 对应 `AntiDisassembly`）；当前仅支持以下键：
 
 | Pass 键 | 专有覆盖字段 |
 |---|---|
@@ -146,7 +146,7 @@ pred_level = "mixed"
 
 `[basic_block_split]` 的 `enabled` 与 `other_pct` 是 Pass 级/未命中规则时的全局字段，不能写入 `basic_block_split` 规则表；`[control_flow_entanglement]`、`[control_flow_flattening]`、`[anti_disassembly]`、`[mixed_boolean_arithmetic]` 与 `[affine_encoding]` 的 `enabled`、`other_pct` 同样不能写入各自规则表。
 
-> 拆分后 `bbs` 与 `cfe` 是两个独立 Pass：`passes = { basic_block_split = {...} }` 只把函数显式分配给 `bbs`，会让 `cfe` 认为函数已被指定给其他 Pass 而跳过；需要同时生效时请在同一规则中同时列出两个键（或使用空 `passes` 通配规则）。推荐 `-C passes=bbs,cfe`。
+> `bbs` 与 `cfe` 是两个独立 Pass：`passes = { basic_block_split = {...} }` 只把函数显式分配给 `bbs`，会让 `cfe` 认为函数已被指定给其他 Pass 而跳过；需要同时生效时请在同一规则中同时列出两个键（或使用空 `passes` 通配规则）。推荐 `-C passes=bbs,cfe`。
 
 匹配与决策语义：
 
