@@ -11,10 +11,10 @@
 ```toml
 [mixed_boolean_arithmetic]
 enabled = true
-other_pct = 32
+other_pct = 55
 skip_total_insts = 20000
 max_replaced_insts = 4096
-inst_pct = 60
+inst_pct = 80
 min_bitwidth = 8
 simd_enabled = true
 poison_refinement_enabled = true
@@ -23,10 +23,10 @@ poison_refinement_enabled = true
 | 字段 | 类型 | 默认值 | 说明 |
 |---|---|---:|---|
 | `enabled` | `bool` | `true` | 关闭时输出跳过日志并返回 |
-| `other_pct` | `u8` | `32` | 未命中 `target_func` 规则的函数参与替换的概率（`0..=100`，越界截断） |
+| `other_pct` | `u8` | `55` | 未命中 `target_func` 规则的函数参与替换的概率（`0..=100`，越界截断） |
 | `skip_total_insts` | `usize` | `20000` | 函数原始指令总数超过该值时整函数跳过（安全阀）；`0` 表示跳过所有非空函数 |
 | `max_replaced_insts` | `usize` | `4096` | 单函数最多成功替换的原始候选指令数（安全阀）；达到后剩余候选不再替换；`0` 修正为 `1` |
-| `inst_pct` | `u8` | `60` | 候选二元/比较指令被替换的概率（`0..=100`，越界截断）；一条向量指令按 1 个候选抽样，不按 lane 拆分 |
+| `inst_pct` | `u8` | `80` | 候选二元/比较指令被替换的概率（`0..=100`，越界截断）；一条向量指令按 1 个候选抽样，不按 lane 拆分 |
 | `min_bitwidth` | `usize` | `8` | 参与替换的最小整数位宽；下限 `2`；向量按元素位宽判断 |
 | `simd_enabled` | `bool` | `true` | 是否启用整数向量（SIMD）指令的 MBA 替换；关闭时仅处理标量整数 |
 | `poison_refinement_enabled` | `bool` | `true` | 是否允许将带 `nsw` / `nuw` 的 `add` / `sub` 与带 `disjoint` 的 `or` 通过无 flag 包裹算术替换（合法 poison refinement）；关闭时跳过这些带标志指令 |

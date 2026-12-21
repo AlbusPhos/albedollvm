@@ -80,7 +80,7 @@ impl Default for SliceObfuscationConfig {
         Self {
             enabled: true,
             stack_budget: DEFAULT_STACK_BUDGET,
-            other_pct: 0,
+            other_pct: 20,
             other_level: default_level(),
             rules: Vec::new(),
         }
@@ -730,6 +730,8 @@ mod tests {
     #[test]
     fn test_multi_width_single_width_per_rule() {
         let toml_str = r#"
+            other_pct = 0
+
             [[rules]]
             name = "Win32WideDll"
             width = 16

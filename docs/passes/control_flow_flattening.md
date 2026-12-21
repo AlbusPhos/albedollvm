@@ -11,7 +11,7 @@ other_pct = 65
 skip_total_blocks = 4096
 max_native_switch_cases = 2048
 max_fix_stack_iters = 1024
-decoy_cases_pct = 10
+decoy_cases_pct = 25
 dispatch = "xoshiro"
 ```
 
@@ -22,7 +22,7 @@ dispatch = "xoshiro"
 | `skip_total_blocks` | `usize` | `4096` | 函数原始基本块数超过该值时整函数跳过（安全阀）；`0` 表示跳过所有非空函数 |
 | `max_native_switch_cases` | `usize` | `2048` | 原生 switch 的 case 数超过该值时整函数跳过；`0` 表示不允许含 switch 的函数 |
 | `max_fix_stack_iters` | `usize` | `1024` | SSA 降级（PHI/跨块值降为栈槽）最大迭代次数；`0` 修正为 `1` |
-| `decoy_cases_pct` | `u8` | `10` | 诱饵 case 数量占函数原始基本块数的百分比（`0..=100`，越界截断）；诱饵数 `= ceil(blocks * decoy_cases_pct / 100)`，`0` 表示不生成诱饵 |
+| `decoy_cases_pct` | `u8` | `25` | 诱饵 case 数量占函数原始基本块数的百分比（`0..=100`，越界截断）；诱饵数 `= ceil(blocks * decoy_cases_pct / 100)`，`0` 表示不生成诱饵 |
 | `dispatch` | `"splitmix64"` / `"xoshiro"` / `"cwg"` | `"xoshiro"` | 直接指定使用的 PRNG 调度器：`SplitMix64` / `Xoshiro256PlusPlus` / `Cwg64` |
 
 

@@ -79,8 +79,8 @@ impl Default for BasicBlockSplitConfig {
         Self {
             enabled: true,
             other_pct: 65,
-            max_added_blocks: 60,
-            split_pct: 45,
+            max_added_blocks: 96,
+            split_pct: 75,
             skip_total_blocks: 4096,
         }
     }

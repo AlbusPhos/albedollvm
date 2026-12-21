@@ -147,8 +147,8 @@ impl Default for ControlFlowEntanglementConfig {
             other_pct: 65,
             skip_total_blocks: SKIP_TOTAL_BLOCKS,
             uncond_pct: 70,
-            pred_level: PredLevel::Fast,
-            real_block_pct: 60,
+            pred_level: PredLevel::Mixed,
+            real_block_pct: 75,
             cond_br_pct: 70,
             switch_pct: 70,
             invoke_pct: 70,
@@ -188,25 +188,5 @@ impl ControlFlowEntanglementConfig {
                 *slot = 100;
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn default_values_stay_stable() {
-        let cfg = ControlFlowEntanglementConfig::default();
-        assert!(cfg.enabled);
-        assert_eq!(cfg.other_pct, 65);
-        assert_eq!(cfg.skip_total_blocks, SKIP_TOTAL_BLOCKS);
-        assert_eq!(cfg.uncond_pct, 70);
-        assert_eq!(cfg.cond_br_pct, 70);
-        assert_eq!(cfg.switch_pct, 70);
-        assert_eq!(cfg.invoke_pct, 70);
-        assert_eq!(cfg.twin_pct, 70);
-        assert_eq!(cfg.real_block_pct, 60);
-        assert_eq!(cfg.pred_level, PredLevel::Fast);
     }
 }

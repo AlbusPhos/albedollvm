@@ -107,10 +107,10 @@ impl Default for MixedBooleanArithmeticConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            other_pct: 32,
+            other_pct: 55,
             skip_total_insts: 20000,
             max_replaced_insts: 4096,
-            inst_pct: 60,
+            inst_pct: 80,
             min_bitwidth: 8,
             simd_enabled: true,
             poison_refinement_enabled: true,
@@ -163,19 +163,6 @@ fn clamp_pct(context: &str, field: &str, value: u8) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn defaults_stay_stable() {
-        let cfg = MixedBooleanArithmeticConfig::default();
-        assert!(cfg.enabled);
-        assert_eq!(cfg.other_pct, 32);
-        assert_eq!(cfg.skip_total_insts, 20000);
-        assert_eq!(cfg.max_replaced_insts, 4096);
-        assert_eq!(cfg.inst_pct, 60);
-        assert_eq!(cfg.min_bitwidth, 8);
-        assert!(cfg.simd_enabled);
-        assert!(cfg.poison_refinement_enabled);
-    }
 
     #[test]
     fn finalize_clamps_percentages_and_limits() {

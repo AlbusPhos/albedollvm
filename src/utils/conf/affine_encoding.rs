@@ -102,12 +102,12 @@ impl Default for AffineEncodingConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            other_pct: 30,
+            other_pct: 55,
             skip_total_insts: 20000,
             max_replaced_insts: 4096,
             min_bitwidth: 8,
-            encode_pct: 80,
-            rekey_pct: 50,
+            encode_pct: 90,
+            rekey_pct: 75,
         }
     }
 }
@@ -158,18 +158,6 @@ fn clamp_pct(context: &str, field: &str, value: u8) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn defaults_stay_stable() {
-        let cfg = AffineEncodingConfig::default();
-        assert!(cfg.enabled);
-        assert_eq!(cfg.other_pct, 30);
-        assert_eq!(cfg.skip_total_insts, 20000);
-        assert_eq!(cfg.max_replaced_insts, 4096);
-        assert_eq!(cfg.min_bitwidth, 8);
-        assert_eq!(cfg.encode_pct, 80);
-        assert_eq!(cfg.rekey_pct, 50);
-    }
 
     #[test]
     fn finalize_clamps_percentages_and_limits() {

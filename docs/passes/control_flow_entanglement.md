@@ -22,8 +22,8 @@ cond_br_pct = 70
 switch_pct = 70
 invoke_pct = 70
 twin_pct = 70
-pred_level = "fast"
-real_block_pct = 60
+pred_level = "mixed"
+real_block_pct = 75
 ```
 
 | 字段 | 类型 | 默认值 | 说明 |
@@ -36,8 +36,8 @@ real_block_pct = 60
 | `switch_pct` | `u8` | `70` | `switch` 参与目标 trampoline 纠缠的概率；仅改写出现次数为 1 的唯一后继目标，重复 case 目标保持直连（`0..=100`，越界截断） |
 | `invoke_pct` | `u8` | `70` | `invoke` 正常后继边参与 trampoline 纠缠的概率；unwind 边与 `landingpad` 不变（`0..=100`，越界截断） |
 | `twin_pct` | `u8` | `70` | 无条件边改写为运行期可变的“语义双胞胎”分支的概率；两条路径最终都到达真实后继，其中一条经过纯计算 twin 块（`0..=100`，越界截断）。命中时优先按 twin 处理，否则再按 `uncond_pct` 决定是否走普通谓词守卫 |
-| `pred_level` | `"fast"` / `"medium"` / `"heavy"` / `"mixed"` | `"fast"` | 不透明谓词强度层级；`mixed` 按 `fast:medium:heavy = 4:2:1` 加权随机选择 |
-| `real_block_pct` | `u8` | `60` | 每条受守卫边的假分支目标使用同函数原始真实基本块的概率（`0..=100`，越界截断）。命中且存在满足 SSA/EH 约束的候选真实块时直接连到该真实块且不生成垃圾块；允许目标块含 PHI（补 `undef` incoming）；未命中或无候选时回退生成克隆垃圾块 |
+| `pred_level` | `"fast"` / `"medium"` / `"heavy"` / `"mixed"` | `"mixed"` | 不透明谓词强度层级；`mixed` 按 `fast:medium:heavy = 4:2:1` 加权随机选择 |
+| `real_block_pct` | `u8` | `75` | 每条受守卫边的假分支目标使用同函数原始真实基本块的概率（`0..=100`，越界截断）。命中且存在满足 SSA/EH 约束的候选真实块时直接连到该真实块且不生成垃圾块；允许目标块含 PHI（补 `undef` incoming）；未命中或无候选时回退生成克隆垃圾块 |
 
 新增块数与单函数纠缠边数均不设上限：所有命中的候选边都会被改写（受函数 `skip_total_blocks` 与顶层选择规则约束）。
 
@@ -129,7 +129,7 @@ pred_level = "heavy"
 
 ## 限制与注意
 
-- 新增块数与纠缠边数均无上限，默认五个边类型概率均为 `70`、`real_block_pct = 60`，启用后代码体积与编译开销会明显上升；需要控制规模时可降低各概率或通过 `target_func` / `skip_total_blocks` 限制作用范围。
+- 新增块数与纠缠边数均无上限，默认五个边类型概率均为 `70`、`real_block_pct = 75`，启用后代码体积与编译开销会明显上升；需要控制规模时可降低各概率或通过 `target_func` / `skip_total_blocks` 限制作用范围。
 - 谓词桩由 `rs2ir` 在首次需要改写时编译并缓存；生成/链接失败会记录错误、放弃本次改写并保守返回 `PreservedAnalyses::None`。
 - 垃圾块的副作用内容依赖“谓词恒真/恒假与分支标签顺序严格对应”这一不变量避免在运行期执行；修改谓词桩极性、极性选择或分支标签顺序时必须同步更新守卫方向断言测试与副作用回归测试。
 - 改写涉及函数控制流图时必须返回 `PreservedAnalyses::None`；实现位于 `src/passes/control_flow_entanglement.rs` 与 `src/utils/ir_utils/entangle.rs`，测试见 `tests/passes/control_flow_entanglement/`。

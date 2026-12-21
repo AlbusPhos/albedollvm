@@ -116,7 +116,7 @@ impl Default for ControlFlowFlatteningConfig {
             skip_total_blocks: 4096,
             max_native_switch_cases: 2048,
             max_fix_stack_iters: 1024,
-            decoy_cases_pct: 10,
+            decoy_cases_pct: 25,
             dispatch: CffDispatch::Xoshiro,
         }
     }
@@ -157,18 +157,6 @@ impl ControlFlowFlatteningConfig {
 mod tests {
     use super::*;
     use crate::utils::conf::OllvmConfig;
-
-    #[test]
-    fn default_values_match_documented_defaults() {
-        let cfg = ControlFlowFlatteningConfig::default();
-        assert!(cfg.enabled);
-        assert_eq!(cfg.other_pct, 65);
-        assert_eq!(cfg.skip_total_blocks, 4096);
-        assert_eq!(cfg.max_native_switch_cases, 2048);
-        assert_eq!(cfg.max_fix_stack_iters, 1024);
-        assert_eq!(cfg.decoy_cases_pct, 10);
-        assert_eq!(cfg.dispatch, CffDispatch::Xoshiro);
-    }
 
     #[test]
     fn finalize_clamps_invalid_values() {

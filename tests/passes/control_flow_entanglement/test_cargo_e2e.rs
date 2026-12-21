@@ -41,7 +41,11 @@ fn run() {
         passes = { basic_block_split = {}, control_flow_entanglement = {} }
     "#;
 
-    let bin_path =
-        common::build_demo_atest("control_flow_entanglement", "cfe", "bbs,cfe", Some(toml));
+    let bin_path = common::build_demo_atest(
+        "control_flow_entanglement",
+        "cfe",
+        "bbs,cfe,bbs,cfe",
+        Some(toml),
+    );
     common::run_demo(&bin_path, &[]);
 }

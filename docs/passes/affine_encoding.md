@@ -15,23 +15,23 @@ $$
 ```toml
 [affine_encoding]
 enabled = true
-other_pct = 30
+other_pct = 55
 skip_total_insts = 20000
 max_replaced_insts = 4096
 min_bitwidth = 8
-encode_pct = 80
-rekey_pct = 50
+encode_pct = 90
+rekey_pct = 75
 ```
 
 | 字段 | 类型 | 默认值 | 说明 |
 |---|---|---:|---|
 | `enabled` | `bool` | `true` | 关闭时输出跳过日志并返回 |
-| `other_pct` | `u8` | `30` | 未命中 `target_func` 规则的函数参与编码的概率（`0..=100`，越界截断） |
+| `other_pct` | `u8` | `55` | 未命中 `target_func` 规则的函数参与编码的概率（`0..=100`，越界截断） |
 | `skip_total_insts` | `usize` | `20000` | 函数原始指令总数超过该值时整函数跳过（安全阀）；`0` 表示跳过所有非空函数 |
 | `max_replaced_insts` | `usize` | `4096` | 单函数最大指令替换数（最多替换的非 `icmp eq/ne` 原始指令数，`icmp` 不计入该预算）；达到后其余指令按边界解码处理（`icmp eq/ne` 仍可在已编码操作数上做编码域比较改写）；`0` 修正为 `1` |
 | `min_bitwidth` | `usize` | `8` | 参与编码的最小整数位宽；下限修正为 `2`，当前支持最大位宽 `64` |
-| `encode_pct` | `u8` | `80` | 候选指令进入编码域的概率（`0..=100`，越界截断） |
-| `rekey_pct` | `u8` | `50` | 新密钥生成概率（`0..=100`，越界截断）；未命中时优先继承首个已编码操作数的密钥 |
+| `encode_pct` | `u8` | `90` | 候选指令进入编码域的概率（`0..=100`，越界截断） |
+| `rekey_pct` | `u8` | `75` | 新密钥生成概率（`0..=100`，越界截断）；未命中时优先继承首个已编码操作数的密钥 |
 
 全局配置与规则覆盖配置均启用 `deny_unknown_fields`，未列出的字段会导致解析失败。
 

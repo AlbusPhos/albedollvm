@@ -7,7 +7,7 @@
 ```toml
 [resolve_declare]
 enabled = true
-other_level = 0
+other_level = 1
 other_pct = 100
 stub_mem_builtins = false
 resolve_math_intrinsics = false
@@ -16,7 +16,7 @@ resolve_math_intrinsics = false
 | 字段 | 类型 | 默认值 | 说明 |
 |---|---|---|---|
 | `enabled` | `bool` | `true` | 关闭时输出跳过日志并返回 |
-| `other_level` | `u8` | `0` | 未命中 `target_func` 规则时的默认混淆等级：`0` = `obfstr`，`1..=3` = `obfstr2`，越界截断 |
+| `other_level` | `u8` | `1` | 未命中 `target_func` 规则时的默认混淆等级：`0` = `obfstr`，`1..=3` = `obfstr2`，越界截断 |
 | `other_pct` | `u8` | `100` | 未命中 `target_func` 规则时的默认抽样概率，越界截断至 `100` |
 | `stub_mem_builtins` | `bool` | `false` | 将工具链 `rust-src` 中的 `compiler_builtins::mem` 编译为 LLVM IR，作为 hidden weak 定义注入每个 CGU（Windows 暂不启用；若模块已定义 `memcpy` / `memmove` / `memset` / `memcmp` / `bcmp` / `strlen` 任一符号则跳过注入）；需要 nightly + `rust-src` |
 | `resolve_math_intrinsics` | `bool` | `false` | 将 `llvm.pow` 等数学内建提升为普通 `libm` 动态解析导入 |

@@ -27,21 +27,21 @@
 ```toml
 [anti_disassembly]
 enabled = true
-other_pct = 30
-insert_count_max = 3
-insert_pct = 30
-asm_count = 1
-asm_garbage = 2
+other_pct = 55
+insert_count_max = 5
+insert_pct = 50
+asm_count = 2
+asm_garbage = 12
 ```
 
 | 字段 | 类型 | 默认值 | 说明 |
 |---|---|---:|---|
 | `enabled` | `bool` | `true` | 关闭时输出跳过日志并返回 |
-| `other_pct` | `u8` | `30` | 未命中 `target_func` 规则的函数参与注入的概率（`0..=100`，越界截断） |
-| `insert_count_max` | `usize` | `3` | 入口之外的额外中间注入点上限（不含入口注入）；`0` 表示仅入口注入，允许范围 `0..=128`，越界截断 |
-| `insert_pct` | `u8` | `30` | 已选中的函数追加中间注入点的概率（`0..=100`，越界截断）；仅 `insert_count_max > 0` 时生效 |
-| `asm_count` | `u8` | `1` | 传给 `anti_disassembly!(count = ...)` 的每个注入点 gadget 数量，允许范围 `1..=8` |
-| `asm_garbage` | `u8` | `2` | 传给 `anti_disassembly!(garbage = ...)` 的垃圾字节基准大小，允许范围 `1..=64` |
+| `other_pct` | `u8` | `55` | 未命中 `target_func` 规则的函数参与注入的概率（`0..=100`，越界截断） |
+| `insert_count_max` | `usize` | `5` | 入口之外的额外中间注入点上限（不含入口注入）；`0` 表示仅入口注入，允许范围 `0..=128`，越界截断 |
+| `insert_pct` | `u8` | `50` | 已选中的函数追加中间注入点的概率（`0..=100`，越界截断）；仅 `insert_count_max > 0` 时生效 |
+| `asm_count` | `u8` | `2` | 传给 `anti_disassembly!(count = ...)` 的每个注入点 gadget 数量，允许范围 `1..=8` |
+| `asm_garbage` | `u8` | `12` | 传给 `anti_disassembly!(garbage = ...)` 的垃圾字节基准大小，允许范围 `1..=64` |
 
 `red-zone-safety` 是临时模板工程的固定编译特性，不能通过配置关闭（在 `x86_64` 目标上保护 red zone，对其他架构无影响）。
 

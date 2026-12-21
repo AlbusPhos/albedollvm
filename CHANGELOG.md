@@ -39,12 +39,13 @@
 
 ### Changed
 
+- 调整内置默认配置以提升开箱即用强度（仅改变未显式配置时的默认值）：`slice_obfuscation` `other_pct` 0 → 20；`resolve_declare` `other_level` 0 → 1；`anti_disassembly` `other_pct` 30 → 55、`insert_count_max` 3 → 5、`insert_pct` 30 → 50、`asm_count` 1 → 2、`asm_garbage` 2 → 12；`mixed_boolean_arithmetic` `other_pct` 32 → 55、`inst_pct` 60 → 80；`affine_encoding` `other_pct` 30 → 55、`encode_pct` 80 → 90、`rekey_pct` 50 → 75；`basic_block_split` `max_added_blocks` 60 → 96、`split_pct` 45 → 75；`control_flow_entanglement` `pred_level` `fast` → `mixed`、`real_block_pct` 60 → 75；`control_flow_flattening` `decoy_cases_pct` 10 → 25。
 - **BREAKING**：`TargetFuncRule.passes` 由字符串/数组改为 `HashMap<String, PassRule>`，规则中的 Pass 名统一为 snake_case（`resolve_declare`、`basic_block_split` 等，日志展示用 `PASS_NAME` 保持 PascalCase），语法为 `passes = { resolve_declare = { level = 3 } }`；顶层 `level` 字段移除，`resolve_declare` 规则等级迁至 `passes.resolve_declare.level`。旧 `pass = [...]` / `passes = [...]`、PascalCase 键与顶层 `level` 不再接受，请同步更新配置文件。
 - **BREAKING**：统一 `target_func` 未命中时的配置命名：`resolve_declare` 的 `level` 重命名为 `other_level`，`basic_block_split` 的 `prob_pct` 重命名为 `other_pct`；旧配置键不再识别，请同步更新配置文件。
 - **BREAKING**：将 `BasicBlockSplit` 拆分为纯切分 Pass 与独立的 `ControlFlowEntanglement` 边纠缠 Pass，并简化 `[basic_block_split]` 配置：
   - `BasicBlockSplit`（`bbs`）仅保留长基本块随机切分并留下无条件 `br`，移除谓词桩链接、垃圾块、真实块假边与 `rs2ir` / `rust-src` 依赖；`max_added_blocks` 仅统计新增切分子块预算；
   - 保留 `enabled`、`other_pct`、`max_added_blocks`、`split_pct`、`skip_total_blocks`；移除 `mandatory_blocks`、`max_splits_per_block`、`bogus_min`、`bogus_max`、`pred_level`，将 `min_segment_insts = 2`、`min_block_insts = 5` 降为内部常量，并将 `max_total_blocks` 重命名为 `skip_total_blocks`（默认 `4096`）；全局段与规则覆盖表启用 `deny_unknown_fields`，未知字段会在配置解析时报错；
-  - 新增 `split_pct`（默认 `45`，`0..=100`）：单函数目标新增块预算利用率，`target = ceil(max_added_blocks * split_pct / 100)`，`0` 等效不切分；候选块继续按指令数降序处理，单块刀数改由内部凹曲线 `ceil(sqrt(ceil(len / 2))) - 1` 决定并受剩余预算与块容量约束；
+  - 新增 `split_pct`（默认 `75`，`0..=100`）：单函数目标新增块预算利用率，`target = ceil(max_added_blocks * split_pct / 100)`，`0` 等效不切分；候选块继续按指令数降序处理，单块刀数改由内部凹曲线 `ceil(sqrt(ceil(len / 2))) - 1` 决定并受剩余预算与块容量约束；
   - `target_func` 规则 `passes.basic_block_split` 可覆盖 `max_added_blocks`、`split_pct` 与 `skip_total_blocks`；
   - 推荐流水线顺序为 `-C passes=bbs,cfe`（先切分再纠缠）；只显式列出 `basic_block_split` 的 `target_func` 规则不会让 `cfe` 生效，需要同时列出 `control_flow_entanglement` 或使用通配规则；单独运行 `bbs` 仅产生无守卫的无条件 `br` 链，混淆效果依赖 `cfe`。
 - 统一 Pass 命名约定：`ModulePass::name()` 与日志标签使用 PascalCase（`RemoveLeak`、`RustRemovePanic`、`SliceObfuscation`、`ResolveDeclare`、`BasicBlockSplit` 等），配置段、`target_func` 规则键与 `-C passes` 长名统一使用 snake_case（`resolve_declare`、`basic_block_split` 等）。

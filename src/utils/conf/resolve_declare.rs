@@ -56,7 +56,7 @@ impl Default for ResolveDeclareConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            other_level: 0,
+            other_level: 1,
             other_pct: 100,
             stub_mem_builtins: false,
             resolve_math_intrinsics: false,

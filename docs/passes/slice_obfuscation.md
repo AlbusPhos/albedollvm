@@ -8,7 +8,7 @@
 [slice_obfuscation]
 enabled = true
 stack_budget = 4096
-other_pct = 0
+other_pct = 20
 other_level = 1
 
 [[slice_obfuscation.rules]]
@@ -24,7 +24,7 @@ level = 2
 |---|---|---|---|
 | `enabled` | `bool` | `true` | 关闭时输出跳过日志并返回 |
 | `stack_budget` | `usize` | `4096` | 单函数栈解密字节预算；上限 `65536`（越界截断），`0` 表示全部使用 Lazy 静态堆模式 |
-| `other_pct` | `u8` | `0` | 未命中显式规则时的抽样概率（`0..=100`，越界截断）；仅对 8-bit 字节串生效 |
+| `other_pct` | `u8` | `20` | 未命中显式规则时的抽样概率（`0..=100`，越界截断）；仅对 8-bit 字节串生效 |
 | `other_level` | `u8` | `1` | `other_pct` 命中时使用的等级，越界截断到 `0..=3` |
 | `rules` | `Vec<SliceRuleConfig>` | `[]` | 规则列表，别名 `rule` |
 

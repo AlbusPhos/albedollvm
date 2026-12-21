@@ -18,8 +18,8 @@ OLLVM_CONFIG=/path/to/ollvm.toml \
 [basic_block_split]
 enabled = true
 other_pct = 65
-max_added_blocks = 60
-split_pct = 45
+max_added_blocks = 96
+split_pct = 75
 skip_total_blocks = 4096
 ```
 
@@ -27,8 +27,8 @@ skip_total_blocks = 4096
 |---|---|---|---|
 | `enabled` | `bool` | `true` | 关闭时输出跳过日志并返回 |
 | `other_pct` | `u8` | `65` | 未命中 `target_func` 规则的函数参与切分的概率（`0..=100`，越界截断）；`0` 表示不自动选函数 |
-| `max_added_blocks` | `usize` | `60` | 单函数新增**切分子块**预算硬上限；每次切分消耗 1 个预算，`0` 表示不切分 |
-| `split_pct` | `u8` | `45` | 单函数目标新增块预算利用率（`0..=100`，越界截断）；`0` 表示不切分 |
+| `max_added_blocks` | `usize` | `96` | 单函数新增**切分子块**预算硬上限；每次切分消耗 1 个预算，`0` 表示不切分 |
+| `split_pct` | `u8` | `75` | 单函数目标新增块预算利用率（`0..=100`，越界截断）；`0` 表示不切分 |
 | `skip_total_blocks` | `usize` | `4096` | 函数原始基本块数超过该值时整函数跳过（编译开销安全阀）；`0` 表示跳过所有非空函数 |
 
 ### 内部切分策略

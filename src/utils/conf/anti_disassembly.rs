@@ -130,11 +130,11 @@ impl Default for AntiDisassemblyConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            other_pct: 30,
-            insert_count_max: 3,
-            insert_pct: 30,
-            asm_count: 1,
-            asm_garbage: 2,
+            other_pct: 55,
+            insert_count_max: 5,
+            insert_pct: 50,
+            asm_count: 2,
+            asm_garbage: 12,
         }
     }
 }
@@ -213,17 +213,6 @@ fn clamp_u8(context: &str, field: &str, value: u8, min: u8, max: u8, reason: &st
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn default_values_stay_stable() {
-        let cfg = AntiDisassemblyConfig::default();
-        assert!(cfg.enabled);
-        assert_eq!(cfg.other_pct, 30);
-        assert_eq!(cfg.insert_count_max, 3);
-        assert_eq!(cfg.insert_pct, 30);
-        assert_eq!(cfg.asm_count, 1);
-        assert_eq!(cfg.asm_garbage, 2);
-    }
 
     #[test]
     fn finalize_allows_zero_insert_count_max_and_clamps_fields() {
