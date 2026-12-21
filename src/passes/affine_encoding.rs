@@ -21,7 +21,7 @@ use llvm_pass::inkwell::types::IntType;
 use llvm_pass::inkwell::values::{AsValueRef, FunctionValue, InstructionValue, IntValue};
 use llvm_pass::llvm_sys::LLVMTypeKind;
 use llvm_pass::llvm_sys::core::{
-    LLVMConstIntGetZExtValue, LLVMCountIncoming, LLVMGetBasicBlockTerminator,
+    LLVMBuildFreeze, LLVMConstIntGetZExtValue, LLVMCountIncoming, LLVMGetBasicBlockTerminator,
     LLVMGetEntryBasicBlock, LLVMGetFirstInstruction, LLVMGetICmpPredicate, LLVMGetICmpSameSign,
     LLVMGetIncomingBlock, LLVMGetIncomingValue, LLVMGetInstructionOpcode, LLVMGetInstructionParent,
     LLVMGetIntTypeWidth, LLVMGetNSW, LLVMGetNUW, LLVMGetNextInstruction, LLVMGetNumOperandBundles,
@@ -131,6 +131,37 @@ fn should_skip_function(tag: &str, func: FunctionValue<'_>, func_name: &str) -> 
                 return true;
             }
         }
+    }
+    // 不可达块中的非 PHI 指令不参与编码改写（compute_rpo 不遍历），
+    // 若被 RAUW 引用编码值会留下未解码使用，保守整函数跳过。
+    let block_count = func.count_basic_blocks() as usize;
+    let Some(entry) = func.get_first_basic_block() else {
+        return true;
+    };
+    let mut reachable: FxHashSet<usize> = FxHashSet::default();
+    let mut stack = vec![entry];
+    while let Some(bb) = stack.pop() {
+        if !reachable.insert(bb.as_mut_ptr() as usize) {
+            continue;
+        }
+        if let Some(term) = bb.get_terminator() {
+            for idx in 0..term.num_successors() {
+                if let Some(succ) = term.get_successor(idx)
+                    && !reachable.contains(&(succ.as_mut_ptr() as usize))
+                {
+                    stack.push(succ);
+                }
+            }
+        }
+    }
+    if reachable.len() != block_count {
+        pdebug!(
+            tag,
+            "函数 {} 跳过: 存在 {} 个不可达基本块",
+            func_name,
+            block_count - reachable.len()
+        );
+        return true;
     }
     false
 }
@@ -409,6 +440,7 @@ impl<'a, 'ctx> FunctionRewriter<'a, 'ctx> {
         if !self.position_before_raw(anchor) {
             return None;
         }
+        self.modified = true;
         let value = self.int_value(raw);
         let ty = value.get_type();
         let mut result = value;
@@ -476,6 +508,7 @@ impl<'a, 'ctx> FunctionRewriter<'a, 'ctx> {
         if !self.position_before_raw(anchor) {
             return None;
         }
+        self.modified = true;
         let value = self.int_value(raw);
         let ty = value.get_type();
         if p == 1 && offset == 0 {
@@ -533,6 +566,7 @@ impl<'a, 'ctx> FunctionRewriter<'a, 'ctx> {
         if !self.position_before_raw(anchor) {
             return None;
         }
+        self.modified = true;
         let value = self.int_value(raw);
         let mut result = self.build_sub_const(value, key.b, width, "ae.dec.sub")?;
         if key.a_inv != 1 {
@@ -575,17 +609,44 @@ impl<'a, 'ctx> FunctionRewriter<'a, 'ctx> {
         AffineKey::random(width)
     }
 
-    fn replace_with_encoded(&mut self, raw: LLVMValueRef, result: IntValue<'ctx>, key: AffineKey) {
+    fn replace_with_encoded(
+        &mut self,
+        raw: LLVMValueRef,
+        result: IntValue<'ctx>,
+        key: AffineKey,
+    ) -> bool {
         let old_inst = Self::raw_inst(raw);
         let old_name = old_inst
             .get_name()
             .and_then(|name| name.to_str().ok())
             .unwrap_or("")
             .to_owned();
-        let new_raw = result.as_value_ref();
-        if !old_name.is_empty() && new_raw != raw {
-            result.set_name(&old_name);
+        let mut new_raw = result.as_value_ref();
+        // 结果位型恰为已有编码 SSA 值但密钥不同：复制出独立 SSA 值，
+        // 禁止覆盖旧编码值的密钥映射（否则其后续使用者会按错误密钥解码）。
+        if let Some(&existing_key) = self.encoded.get(&raw_key(new_raw))
+            && existing_key != key
+        {
+            self.modified = true;
+            // SAFETY: builder 当前位于 raw 之前；freeze 对已定义整数值是恒等精化，
+            // 生成同一值的新 SSA 指令，可安全绑定到新的仿射密钥。
+            let dup =
+                unsafe { LLVMBuildFreeze(self.builder.as_mut_ptr(), new_raw, c"ae.copy".as_ptr()) };
+            if dup.is_null() {
+                return false;
+            }
+            new_raw = dup;
         }
+        let new_value = self.int_value(new_raw);
+        if !old_name.is_empty() && new_raw != raw {
+            new_value.set_name(&old_name);
+        }
+        // 清理旧指令的映射与缓存，防止指针复用后命中过期条目。
+        let old_key = raw_key(raw);
+        self.encoded.remove(&old_key);
+        self.decode_cache.remove(&old_key);
+        self.encode_cache.retain(|(value, _), _| *value != old_key);
+        self.rekey_cache.retain(|(value, _), _| *value != old_key);
         // SAFETY: raw 是当前函数内存活指令，new_raw 为同类型的新值。
         unsafe { LLVMReplaceAllUsesWith(raw, new_raw) };
         old_inst.erase_from_basic_block();
@@ -593,6 +654,7 @@ impl<'a, 'ctx> FunctionRewriter<'a, 'ctx> {
         self.modified = true;
         self.rewrites += 1;
         self.non_icmp_rewrites += 1;
+        true
     }
 
     fn rewrite_add_sub(
@@ -660,11 +722,11 @@ impl<'a, 'ctx> FunctionRewriter<'a, 'ctx> {
         if !self.position_before_raw(raw) {
             return false;
         }
+        self.modified = true;
         let Some(result) = self.build_linear(ty, width, &terms, offset, "ae.addsub") else {
             return false;
         };
-        self.replace_with_encoded(raw, result, out_key);
-        true
+        self.replace_with_encoded(raw, result, out_key)
     }
 
     fn rewrite_mul_const(
@@ -697,11 +759,11 @@ impl<'a, 'ctx> FunctionRewriter<'a, 'ctx> {
         if !self.position_before_raw(raw) {
             return false;
         }
+        self.modified = true;
         let Some(result) = self.build_linear(ty, width, &[(value, q)], offset, "ae.mulc") else {
             return false;
         };
-        self.replace_with_encoded(raw, result, out_key);
-        true
+        self.replace_with_encoded(raw, result, out_key)
     }
 
     fn rewrite_mul(&mut self, raw: LLVMValueRef, width: u32, ty: IntType<'ctx>) -> bool {
@@ -745,6 +807,7 @@ impl<'a, 'ctx> FunctionRewriter<'a, 'ctx> {
         if !self.position_before_raw(raw) {
             return false;
         }
+        self.modified = true;
         let Some(t0) = self.build_sub_const(v0, k0.b, width, "ae.mul.sub0") else {
             return false;
         };
@@ -761,8 +824,7 @@ impl<'a, 'ctx> FunctionRewriter<'a, 'ctx> {
         let Some(result) = self.build_add_const(scaled, out_key.b, width, "ae.mul.res") else {
             return false;
         };
-        self.replace_with_encoded(raw, result, out_key);
-        true
+        self.replace_with_encoded(raw, result, out_key)
     }
 
     fn rewrite_not(
@@ -792,13 +854,13 @@ impl<'a, 'ctx> FunctionRewriter<'a, 'ctx> {
                 if !self.position_before_raw(raw) {
                     return false;
                 }
+                self.modified = true;
                 let Some(result) =
                     self.build_linear(ty, width, &[(value, coeff)], offset, "ae.not")
                 else {
                     return false;
                 };
-                self.replace_with_encoded(raw, result, out_key);
-                true
+                self.replace_with_encoded(raw, result, out_key)
             }
         }
     }
@@ -986,8 +1048,9 @@ impl<'a, 'ctx> FunctionRewriter<'a, 'ctx> {
                         let op1 = unsafe { LLVMGetOperand(raw, 1) };
                         let shift = constant_int_value(op1, width);
                         match shift {
-                            Some(shift) if (shift as u32) < width => {
-                                let coeff = (1u64 << (shift as u32)) & width_mask(width);
+                            Some(shift) if shift < u64::from(width) => {
+                                let shift = shift as u32;
+                                let coeff = (1u64 << shift) & width_mask(width);
                                 let op0 = unsafe { LLVMGetOperand(raw, 0) };
                                 let Some((_, w0)) = int_type_info(op0) else {
                                     return self.decode_operands_boundary(raw);
@@ -1206,5 +1269,58 @@ impl ModulePass for AffineEncodingPass {
         } else {
             PreservedAnalyses::All
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use llvm_pass::inkwell::context::Context;
+
+    #[test]
+    fn replace_with_encoded_preserves_existing_key_mapping() {
+        let ctx = Context::create();
+        let module = ctx.create_module("ae_conflict");
+        let i32_ty = ctx.i32_type();
+        let fn_ty = i32_ty.fn_type(&[i32_ty.into()], false);
+        let func = module.add_function("f", fn_ty, None);
+        let entry = ctx.append_basic_block(func, "entry");
+        let builder = ctx.create_builder();
+        builder.position_at_end(entry);
+        let x = func.get_nth_param(0).unwrap().into_int_value();
+        let existing = builder
+            .build_int_add(x, i32_ty.const_int(7, false), "existing")
+            .unwrap();
+        let old = builder
+            .build_int_add(x, i32_ty.const_int(3, false), "old")
+            .unwrap();
+        let sum = builder.build_int_add(old, existing, "sum").unwrap();
+        builder.build_return(Some(&sum)).unwrap();
+
+        let cfg = AffineEncodingConfig::default();
+        let mut rewriter = FunctionRewriter::new(&builder, func, &cfg);
+        let k1 = AffineKey::new(1, 1, 32);
+        let k2 = AffineKey::new(3, 2, 32);
+        rewriter
+            .encoded
+            .insert(raw_key(existing.as_value_ref()), k1);
+
+        // SAFETY: old 是刚创建且仍存活的 add 指令。
+        let old_inst = unsafe { InstructionValue::new(old.as_value_ref()) };
+        builder.position_before(&old_inst);
+        assert!(rewriter.replace_with_encoded(old.as_value_ref(), existing, k2));
+
+        assert_eq!(
+            rewriter.encoded.get(&raw_key(existing.as_value_ref())),
+            Some(&k1),
+            "已有编码值的密钥映射不得被覆盖"
+        );
+        assert!(
+            rewriter
+                .encoded
+                .iter()
+                .any(|(value, key)| *key == k2 && *value != raw_key(existing.as_value_ref())),
+            "冲突时应复制独立 SSA 值并绑定新密钥"
+        );
     }
 }

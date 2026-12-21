@@ -511,6 +511,13 @@ name = "control_flow_flattening_cargo_cross_macos_x86_64_pc_windows_gnu"
 path = "tests/passes/control_flow_flattening/test_cargo_cross_macos_x86_64-pc-windows-gnu.rs"
 
 # ---- affine_encoding ----
+[[test]]
+name = "affine_encoding_ir_shl_large_shift"
+path = "tests/passes/affine_encoding/test_ir_shl_large_shift.rs"
+
+[[test]]
+name = "affine_encoding_ir_unreachable_block"
+path = "tests/passes/affine_encoding/test_ir_unreachable_block.rs"
 
 [[test]]
 name = "affine_encoding_ir_affine"

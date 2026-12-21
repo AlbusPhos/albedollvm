@@ -36,6 +36,8 @@
 - 修复 `BasicBlockSplit` 切分含 `llvm.localescape` 的入口块导致该入口专用 intrinsic 被移入子块、输出非法 IR 的问题；现跳过此类函数。
 - 修复 `ControlFlowEntanglement` 未识别 WinEH funclet 区域（仅检查 token 结果类型，漏掉 token 操作数）、可能在 funclet 内注入不带 `"funclet"` operand bundle 的谓词调用或跨 funclet 假边的问题；现整函数跳过含 funclet/token 指令的函数，并扩展 `block_has_token` 检查操作数 token。
 - 修复 `MixedBooleanArithmetic` 仅对字面 `undef`/`poison` 插入 `freeze`、派生 undef（如 PHI/select 结果）在 MBA 展开中被重复求值导致误编译的问题；现对所有非常量操作数无条件 `freeze`，并在失败路径仍返回 `PreservedAnalyses::None`。
+- 修复 `AffineEncoding` 在重编码结果位型恰为已有编码 SSA 值时覆盖其密钥映射导致后续使用者按错误密钥解码的问题；冲突时现复制独立 SSA 值并绑定新密钥，同时清理被替换指令的过期缓存。
+- 修复 `AffineEncoding` 将 i64 大移位量常量截断为 `u32` 后误判为合法移位并改写的问题，以及未跳过不可达块、失败路径已插入指令仍按未修改返回 `PreservedAnalyses::All` 的问题。
 
 ### Security
 
