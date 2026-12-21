@@ -31,11 +31,11 @@ use llvm_pass::llvm_sys::core::{
     LLVMConstReal, LLVMCountIncoming, LLVMDeleteInstruction, LLVMDisposeValueMetadataEntries,
     LLVMGetAlignment, LLVMGetEntryBasicBlock, LLVMGetIncomingBlock, LLVMGetIncomingValue,
     LLVMGetInstructionOpcode, LLVMGetInstructionParent, LLVMGetIntTypeWidth,
-    LLVMGetNumOperandBundles, LLVMGetNumOperands, LLVMGetOperand, LLVMGetTailCallKind,
-    LLVMGetTypeKind, LLVMGetUndef, LLVMInstructionGetAllMetadataOtherThanDebugLoc,
-    LLVMIsAInstruction, LLVMReplaceAllUsesWith, LLVMSetAlignment, LLVMSetFastMathFlags,
-    LLVMSetMetadata, LLVMSetNNeg, LLVMSetValueName2, LLVMSetVolatile, LLVMTypeOf,
-    LLVMValueIsBasicBlock, LLVMValueMetadataEntriesGetKind,
+    LLVMGetNumOperandBundles, LLVMGetNumOperands, LLVMGetOperand, LLVMGetSuccessor,
+    LLVMGetTailCallKind, LLVMGetTypeKind, LLVMGetUndef,
+    LLVMInstructionGetAllMetadataOtherThanDebugLoc, LLVMIsAInstruction, LLVMReplaceAllUsesWith,
+    LLVMSetAlignment, LLVMSetFastMathFlags, LLVMSetMetadata, LLVMSetNNeg, LLVMSetValueName2,
+    LLVMSetVolatile, LLVMTypeOf, LLVMValueIsBasicBlock, LLVMValueMetadataEntriesGetKind,
 };
 use llvm_pass::llvm_sys::prelude::{LLVMBasicBlockRef, LLVMTypeRef, LLVMValueRef};
 use llvm_pass::llvm_sys::{LLVMFastMathNone, LLVMOpcode, LLVMTailCallKind, LLVMTypeKind};
@@ -460,11 +460,60 @@ fn instruction_parent_idx(value: LLVMValueRef, dom: &DomSummary<'_>) -> Option<u
     }
 }
 
-/// 精确校验模拟新增 `prev -> target` 边后的 SSA 支配关系仍成立。
+/// 若 `value` 是 `invoke` 指令，返回其正常后继块在快照中的下标。
+fn invoke_normal_dest_idx(value: LLVMValueRef, dom: &DomSummary<'_>) -> Option<usize> {
+    // SAFETY: value 已被 instruction_parent_idx 确认为指令值。
+    if unsafe { LLVMGetInstructionOpcode(value) } != LLVMOpcode::LLVMInvoke {
+        return None;
+    }
+    // SAFETY: invoke 的后继 0 为正常目标。
+    let normal = unsafe { LLVMGetSuccessor(value, 0) };
+    if normal.is_null() {
+        return None;
+    }
+    dom.index_by_ptr.get(&(normal as usize)).copied()
+}
+
+/// 按 LLVM DominatorTree 规则判断新增边后的 CFG 中，
+/// `invoke` 结果所在的正常边是否支配使用点所在块。
+fn invoke_edge_dominates_block(
+    dom: &DomSummary<'_>,
+    new_doms: &[Vec<u64>],
+    new_from: usize,
+    new_to: usize,
+    def_idx: usize,
+    normal_idx: usize,
+    use_idx: usize,
+) -> bool {
+    // LLVM DominatorTree 语义：正常目标必须先支配使用点所在块。
+    if !mask_contains(&new_doms[use_idx], normal_idx) {
+        return false;
+    }
+    let mut preds = dom.preds[normal_idx].clone();
+    if new_to == normal_idx && !preds.contains(&new_from) {
+        preds.push(new_from);
+    }
+    // 正常目标只有一个前驱时，invoke 正常边必然支配该目标及其支配的所有块。
+    if preds.len() == 1 && preds[0] == def_idx {
+        return true;
+    }
+    // 多前驱时，仅当正常目标支配其余所有前驱块，正常边才仍支配正常目标。
+    preds
+        .iter()
+        .all(|&pred| pred == def_idx || mask_contains(&new_doms[pred], normal_idx))
+}
+
+/// 精确校验模拟新增 `from -> target` 边后的 SSA 支配关系仍成立。
 ///
 /// 扫描可达块中的普通操作数与 PHI incoming 定义块；任何定义块在新 CFG 下不再
-/// 支配使用点/前驱块时返回 false。
-fn ssa_dominance_valid_with_new_edge(dom: &DomSummary<'_>, new_doms: &[Vec<u64>]) -> bool {
+/// 支配使用点/前驱块时返回 false。`invoke` 结果只在正常边上可用，需按
+/// 正常边的边支配关系检查，不能简单按 `invoke` 所在块支配性判断。
+fn ssa_dominance_valid_with_new_edge(
+    dom: &DomSummary<'_>,
+    new_doms: &[Vec<u64>],
+    new_from: usize,
+    new_to: usize,
+) -> bool {
     for (block_idx, &bb) in dom.blocks.iter().enumerate() {
         if !dom.is_reachable(block_idx) {
             continue;
@@ -489,10 +538,20 @@ fn ssa_dominance_valid_with_new_edge(dom: &DomSummary<'_>, new_doms: &[Vec<u64>]
                     if !dom.is_reachable(pred_idx) {
                         continue;
                     }
-                    if let Some(def_idx) = instruction_parent_idx(value, dom)
-                        && def_idx != pred_idx
-                        && !mask_contains(&new_doms[pred_idx], def_idx)
-                    {
+                    let Some(def_idx) = instruction_parent_idx(value, dom) else {
+                        continue;
+                    };
+                    if let Some(normal_idx) = invoke_normal_dest_idx(value, dom) {
+                        // PHI 使用发生在 incoming 前驱边末端；直接来自 invoke 正常边时合法。
+                        if block_idx == normal_idx && pred_idx == def_idx {
+                            continue;
+                        }
+                        if !invoke_edge_dominates_block(
+                            dom, new_doms, new_from, new_to, def_idx, normal_idx, pred_idx,
+                        ) {
+                            return false;
+                        }
+                    } else if def_idx != pred_idx && !mask_contains(&new_doms[pred_idx], def_idx) {
                         return false;
                     }
                 }
@@ -506,10 +565,16 @@ fn ssa_dominance_valid_with_new_edge(dom: &DomSummary<'_>, new_doms: &[Vec<u64>]
                 if value.is_null() {
                     continue;
                 }
-                if let Some(def_idx) = instruction_parent_idx(value, dom)
-                    && def_idx != block_idx
-                    && !mask_contains(&new_doms[block_idx], def_idx)
-                {
+                let Some(def_idx) = instruction_parent_idx(value, dom) else {
+                    continue;
+                };
+                if let Some(normal_idx) = invoke_normal_dest_idx(value, dom) {
+                    if !invoke_edge_dominates_block(
+                        dom, new_doms, new_from, new_to, def_idx, normal_idx, block_idx,
+                    ) {
+                        return false;
+                    }
+                } else if def_idx != block_idx && !mask_contains(&new_doms[block_idx], def_idx) {
                     return false;
                 }
             }
@@ -543,7 +608,7 @@ fn valid_new_edge(dom: &DomSummary<'_>, from_idx: usize, to_idx: usize) -> bool 
         return false;
     }
     let new_doms = dom.simulated_doms(from_idx, to_idx);
-    ssa_dominance_valid_with_new_edge(dom, &new_doms)
+    ssa_dominance_valid_with_new_edge(dom, &new_doms, from_idx, to_idx)
 }
 
 /// 随机选择一个原始真实基本块作为假边目标。

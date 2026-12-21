@@ -153,6 +153,7 @@
 - 修复 `RustRemovePanic` 在目标仅被间接引用、无实际改写时仍创建/修改 `exit` / `llvm.trap` 声明却返回 `PreservedAnalyses::All` 的问题；无改写时保持 IR 不变。
 - 修复 `ControlFlowEntanglement` 重复运行时未将自生成 `__llvm_cfe_blk*` 假块从目标 / trampoline 与真实块候选池排除的问题；自环无条件边不再被收集为未实际改写的 twin 站点。
 - 修复 `ControlFlowEntanglement` 在 LLVM 21 特性下无法编译的问题：`switch` 改写改为通过 `LLVMSetSuccessor` 原地替换选中后继，不再依赖 LLVM 22 才新增的 `LLVMGetSwitchCaseValue`，同时保留 case 值与分支权重元数据。
+- 修复 `ControlFlowEntanglement` 生成非法 CFG/SSA 导致 LTO 压测在 LLVM SimplifyCFG 中崩溃的问题：`landingpad` 块识别改为扫描块内指令（覆盖 PHI 位于 `landingpad` 之前的 EH pad 块），避免假边/ trampoline 进入 EH pad；真实块假边支配校验补充 `invoke` 结果仅在其正常边可达的边支配约束，拒绝从 unwind 清理路径跳入使用 `invoke` 结果的普通块；新增 `test_ir_landingpad_phi` 与 `test_ir_invoke_result_dominance` 回归测试。
 - 删除未文档化的临时环境变量开关 `OLLVM_TEMP_NO_HIDDEN`。
 - 更正文档与 CHANGELOG 中的若干事实偏差：`ControlFlowFlattening` 的 `max_native_switch_cases` 按单个原生 switch 的 case 数判定、`v0.1.1-rc3` 发布说明中的 `-nostartfiles` 链接参数（实际使用 `-lc`，原文误写为 `-lm`）、`CACHEDIR.TAG` 由 Cargo 生成而非测试 harness 写入。
 - 修复 `ControlFlowFlattening` 的多类正确性与边界问题：

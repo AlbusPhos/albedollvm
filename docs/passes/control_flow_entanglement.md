@@ -60,7 +60,7 @@ real_block_pct = 60
 - 无条件 `br` 按 `twin_pct`（优先）与 `uncond_pct` 抽样；自环无条件边不参与 twin / 普通守卫改写（避免退化自循环双胞胎分支）；条件分支、`switch` 与 `invoke` 正常边分别按 `cond_br_pct` / `switch_pct` / `invoke_pct` 独立抽样；
 - `resume` / `unreachable` / `catchswitch` / `cleanupret` / `catchret` / `indirectbr` / `callbr` 等终结符不改写；
 - 含 token 型指令的块跳过；`switch` 同一目标存在多条 case 边时该目标保持直连（避免多前驱边 PHI 折叠歧义）；
-- `landingpad` 块以及目标为 `landingpad` / funclet（含 token）块的边跳过；`invoke` 正常目标与 unwind 目标相同则跳过；
+- `landingpad` 块（即使前导 PHI 使其首条指令不是 `landingpad`，只要块内含 `landingpad` 即识别为 EH pad 块）以及目标为 `landingpad` / funclet（含 token）块的边跳过；`invoke` 正常目标与 unwind 目标相同则跳过；
 - 函数内由 CFE 自己生成的前缀为 `__llvm_cfe_blk` 的假块不作为边源、trampoline 目标或真实块候选，避免重复包裹或嵌套生成假块。
 
 ## 与 `target_func` 的配合
@@ -124,7 +124,7 @@ pred_level = "heavy"
 - 目标块含 PHI 时，克隆假块/真实块假边作为新前驱会为 PHI 按后继边数补入对应 incoming（`undef`，运行期不会抵达该路径），确保 IR 合法。
 - 假块簇（内部 rich 档位）默认生成带多出口的随机子图：中间假块总是保留通往下一假块的路径，并以一定概率附带指向真实后继的出口；末尾假块至少包含真实后继与第二个不同目标（额外真实块、guard 源块回边或指向首假块的局部假环），绝不生成双目标相同或所有 case 指向同一目标的退化终结符。
 - 假块终结符完成后统一按实际后继边数同步所有目标块的 PHI incoming，支持 condbr/switch 同目标多边与回边。
-- `real_block_pct > 0` 时，假分支以该概率尝试改用同函数内的**原始真实基本块**作为目标：候选须非入口、非当前源块/真实后继、可达、非 token/EH pad 块且终结符不是 `unreachable`；允许含 PHI 的目标块（补 `undef` incoming）。随后按当前 CFG 模拟新增 `from -> target` 边并重算支配集，校验所有可达块的 SSA 操作数与 PHI incoming 支配关系仍成立；候选按循环头、多前驱汇合块、含 PHI 块加权选择，最多随机尝试 32 个候选。命中后不生成克隆垃圾块。
+- `real_block_pct > 0` 时，假分支以该概率尝试改用同函数内的**原始真实基本块**作为目标：候选须非入口、非当前源块/真实后继、可达、非 token/EH pad 块且终结符不是 `unreachable`；允许含 PHI 的目标块（补 `undef` incoming）。随后按当前 CFG 模拟新增 `from -> target` 边并重算支配集，校验所有可达块的 SSA 操作数与 PHI incoming 支配关系仍成立；其中 `invoke` 结果只在正常边上可用，按正常边的边支配关系校验（避免从 unwind 路径进入使用 `invoke` 结果的普通块）。候选按循环头、多前驱汇合块、含 PHI 块加权选择，最多随机尝试 32 个候选。命中后不生成克隆垃圾块。
 - 新增块数与纠缠边数不设上限：真实块命中时不生成垃圾块；未命中时每个受守卫边生成 `1..=3` 个克隆垃圾块。无可行站点（如所有概率为 0 或未选中任何函数）时不链接谓词桩、不创建函数级 state / scratch 全局量，直接返回 `PreservedAnalyses::All`；一旦发生任何模块修改则返回 `PreservedAnalyses::None`。
 - 不透明谓词桩链接后立即重命名为无共享语义的随机内部符号（`q<hex>_<idx>`），避免 `_llvm_pred_*` 等语义名出现在 IR / 符号表中。
 - 每个守卫的状态混合模板随机化（`xor` / `add` / `mul` / 复合运算、零扩展或符号扩展、额外 64 位混合），并随机选择谓词真值取反与分支标签顺序，避免全模块共享完全相同的 `load → xor → zext → call → icmp → br` 模式。

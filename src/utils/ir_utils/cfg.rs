@@ -24,14 +24,12 @@ pub(crate) fn function_has_enum_attribute(func: FunctionValue<'_>, name: &str) -
         .is_some()
 }
 
-/// 块首条指令是否为 `landingpad`（EH pad 块）。
+/// 块内是否含 `landingpad`（EH pad 块）；PHI 可以位于 `landingpad` 之前。
 pub(crate) fn is_landing_pad_block(bb: BasicBlock<'_>) -> bool {
-    matches!(
-        // SAFETY: get_first_instruction 返回块内仍存活的指令（若有）。
-        bb.get_first_instruction()
-            .map(|inst| unsafe { LLVMGetInstructionOpcode(inst.as_value_ref()) }),
-        Some(LLVMOpcode::LLVMLandingPad)
-    )
+    bb.get_instructions().any(|inst| {
+        // SAFETY: inst 是块内存活指令。
+        unsafe { LLVMGetInstructionOpcode(inst.as_value_ref()) == LLVMOpcode::LLVMLandingPad }
+    })
 }
 
 /// 块内是否含 token 型指令（典型为 WinEH funclet：catchpad/cleanuppad 等）。

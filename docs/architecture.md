@@ -233,6 +233,8 @@ rustc -Z llvm-plugins=... -C passes=<pass>
 │       │   ├── test_ir_invoke.rs
 │       │   ├── test_ir_twin.rs
 │       │   ├── test_ir_self_loop_fake_target.rs
+│       │   ├── test_ir_landingpad_phi.rs
+│       │   ├── test_ir_invoke_result_dominance.rs
 │       │   ├── test_cargo_e2e.rs
 │       │   ├── test_cargo_stress.rs
 │       │   ├── test_cargo_cross_linux_x86_64-pc-windows-gnu.rs
