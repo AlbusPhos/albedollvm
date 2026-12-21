@@ -36,14 +36,15 @@ static TARGET_DIR_SEGMENT_REGEX: LazyLock<Regex> = LazyLock::new(|| {
 
 /// `[rust_toolchain]` 顶层配置。
 #[derive(Debug, Clone, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct RustToolchainConfig {
     /// 用于 `rs2ir` 动态生成 LLVM IR 的 Rust 工具链版本（LLVM 主版本必须与
     /// 当前启用的 `llvm*` 特性 / `llvm-pass::LLVM_VERSION_MAJOR` 一致）
     pub toolchain: String,
     /// 可选：目标平台三元组（`--target`）
     pub target: Option<String>,
-    /// 必须是 POSIX、Windows 盘符或 UNC 绝对构建目录；默认是临时目录下的 `albedollvm/target_YYYY_MM_DD`
+    /// 必须是当前平台支持的绝对路径（POSIX；Windows 宿主额外支持盘符与 UNC），
+    /// 默认是临时目录下的 `albedollvm/target_YYYY_MM_DD`
     #[serde(alias = "build_dir")]
     pub target_dir: String,
     /// 可选：内存分配器策略（`"talc"` | `"libc"` | `"std"`），默认 `"talc"`
@@ -91,8 +92,8 @@ impl RustToolchainConfig {
             let fallback = "stable".to_owned();
             pwarn!(
                 TAG,
-                "[rust_toolchain] toolchain = '{}' 未通过版本正则校验（请勿混入 target 后缀），已回退为 '{}'。",
-                self.toolchain,
+                "[rust_toolchain] toolchain（长度 {} 字节）未通过版本正则校验（请勿混入 target 后缀），已回退为 '{}'。",
+                self.toolchain.len(),
                 fallback
             );
             self.toolchain = fallback;
@@ -108,8 +109,8 @@ impl RustToolchainConfig {
                 let fallback = None;
                 pwarn!(
                     TAG,
-                    "[rust_toolchain] target = '{}' 未通过目标三元组正则校验，已回退为 {:?}。",
-                    raw_target,
+                    "[rust_toolchain] target（长度 {} 字节）未通过目标三元组正则校验，已回退为 {:?}。",
+                    raw_target.len(),
                     fallback
                 );
                 self.target = fallback;
@@ -128,9 +129,8 @@ impl RustToolchainConfig {
             if !trimmed_dir.is_empty() {
                 pwarn!(
                     TAG,
-                    "[rust_toolchain] target_dir = '{}' 未通过构建目录安全校验（必须是不含 `.` / `..` 的 POSIX、Windows 盘符或 UNC 绝对路径），已回退为 '{}'。",
-                    self.target_dir,
-                    fallback
+                    "[rust_toolchain] target_dir（长度 {} 字节）未通过构建目录安全校验（必须是不含 `.` / `..` 的当前平台绝对路径），已回退为默认临时目录。",
+                    self.target_dir.len()
                 );
             }
             self.target_dir = fallback;
@@ -246,11 +246,21 @@ fn default_target_dir() -> String {
     let day = doy - (153 * mp + 2) / 5 + 1;
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = if month <= 2 { y + 1 } else { y };
-    std::env::temp_dir()
+    let date_dir = format!("target_{year:04}_{month:02}_{day:02}");
+    let candidate = std::env::temp_dir()
         .join("albedollvm")
-        .join(format!("target_{year:04}_{month:02}_{day:02}"))
+        .join(&date_dir)
         .to_string_lossy()
-        .into_owned()
+        .into_owned();
+    if RustToolchainConfig::is_valid_target_dir(&candidate) {
+        return candidate;
+    }
+    // temp_dir 含空格 / 非 ASCII 等非法段时退回到固定 ASCII 路径。
+    if cfg!(windows) {
+        format!(r"C:\albedollvm\{date_dir}")
+    } else {
+        format!("/tmp/albedollvm/{date_dir}")
+    }
 }
 
 /// 去除绝对路径末尾的一个平台分隔符；根路径本身保持不变。
@@ -282,6 +292,11 @@ fn normalize_absolute_target_dir(path: &str) -> Option<String> {
 fn absolute_target_dir_segments(path: &str) -> Option<Vec<&str>> {
     if path.starts_with('/') && !path.contains('\\') {
         return Some(path.split('/').skip(1).collect());
+    }
+
+    // Windows 盘符 / UNC 在非 Windows 宿主上会被当作相对路径，必须拒绝。
+    if !cfg!(windows) {
+        return None;
     }
 
     let bytes = path.as_bytes();
@@ -379,11 +394,6 @@ mod tests {
         let valid_dirs = [
             ("/var/cache/albedollvm", "/var/cache/albedollvm"),
             ("/var/cache/albedollvm/", "/var/cache/albedollvm"),
-            (r"C:\cache\albedollvm", r"C:\cache\albedollvm"),
-            (r"C:\cache\albedollvm\", r"C:\cache\albedollvm"),
-            ("C:/cache/albedollvm/", "C:/cache/albedollvm"),
-            (r"\\server\share\albedollvm\", r"\\server\share\albedollvm"),
-            (r"\\?\UNC\server\share\cache", r"\\?\UNC\server\share\cache"),
         ];
         for (input, expected) in valid_dirs {
             let mut cfg = RustToolchainConfig {
@@ -392,6 +402,35 @@ mod tests {
             };
             cfg.finalize();
             assert_eq!(cfg.target_dir(), expected, "输入 {input:?} 校验失败");
+        }
+
+        let windows_dirs = [
+            (r"C:\cache\albedollvm", r"C:\cache\albedollvm"),
+            (r"C:\cache\albedollvm\", r"C:\cache\albedollvm"),
+            ("C:/cache/albedollvm/", "C:/cache/albedollvm"),
+            (r"\\server\share\albedollvm\", r"\\server\share\albedollvm"),
+            (r"\\?\UNC\server\share\cache", r"\\?\UNC\server\share\cache"),
+        ];
+        for (input, expected) in windows_dirs {
+            if cfg!(windows) {
+                let mut cfg = RustToolchainConfig {
+                    target_dir: input.to_owned(),
+                    ..Default::default()
+                };
+                cfg.finalize();
+                assert_eq!(cfg.target_dir(), expected, "输入 {input:?} 校验失败");
+            } else {
+                assert!(
+                    !RustToolchainConfig::is_valid_target_dir(input),
+                    "非 Windows 宿主应拒绝 Windows 绝对路径: {input:?}"
+                );
+                let mut cfg = RustToolchainConfig {
+                    target_dir: input.to_owned(),
+                    ..Default::default()
+                };
+                cfg.finalize();
+                assert_eq!(cfg.target_dir(), default_target_dir());
+            }
         }
 
         for relative in ["target", "build", "target/llvm-ir", ".cache/rs2ir_target"] {
@@ -425,6 +464,9 @@ mod tests {
         }
 
         let fallback = PathBuf::from(default_target_dir());
+        assert!(RustToolchainConfig::is_valid_target_dir(
+            &default_target_dir()
+        ));
         assert!(fallback.is_absolute());
         assert!(fallback.starts_with(std::env::temp_dir().join("albedollvm")));
         assert!(
@@ -583,17 +625,28 @@ mod tests {
                 "应当拦截非法 target_dir 输入: {bad_dir}"
             );
         }
-        for absolute in [
-            "/var/cache/albedollvm",
+        let absolute = "/var/cache/albedollvm";
+        assert!(
+            RustToolchainConfig::is_valid_target_dir(absolute),
+            "应当接受绝对 target_dir: {absolute}"
+        );
+        for windows_absolute in [
             r"C:\cache\albedollvm",
             "C:/cache/albedollvm",
             r"\\server\share\albedollvm",
             r"\\?\UNC\server\share\cache",
         ] {
-            assert!(
-                RustToolchainConfig::is_valid_target_dir(absolute),
-                "应当接受绝对 target_dir: {absolute}"
-            );
+            if cfg!(windows) {
+                assert!(
+                    RustToolchainConfig::is_valid_target_dir(windows_absolute),
+                    "应当接受 Windows 绝对 target_dir: {windows_absolute}"
+                );
+            } else {
+                assert!(
+                    !RustToolchainConfig::is_valid_target_dir(windows_absolute),
+                    "非 Windows 宿主应拒绝 Windows 绝对 target_dir: {windows_absolute}"
+                );
+            }
         }
     }
 }

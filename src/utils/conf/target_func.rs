@@ -13,7 +13,7 @@
 use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock, Mutex};
 
 use dashmap::DashMap;
 use memchr::{memchr, memchr2, memmem, memrchr};
@@ -65,9 +65,15 @@ fn pass_display_name(pass_name: &str) -> &str {
     }
 }
 
+/// 全局符号 Demangle 与路径切分缓存的最大条目数。
+const SYM_CACHE_MAX_ENTRIES: usize = 65_536;
+
 /// 全局符号 Demangle 与路径切分缓存。
-static SYM_CACHE: LazyLock<DashMap<Box<str>, &'static ParsedSym, FxBuildHasher>> =
+static SYM_CACHE: LazyLock<DashMap<Box<str>, Arc<ParsedSym>, FxBuildHasher>> =
     LazyLock::new(|| DashMap::with_capacity_and_hasher(256, FxBuildHasher));
+
+/// 串行化缓存插入路径，保证容量上限严格成立（仅冷路径获取）。
+static SYM_CACHE_INSERT_LOCK: Mutex<()> = Mutex::new(());
 
 /// 支持在 TOML 中既可以写数组 `["a", "b"]` 也可以写单个字符串 `"a"`
 fn deserialize_string_or_vec<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
@@ -242,7 +248,23 @@ pub struct ImportSymbol<'a> {
 impl<'a> ImportSymbol<'a> {
     #[must_use]
     pub fn new(raw_name: &'a str, target: SymbolTarget) -> Self {
-        let info = Self::parse_affixes(raw_name);
+        let strip_import_prefix = matches!(target, SymbolTarget::Coff | SymbolTarget::CoffX86);
+        let info = Self::parse_affixes(raw_name, target, strip_import_prefix);
+        let lookup = Self::platform_lookup(info.base, target);
+        Self {
+            raw: raw_name,
+            base: info.base,
+            lookup,
+            alt: info.imp_stripped,
+            form: info.form,
+            target,
+        }
+    }
+
+    /// 无平台上下文的函数名匹配入口：沿用兼容历史的导入前缀 / `@` 修饰剥离。
+    fn new_for_matching(raw_name: &'a str) -> Self {
+        let target = SymbolTarget::Unknown;
+        let info = Self::parse_affixes(raw_name, target, true);
         let lookup = Self::platform_lookup(info.base, target);
         Self {
             raw: raw_name,
@@ -328,47 +350,58 @@ impl<'a> ImportSymbol<'a> {
         if base.is_empty() {
             return base;
         }
-        match target {
-            // Mach-O 对象符号常带前导 `_`，dlsym 使用去前缀的逻辑名。
-            SymbolTarget::MachO => base
-                .strip_prefix('_')
-                .filter(|rest| !rest.is_empty())
-                .unwrap_or(base),
+        if target == SymbolTarget::CoffX86 && !base.as_bytes().starts_with(b"?") {
             // 32 位 COFF 的 cdecl / stdcall 会在对象符号前加 `_`；MSVC C++ `?` 修饰名保持原样。
-            SymbolTarget::CoffX86 if !base.as_bytes().starts_with(b"?") => base
-                .strip_prefix('_')
+            base.strip_prefix('_')
                 .filter(|rest| !rest.is_empty())
-                .unwrap_or(base),
-            _ => base,
+                .unwrap_or(base)
+        } else {
+            // Mach-O 的 IR 符号名即 dlsym 逻辑名，`_exit` / `__cxa_atexit`
+            // 不能剥离前导 `_`，否则会错解析成 `exit` / `_cxa_atexit`。
+            base
         }
     }
 
     /// 剥离 `\x01`、导入前缀、版本尾缀与 LLVM 优化后缀。
-    fn parse_affixes(raw: &str) -> AffixInfo<'_> {
+    fn parse_affixes(raw: &str, target: SymbolTarget, strip_import_prefix: bool) -> AffixInfo<'_> {
         let mut s = raw.strip_prefix('\x01').unwrap_or(raw);
         let mut form = ImportForm::Plain;
 
-        // 延迟加载槽必须先于普通 `__imp_` 判断，避免把 `__imp_load_foo` 误剥成 `load_foo`。
-        if let Some(rest) = s
-            .strip_prefix("__imp_load_")
-            .or_else(|| s.strip_prefix("_imp_load_"))
-        {
-            form = ImportForm::DelayLoad;
-            s = rest;
-        } else if let Some(rest) = s.strip_prefix("__imp_").or_else(|| s.strip_prefix("_imp_")) {
-            form = ImportForm::ImportPointer;
-            s = rest;
-        } else if let Some(rest) = s.strip_prefix("switch.table.") {
+        // `_imp_` / `__imp_` 仅属于 COFF（DLL 导入槽）；延迟加载槽必须先于普通
+        // `__imp_` 判断，避免把 `__imp_load_foo` 误剥成 `load_foo`。
+        if strip_import_prefix {
+            if let Some(rest) = s
+                .strip_prefix("__imp_load_")
+                .or_else(|| s.strip_prefix("_imp_load_"))
+            {
+                form = ImportForm::DelayLoad;
+                s = rest;
+            } else if let Some(rest) = s.strip_prefix("__imp_").or_else(|| s.strip_prefix("_imp_"))
+            {
+                form = ImportForm::ImportPointer;
+                s = rest;
+            }
+        }
+        if let Some(rest) = s.strip_prefix("switch.table.") {
             s = rest;
         }
 
         let imp_stripped = s;
 
         if !s.as_bytes().starts_with(b"?") {
-            // Windows x86 fastcall 前导 `@`，以及 ELF `@GLIBC` / stdcall `@12` 尾缀。
+            // Windows x86 fastcall 前导 `@`，以及 ELF 版本尾缀 / stdcall `@12` 尾缀。
             s = s.strip_prefix('@').unwrap_or(s);
             if let Some(at_idx) = memchr(b'@', s.as_bytes()) {
-                s = &s[..at_idx];
+                let strip_at = if target == SymbolTarget::Elf {
+                    // ELF 仅默认版本（`foo@@VER`）可截断为 `foo`；非默认版本
+                    // `foo@VER` 保留原名，交由白名单校验拦截而非盲目解析。
+                    s.as_bytes().get(at_idx + 1) == Some(&b'@')
+                } else {
+                    true
+                };
+                if strip_at {
+                    s = &s[..at_idx];
+                }
             }
         }
 
@@ -439,7 +472,7 @@ impl<'a> ImportSymbol<'a> {
 
 /// `[target_func]` 顶层配置。
 #[derive(Debug, Clone, Default, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct TargetFuncConfig {
     #[serde(default)]
     #[serde(alias = "rule")]
@@ -646,8 +679,36 @@ pub enum TargetDecision<'a> {
 impl TargetFuncConfig {
     pub(super) fn finalize(&mut self, cff_cfg: &ControlFlowFlatteningConfig) {
         self.rules.retain_mut(|rule| {
-            if rule.func.as_deref().is_some_and(|f| f.trim().is_empty()) {
-                rule.func = None;
+            if let Some(func) = rule.func.take() {
+                let trimmed = func.trim();
+                if trimmed.is_empty() {
+                    pwarn!(
+                        TAG,
+                        "[[target_func.rules]] 存在仅含空白的 func，已忽略该 func。"
+                    );
+                } else if trimmed.len() != func.len() {
+                    rule.func = Some(trimmed.to_owned());
+                } else {
+                    rule.func = Some(func);
+                }
+            }
+
+            if !rule.path.is_empty() {
+                let mut normalized = Vec::with_capacity(rule.path.len());
+                for segment in std::mem::take(&mut rule.path) {
+                    let trimmed = segment.trim();
+                    if trimmed.is_empty() {
+                        pwarn!(
+                            TAG,
+                            "[[target_func.rules]] 存在仅含空白的 path 段，已忽略该段。"
+                        );
+                    } else if trimmed.len() != segment.len() {
+                        normalized.push(trimmed.to_owned());
+                    } else {
+                        normalized.push(segment);
+                    }
+                }
+                rule.path = normalized;
             }
 
             if rule.is_empty() {
@@ -1097,13 +1158,13 @@ pub struct FuncSymbol<'a> {
     abi: SymAbi,
     decl: DeclKind,
     import: ImportSymbol<'a>,
-    parsed: OnceCell<&'static ParsedSym>,
+    parsed: OnceCell<Arc<ParsedSym>>,
 }
 
 impl<'a> FuncSymbol<'a> {
     #[inline]
     pub fn new(raw_name: &'a str) -> Self {
-        let import = ImportSymbol::new(raw_name, SymbolTarget::Unknown);
+        let import = ImportSymbol::new_for_matching(raw_name);
         let cleaned_raw = import.base;
         Self {
             original_raw: raw_name,
@@ -1151,13 +1212,10 @@ impl<'a> FuncSymbol<'a> {
     }
 
     #[inline]
-    fn parsed(&self) -> &'static ParsedSym {
-        self.parsed.get_or_init(|| {
-            if let Some(sym) = SYM_CACHE.get(self.cleaned_raw) {
-                return *sym;
-            }
-            ParsedSym::parse_and_cache(self.cleaned_raw)
-        })
+    fn parsed(&self) -> &ParsedSym {
+        self.parsed
+            .get_or_init(|| ParsedSym::parse_and_cache(self.cleaned_raw))
+            .as_ref()
     }
 }
 
@@ -1197,12 +1255,24 @@ impl ParsedSym {
 
     #[cold]
     #[inline(never)]
-    fn parse_and_cache(cleaned_raw: &str) -> &'static Self {
+    fn parse_and_cache(cleaned_raw: &str) -> Arc<Self> {
+        if let Some(sym) = SYM_CACHE.get(cleaned_raw) {
+            return Arc::clone(sym.value());
+        }
+        let parsed = Arc::new(Self::parse_owned(cleaned_raw));
+        let _guard = SYM_CACHE_INSERT_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(sym) = SYM_CACHE.get(cleaned_raw) {
+            return Arc::clone(sym.value());
+        }
+        // 达到容量上限后不再插入新条目，调用方继续使用本次解析结果。
+        if SYM_CACHE.len() >= SYM_CACHE_MAX_ENTRIES {
+            return parsed;
+        }
         let key: Box<str> = Box::from(cleaned_raw);
-        let parsed = Self::parse_owned(&key);
-        *SYM_CACHE
-            .entry(key)
-            .or_insert_with(|| Box::leak(Box::new(parsed)))
+        SYM_CACHE.insert(key, Arc::clone(&parsed));
+        parsed
     }
 
     fn parse_owned(cleaned_raw: &str) -> Self {
@@ -1221,7 +1291,7 @@ impl ParsedSym {
     }
 
     pub(crate) fn strip_compiler_affixes(s: &str) -> &str {
-        ImportSymbol::parse_affixes(s).base
+        ImportSymbol::parse_affixes(s, SymbolTarget::Unknown, true).base
     }
 
     fn tokenize(full: &str, segments: &mut [(u16, u16); MAX_PATH_SEGMENTS]) -> (u8, bool) {
@@ -1603,16 +1673,42 @@ mod tests {
         assert_eq!(elf_versioned.alt_name(), Some("foo@@GLIBC_2.2.5"));
         assert_eq!(elf_versioned.candidates().count(), 1);
 
+        // ELF 非默认版本不盲目截断为 `foo`，避免解析到错误的默认版本符号。
+        let elf_non_default = ImportSymbol::new("foo@GLIBC_2.2.5", SymbolTarget::Elf);
+        assert_eq!(elf_non_default.lookup_name(), "foo@GLIBC_2.2.5");
+        assert_eq!(elf_non_default.alt_name(), None);
+        assert_eq!(elf_non_default.candidates().count(), 1);
+
         let elf_cpp = ImportSymbol::new("_ZN3foo3barEv", SymbolTarget::Elf);
         assert_eq!(elf_cpp.lookup_name(), "_ZN3foo3barEv");
 
-        let macho_c = ImportSymbol::new("_malloc", SymbolTarget::MachO);
-        assert_eq!(macho_c.lookup_name(), "malloc");
-        assert_eq!(macho_c.alt_name(), Some("_malloc"));
-        assert_eq!(macho_c.candidates().count(), 1);
+        // Mach-O IR 符号名即 dlsym 逻辑名，不剥离前导下划线。
+        for (raw, expected) in [
+            ("_exit", "_exit"),
+            ("exit", "exit"),
+            ("__cxa_atexit", "__cxa_atexit"),
+            ("malloc", "malloc"),
+        ] {
+            let sym = ImportSymbol::new(raw, SymbolTarget::MachO);
+            assert_eq!(sym.lookup_name(), expected, "Mach-O 符号 {raw} 归一化错误");
+            assert_eq!(sym.alt_name(), None);
+            assert_eq!(sym.candidates().count(), 1);
+            assert!(!sym.is_import_slot());
+        }
 
         let macho_cpp = ImportSymbol::new("__ZN3foo3barEv", SymbolTarget::MachO);
-        assert_eq!(macho_cpp.lookup_name(), "_ZN3foo3barEv");
+        assert_eq!(macho_cpp.lookup_name(), "__ZN3foo3barEv");
+
+        // `__imp_` / `__imp_load_` 仅在 COFF 生效。
+        for target in [SymbolTarget::Elf, SymbolTarget::MachO, SymbolTarget::Wasm] {
+            let imp = ImportSymbol::new("__imp_getenv", target);
+            assert_eq!(imp.lookup_name(), "__imp_getenv");
+            assert!(!imp.is_import_slot());
+            assert_eq!(imp.form(), ImportForm::Plain);
+            let delay = ImportSymbol::new("__imp_load_bar", target);
+            assert_eq!(delay.lookup_name(), "__imp_load_bar");
+            assert!(!delay.is_delay_load());
+        }
 
         let coff_x64 = ImportSymbol::new("VirtualAlloc", SymbolTarget::Coff);
         assert_eq!(coff_x64.lookup_name(), "VirtualAlloc");
@@ -1636,6 +1732,45 @@ mod tests {
 
         let no_mangle = ImportSymbol::new("\x01my_asm_label", SymbolTarget::Elf);
         assert_eq!(no_mangle.lookup_name(), "my_asm_label");
+    }
+
+    #[test]
+    fn test_target_func_finalize_normalizes_whitespace() {
+        let mut cfg: TargetFuncConfig = toml::from_str(
+            r#"
+            [[rules]]
+            func = " mix64 "
+            path = [" demo "]
+
+            [[rules]]
+            func = "   "
+            path = [" demo ", "   "]
+
+            [[rules]]
+            func = "   "
+            path = ["   "]
+            "#,
+        )
+        .expect("target_func 配置应当成功解析");
+
+        cfg.finalize(&ControlFlowFlatteningConfig::default());
+
+        assert_eq!(cfg.rules.len(), 2);
+        assert_eq!(cfg.rules[0].func.as_deref(), Some("mix64"));
+        assert_eq!(cfg.rules[0].path, vec!["demo".to_string()]);
+        assert!(cfg.rules[0].matches("demo::mix64"));
+
+        assert_eq!(cfg.rules[1].func, None);
+        assert_eq!(cfg.rules[1].path, vec!["demo".to_string()]);
+        assert!(cfg.rules[1].matches("demo::anything"));
+    }
+
+    #[test]
+    fn test_parsed_sym_cache_reuses_entries() {
+        let first = ParsedSym::parse_and_cache("demo::cache_probe");
+        let second = ParsedSym::parse_and_cache("demo::cache_probe");
+        assert!(Arc::ptr_eq(&first, &second));
+        assert!(SYM_CACHE.len() <= SYM_CACHE_MAX_ENTRIES);
     }
 
     #[test]

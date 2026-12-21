@@ -255,6 +255,17 @@ mod tests {
     }
 
     #[test]
+    fn macho_whitelist_hits_logical_c_symbols_without_extra_underscore() {
+        for name in ["_exit", "exit", "__cxa_atexit", "malloc"] {
+            assert!(
+                is_whitelisted(name, SymbolTarget::MachO),
+                "Mach-O 逻辑符号 {name} 应命中白名单"
+            );
+        }
+        assert!(!is_whitelisted("_malloc", SymbolTarget::MachO));
+    }
+
+    #[test]
     fn unknown_target_falls_back_to_all_partitions() {
         assert!(is_whitelisted("malloc", SymbolTarget::Unknown));
         assert!(is_whitelisted("VirtualAlloc", SymbolTarget::Unknown));

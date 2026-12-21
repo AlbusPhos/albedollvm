@@ -62,7 +62,7 @@ impl ObfDataElement for u128 {
 
 /// `[slice_obfuscation]` 顶层配置
 #[derive(Debug, Clone, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct SliceObfuscationConfig {
     pub enabled: bool,
     /// 单函数栈解密最大字节预算（0 表示全部使用 Lazy 静态堆模式）。
@@ -92,7 +92,7 @@ impl Default for SliceObfuscationConfig {
 
 /// `[[slice_obfuscation.rules]]`。
 #[derive(Debug, Clone, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct SliceRuleConfig {
     pub name: String,
     #[serde(deserialize_with = "crate::utils::conf::clamped_de::u8")]
@@ -354,7 +354,7 @@ impl SliceRuleConfig {
                     }
                 }
             } else if has_b64 {
-                for b64 in &self.subb64 {
+                for (sub_idx, b64) in self.subb64.iter().enumerate() {
                     let trimmed = b64.trim();
                     let decoded = STANDARD
                         .decode(trimmed)
@@ -372,13 +372,13 @@ impl SliceRuleConfig {
                             );
                             return false;
                         }
-                        Err(err) => {
+                        Err(_) => {
                             pwarn!(
                                 TAG,
-                                "[[slice_obfuscation.rules]] 规则 '{}' 的 subb64 ('{}') 解码失败 ({})，已忽略该规则。",
+                                "[[slice_obfuscation.rules]] 规则 '{}' 的第 {} 个 subb64 项（长度 {} 字节）解码失败，已忽略该规则。",
                                 self.name,
-                                b64,
-                                err
+                                sub_idx,
+                                b64.len()
                             );
                             return false;
                         }
@@ -390,12 +390,12 @@ impl SliceRuleConfig {
                         self.compiled_subbytes
                             .push(Finder::new(&bytes).into_owned());
                     }
-                    Err(bad_val) => {
+                    Err(bad_idx) => {
                         pwarn!(
                             TAG,
-                            "[[slice_obfuscation.rules]] 规则 '{}' 的 subarr 元素 {:#x} 超出 {}-bit 无符号整数范围，已忽略。",
+                            "[[slice_obfuscation.rules]] 规则 '{}' 的 subarr 第 {} 个元素超出 {}-bit 无符号整数范围，已忽略。",
                             self.name,
-                            bad_val,
+                            bad_idx,
                             self.width
                         );
                         return false;
@@ -465,12 +465,13 @@ impl SliceRuleConfig {
             match BytesRegex::new(pattern) {
                 Ok(re) => self.compiled_regex = Some(re),
                 Err(err) => {
+                    let reason = super::regex_error_reason(&err);
                     pwarn!(
                         TAG,
-                        "[[slice_obfuscation.rules]] 规则 '{}' 的正则 '{}' 编译失败: {}，已忽略。",
+                        "[[slice_obfuscation.rules]] 规则 '{}' 的正则编译失败（模式长度 {} 字节，原因: {}），已忽略。",
                         self.name,
-                        pattern,
-                        err
+                        pattern.len(),
+                        reason
                     );
                     return false;
                 }
@@ -555,26 +556,26 @@ fn encode_substr_ne_bytes(s: &str, width: u8) -> Vec<u8> {
     }
 }
 
-/// 按 `width` 校验范围并展开为机器端序字节序列。
-fn encode_subarr_ne_bytes(items: &[u128], width: u8) -> Result<Vec<u8>, u128> {
+/// 按 `width` 校验范围并展开为机器端序字节序列；失败返回越界元素下标。
+fn encode_subarr_ne_bytes(items: &[u128], width: u8) -> Result<Vec<u8>, usize> {
     let elem_bytes = usize::from(width / 8);
     let mut out = Vec::with_capacity(items.len() * elem_bytes);
-    for &v in items {
+    for (idx, &v) in items.iter().enumerate() {
         match width {
             8 => {
-                let x = u8::try_from(v).map_err(|_| v)?;
+                let x = u8::try_from(v).map_err(|_| idx)?;
                 out.extend_from_slice(&x.to_ne_bytes());
             }
             16 => {
-                let x = u16::try_from(v).map_err(|_| v)?;
+                let x = u16::try_from(v).map_err(|_| idx)?;
                 out.extend_from_slice(&x.to_ne_bytes());
             }
             32 => {
-                let x = u32::try_from(v).map_err(|_| v)?;
+                let x = u32::try_from(v).map_err(|_| idx)?;
                 out.extend_from_slice(&x.to_ne_bytes());
             }
             64 => {
-                let x = u64::try_from(v).map_err(|_| v)?;
+                let x = u64::try_from(v).map_err(|_| idx)?;
                 out.extend_from_slice(&x.to_ne_bytes());
             }
             128 => {

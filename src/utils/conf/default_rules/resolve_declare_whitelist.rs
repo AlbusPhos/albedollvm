@@ -12,15 +12,33 @@
 // 首次查询时由 LazyLock 懒解压。
 
 use std::sync::LazyLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use crate::pwarn;
+
+use super::super::TAG;
 
 static ELF_SYMBOLS_LZ4: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/elf.symbols.lz4"));
 static MACHO_SYMBOLS_LZ4: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/macho.symbols.lz4"));
 static COFF_SYMBOLS_LZ4: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/coff.symbols.lz4"));
 
+static DECOMPRESS_FAILED_WARNED: AtomicBool = AtomicBool::new(false);
+
 fn decompress(name: &str, bytes: &[u8]) -> Box<[u8]> {
-    lz4_flex::decompress_size_prepended(bytes)
-        .unwrap_or_else(|err| panic!("{name} 白名单 LZ4 解压失败: {err:?}"))
-        .into_boxed_slice()
+    match lz4_flex::decompress_size_prepended(bytes) {
+        Ok(data) => data.into_boxed_slice(),
+        Err(err) => {
+            if !DECOMPRESS_FAILED_WARNED.swap(true, Ordering::Relaxed) {
+                pwarn!(
+                    TAG,
+                    "{} 白名单 LZ4 解压失败，已降级为空白名单（所有符号均不进入动态解析）: {:?}",
+                    name,
+                    err
+                );
+            }
+            Vec::new().into_boxed_slice()
+        }
+    }
 }
 
 /// ELF 目标（Linux / Android）的系统库白名单。
@@ -34,3 +52,13 @@ pub(crate) static MACHO_SYMBOLS: LazyLock<Box<[u8]>> =
 /// COFF 目标（Windows MSVC / MinGW）的系统库白名单。
 pub(crate) static COFF_SYMBOLS: LazyLock<Box<[u8]>> =
     LazyLock::new(|| decompress("COFF", COFF_SYMBOLS_LZ4));
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_lz4_degrades_to_empty_whitelist() {
+        assert!(decompress("测试", b"not-lz4-data").is_empty());
+    }
+}

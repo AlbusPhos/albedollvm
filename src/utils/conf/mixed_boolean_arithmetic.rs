@@ -82,6 +82,16 @@ impl MixedBooleanArithmeticRuleConfig {
         {
             pwarn!(TAG, "{} min_bitwidth = {} 过小，已修正为 2。", context, v);
             self.min_bitwidth = Some(2);
+        } else if let Some(v) = self.min_bitwidth
+            && v > 64
+        {
+            pwarn!(
+                TAG,
+                "{} min_bitwidth = {} 超出上限 64，已截断为 64。",
+                context,
+                v
+            );
+            self.min_bitwidth = Some(64);
         }
     }
 }
@@ -150,6 +160,13 @@ impl MixedBooleanArithmeticConfig {
                 self.min_bitwidth
             );
             self.min_bitwidth = 2;
+        } else if self.min_bitwidth > 64 {
+            pwarn!(
+                TAG,
+                "[mixed_boolean_arithmetic] min_bitwidth = {} 超出上限 64，已截断为 64。",
+                self.min_bitwidth
+            );
+            self.min_bitwidth = 64;
         }
     }
 }
@@ -189,6 +206,23 @@ mod tests {
         assert_eq!(cfg.skip_total_insts, 0);
         assert_eq!(cfg.max_replaced_insts, 1);
         assert_eq!(cfg.min_bitwidth, 2);
+    }
+
+    #[test]
+    fn finalize_clamps_min_bitwidth_upper_bound() {
+        let mut cfg = MixedBooleanArithmeticConfig {
+            min_bitwidth: 128,
+            ..Default::default()
+        };
+        cfg.finalize();
+        assert_eq!(cfg.min_bitwidth, 64);
+
+        let mut rule = MixedBooleanArithmeticRuleConfig {
+            min_bitwidth: Some(128),
+            ..Default::default()
+        };
+        rule.finalize(0);
+        assert_eq!(rule.min_bitwidth, Some(64));
     }
 
     #[test]

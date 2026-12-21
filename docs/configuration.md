@@ -10,6 +10,8 @@
 
 显式配置读取或 TOML 解析失败时输出告警并直接回退内置默认配置（不会再尝试当前目录的 `ollvm.toml`）。配置在插件进程内通过 `LazyLock` 只加载一次，并依次调用各模块的 `finalize()` 做校验与归一。
 
+所有配置结构体（顶层 `OllvmConfig`、各 Pass 配置段、`[[target_func.rules]]` 与各规则条目）均启用 `deny_unknown_fields`：出现未知字段时整份配置在 TOML 解析阶段即被拒绝并回退内置默认配置，不会静默忽略拼写错误或已移除字段。配置告警日志仅输出文件名、规则名 / 索引、长度与脱敏摘要，不回显完整路径、正则表达式或 Base64 原值。
+
 完整示例配置见仓库根目录的 [`ollvm.toml`](../ollvm.toml)。
 
 ## 顶层配置结构
@@ -44,11 +46,11 @@ talc_heap_size = 4194304            # 4096..=1 GiB，别名 heap_size
 |---|---|---|
 | `toolchain` | `"stable"` | 合法形式：`stable`、`beta`、`nightly`（三者均可带 `-YYYY-MM-DD` 日期后缀）或版本号 `X.Y[.Z]`；可带前导 `+`；无效值告警并回退 `stable` |
 | `target` | 无 | 可选目标三元组（2~4 段）；空值视为未设置 |
-| `target_dir` | 临时目录下 `albedollvm/target_YYYY_MM_DD` | 必须是 POSIX / Windows 盘符 / UNC 绝对路径，不能包含 `.` / `..` 段；别名 `build_dir` |
+| `target_dir` | 临时目录下 `albedollvm/target_YYYY_MM_DD` | 必须是当前宿主平台支持的绝对路径（非 Windows 宿主仅接受 POSIX 绝对路径；Windows 宿主额外接受盘符与 UNC 路径），不能包含 `.` / `..` 段；非 Windows 宿主上的 Windows 盘符 / UNC 路径会被拒绝并回退默认目录；别名 `build_dir` |
 | `allocator` | `"talc"` | `"talc"` / `"libc"` / `"std"`；用于运行期桩生成的临时工程（`talc` / `libc` 为 no_std 工程） |
 | `talc_heap_size` | `4194304`（4 MiB） | `talc` 静态堆大小，合法范围 `4096` ~ `1073741824` 字节；别名 `heap_size` |
 
-`target_dir` 下的 `target_cache` 会被复用于 rs2ir 生成的临时工程；分配器变化会切换 `Cargo.lock` 缓存标签（`Cargo.lock.<allocator>.cache`），`mem_builtins` 缓存按工具链 + 目标隔离，其余临时工程共享同一 target 缓存目录（由 Cargo 自身指纹处理工具链变化）。
+`target_dir` 下的 `target_cache` 会被复用于 rs2ir 生成的临时工程；分配器变化会切换 `Cargo.lock` 缓存标签（`Cargo.lock.<allocator>.cache`），`mem_builtins` 缓存按工具链 + 目标隔离，其余临时工程共享同一 target 缓存目录（由 Cargo 自身指纹处理工具链变化）。默认临时目录的回退值同样通过 `is_valid_target_dir` 校验，避免产生相对路径或含非法字符的目录。
 
 ### `[[target_func.rules]]`
 
@@ -144,7 +146,7 @@ pred_level = "mixed"
 | `invoke_pct` | `Option<u8>` | `invoke` 正常边 trampoline 纠缠的概率（0..=100，越界截断） |
 | `twin_pct` | `Option<u8>` | 无条件边改写为运行期语义双胞胎分支的概率（0..=100，越界截断） |
 
-`[basic_block_split]` 的 `enabled` 与 `other_pct` 是 Pass 级/未命中规则时的全局字段，不能写入 `basic_block_split` 规则表；`[control_flow_entanglement]`、`[control_flow_flattening]`、`[anti_disassembly]`、`[mixed_boolean_arithmetic]` 与 `[affine_encoding]` 的 `enabled`、`other_pct` 同样不能写入各自规则表。
+`[basic_block_split]` 的 `enabled` 与 `other_pct` 是 Pass 级/未命中规则时的全局字段，不能写入 `basic_block_split` 规则表；`[control_flow_entanglement]`、`[control_flow_flattening]`、`[anti_disassembly]`、`[mixed_boolean_arithmetic]` 与 `[affine_encoding]` 的 `enabled`、`other_pct` 同样不能写入各自规则表。`mixed_boolean_arithmetic` 与 `affine_encoding` 的 `min_bitwidth` 在 `finalize()` 中限制到 `2..=64`：小于 2 修正为 2，大于 64 截断为 64 并告警。
 
 > `bbs` 与 `cfe` 是两个独立 Pass：`passes = { basic_block_split = {...} }` 只把函数显式分配给 `bbs`，会让 `cfe` 认为函数已被指定给其他 Pass 而跳过；需要同时生效时请在同一规则中同时列出两个键（或使用空 `passes` 通配规则）。推荐 `-C passes=bbs,cfe`。
 
@@ -155,10 +157,10 @@ pred_level = "mixed"
 - 否则取第一条命中的启用规则；显式指定给其他 Pass 的符号会让当前 Pass 跳过；
 - 同一规则中可同时列出多个 Pass，各 Pass 只读取自己的专有配置；
 - 未命中任何规则时返回 `Abstain`，交由 Pass 自身的 `other_pct` 概率参数决定；
-- `func` 与 `path` 均为空的规则会在 `finalize()` 中被忽略；Pass 专有配置按各自规则在 `finalize()` 中校验与截断。
+- `func` 与 `path` 均为空的规则会在 `finalize()` 中被忽略；`func` 与 `path` 各段在 `finalize()` 中做首尾空白裁剪，裁剪后为空的项会告警并丢弃（规则因此无目标的按空规则忽略）；Pass 专有配置按各自规则在 `finalize()` 中校验与截断。
 
 ## 配置编写规范（贡献者）
 
-配置结构体需使用 `#[serde(default)]` 并手写 `impl Default`；校验与归一放在 `finalize()` 中（只告警并就地修正，禁止 panic）。完整规范见 [CONTRIBUTING.md](../CONTRIBUTING.md) §4.1。
+配置结构体需使用 `#[serde(default)]` 并手写 `impl Default`，统一加 `deny_unknown_fields` 拒绝未知字段；校验与归一放在 `finalize()` 中（只告警并就地修正，禁止 panic）。完整规范见 [CONTRIBUTING.md](../CONTRIBUTING.md) §4.1。
 
 - 数值字段（`u8` / `usize` 及其可选规则覆盖字段）反序列化时接受越界或负数值并饱和截断（负数截为 0，`u8` 上限截为 255），随后由各配置段 `finalize()` 继续归一（如百分比截断至 `0..=100`）；只有语法或类型错误（如字符串写在整数字段）才会触发整份配置回退默认值。

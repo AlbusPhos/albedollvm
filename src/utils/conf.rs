@@ -24,7 +24,7 @@ pub mod target_func;
 
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 use crate::{pdebug, pinfo, pwarn};
@@ -76,8 +76,34 @@ const DEFAULT_CONFIG_FILE: &str = "ollvm.toml";
 /// 全局唯一配置实例，编译期仅加载一次。
 pub static CONFIG: LazyLock<OllvmConfig> = LazyLock::new(OllvmConfig::load);
 
+/// 配置路径日志只展示文件名（超长截断），避免泄露用户目录结构。
+fn config_path_label(path: &Path) -> String {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "<unnamed>".to_owned());
+    const MAX_LABEL_CHARS: usize = 64;
+    let mut chars = name.chars();
+    let truncated: String = chars.by_ref().take(MAX_LABEL_CHARS).collect();
+    if chars.next().is_some() {
+        format!("{truncated}…")
+    } else {
+        truncated
+    }
+}
+
+/// 将正则编译错误归类为安全摘要，避免错误文本回显模式内容（如命名分组）。
+fn regex_error_reason(err: &regex::Error) -> String {
+    match err {
+        regex::Error::CompiledTooBig(limit) => format!("超出大小上限 {} 字节", limit),
+        regex::Error::Syntax(_) => "正则语法错误".to_owned(),
+        _ => "其他正则编译错误".to_owned(),
+    }
+}
+
 #[derive(Debug, Default, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct OllvmConfig {
     pub rust_toolchain: rust_toolchain::RustToolchainConfig,
     pub rust_remove_panic: rust_remove_panic::RustRemovePanicConfig,
@@ -118,27 +144,29 @@ impl OllvmConfig {
             .unwrap_or_else(|| (PathBuf::from(DEFAULT_CONFIG_FILE), false));
 
         if !path.exists() {
+            let label = config_path_label(&path);
             if is_explicit {
                 pwarn!(
                     TAG,
                     "环境变量 {} 指定的配置文件不存在: {}，将使用默认配置。",
                     CONFIG_PATH_ENV,
-                    path.display()
+                    label
                 );
             } else {
-                pdebug!(TAG, "未检测到 {}，使用内置默认配置。", path.display());
+                pdebug!(TAG, "未检测到 {}，使用内置默认配置。", label);
             }
             return Self::default();
         }
 
+        let path_label = config_path_label(&path);
         let content = match fs::read_to_string(&path) {
             Ok(c) => c,
             Err(err) => {
                 pwarn!(
                     TAG,
-                    "无法读取配置文件 {}: {}，将使用默认配置。",
-                    path.display(),
-                    err
+                    "无法读取配置文件 {}: {:?}，将使用默认配置。",
+                    path_label,
+                    err.kind()
                 );
                 return Self::default();
             }
@@ -146,15 +174,21 @@ impl OllvmConfig {
 
         match toml::from_str::<Self>(&content) {
             Ok(cfg) => {
-                pdebug!(TAG, "已加载配置文件: {}", path.display());
+                pdebug!(TAG, "已加载配置文件: {}", path_label);
                 cfg
             }
             Err(err) => {
+                let reason = if err.span().is_some() {
+                    let summary = err.to_string();
+                    summary.lines().next().unwrap_or("TOML 解析错误").to_owned()
+                } else {
+                    "TOML 字段类型或约束校验失败".to_owned()
+                };
                 pwarn!(
                     TAG,
                     "配置文件 {} 解析失败: {}，将使用默认配置。",
-                    path.display(),
-                    err
+                    path_label,
+                    reason
                 );
                 Self::default()
             }
@@ -271,6 +305,49 @@ mod tests {
             "#,
         );
         assert!(mixed.is_err());
+    }
+
+    #[test]
+    fn test_unknown_fields_are_rejected_everywhere() {
+        for raw in [
+            "unknown_top_level = 1\n",
+            "[rust_toolchain]\nunknown_field = 1\n",
+            "[rust_toolchain]\nbuild_dir_typo = 1\n",
+            "[rust_remove_panic]\nunknown_field = 1\n",
+            "[remove_leak]\nunknown_field = 1\n",
+            "[[remove_leak.rules]]\nname = \"x\"\nregex = \"a\"\nunknown_field = 1\n",
+            "[slice_obfuscation]\nunknown_field = 1\n",
+            "[[slice_obfuscation.rules]]\nname = \"x\"\nsubstr = [\"a\"]\nunknown_field = 1\n",
+            "[resolve_declare]\nunknown_field = 1\n",
+            "[target_func]\nunknown_field = 1\n",
+            "[[target_func.rules]]\nfunc = \"x\"\nunknown_field = 1\n",
+        ] {
+            assert!(
+                toml::from_str::<OllvmConfig>(raw).is_err(),
+                "应拒绝未知字段:\n{raw}"
+            );
+        }
+
+        // 已有别名字段不受 deny_unknown_fields 影响。
+        let cfg: OllvmConfig = toml::from_str(
+            r#"
+            [rust_toolchain]
+            build_dir = "/tmp/albedollvm"
+            heap_size = 8192
+            "#,
+        )
+        .expect("别名字段应正常解析");
+        assert_eq!(cfg.rust_toolchain.target_dir, "/tmp/albedollvm");
+        assert_eq!(cfg.rust_toolchain.talc_heap_size, 8192);
+    }
+
+    #[test]
+    fn test_config_path_label_redacts_directories() {
+        assert_eq!(
+            config_path_label(Path::new("/home/alice/secret/ollvm.toml")),
+            "ollvm.toml"
+        );
+        assert_eq!(config_path_label(Path::new("/")), "<unnamed>");
     }
 
     #[test]

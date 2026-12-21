@@ -40,7 +40,7 @@ impl ResolveDeclareRuleConfig {
 
 /// `[resolve_declare]` 顶层配置。
 #[derive(Debug, Clone, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct ResolveDeclareConfig {
     pub enabled: bool,
     /// 未命中 target_func 规则时的默认混淆等级：`0` 为 `obfstr`，`1..=3` 为 `obfstr2`。

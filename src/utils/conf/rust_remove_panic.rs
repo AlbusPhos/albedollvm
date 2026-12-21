@@ -22,7 +22,7 @@ pub enum PanicMode {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct RustRemovePanicConfig {
     pub enabled: bool,
     pub mode: PanicMode,

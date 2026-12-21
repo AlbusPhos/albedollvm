@@ -18,7 +18,7 @@ use super::TAG;
 use crate::pwarn;
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct RemoveLeakConfig {
     pub enabled: bool,
     /// 是否启用内置规则（HomeDir / RustcLibrary / SrcPath / RustPanicAndBacktrace / TokioRuntimeFingerprint）。
@@ -79,10 +79,7 @@ impl RemoveLeakConfig {
             self.rules = custom_rules;
         }
 
-        let mut idx = 0usize;
-        for rule in &mut self.rules {
-            let current_idx = idx;
-            idx += 1;
+        for (current_idx, rule) in self.rules.iter_mut().enumerate() {
             if rule.name.trim().is_empty() {
                 rule.name = format!("unnamed_{current_idx}");
             }
@@ -179,7 +176,7 @@ impl RemoveLeakConfig {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct LeakRuleConfig {
     /// 规则名（与内置规则同名可覆盖内置规则）。
     pub name: String,
@@ -293,12 +290,13 @@ impl LeakRuleConfig {
                 true
             }
             Err(err) => {
+                let reason = super::regex_error_reason(&err);
                 pwarn!(
                     TAG,
-                    "[[remove_leak.rules]] 规则 '{}' 正则编译失败，已跳过: {} (错误: {})",
+                    "[[remove_leak.rules]] 规则 '{}' 正则编译失败，已跳过 (模式长度 {} 字节, 原因: {})",
                     self.name,
-                    self.regex,
-                    err
+                    self.regex.len(),
+                    reason
                 );
                 false
             }
