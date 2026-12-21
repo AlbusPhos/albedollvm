@@ -153,10 +153,17 @@ impl<'ctx> Terminator<'ctx> {
         }
     }
 
+    /// 使用显式函数类型构建终止调用（兼容签名不一致的已有声明与 CallBr）。
+    ///
+    /// # Safety
+    /// `original` 必须是当前模块中存活的 Call/Invoke/CallBr 指令，且
+    /// `self.callee_fn` / `self.callee_ty` 与所属模块处于同一 `LLVMContext`。
     unsafe fn build_call_with_explicit_type(
         &self,
         original: InstructionValue<'ctx>,
     ) -> CallSiteValue<'ctx> {
+        // SAFETY: 调用方保证 `original` 存活且与 `self` 同属当前上下文；
+        // 以下 raw 调用仅创建临时 builder/bundle 并插入单条终止调用。
         unsafe {
             let original_ref = original.as_value_ref();
             let callee_ref = self.callee_fn.as_value_ref();
@@ -236,9 +243,11 @@ fn find_direct_call_site(target: FunctionValue) -> Option<InstructionValue> {
                 instruction.get_opcode(),
                 InstructionOpcode::Call | InstructionOpcode::Invoke | InstructionOpcode::CallBr
             )
-            && unsafe { LLVMGetCalledValue(instruction.as_value_ref()) == target_ref }
         {
-            return Some(instruction);
+            // SAFETY: instruction 来自 target 的 Use 链且 opcode 已过滤为调用类指令，仍存活。
+            if unsafe { LLVMGetCalledValue(instruction.as_value_ref()) == target_ref } {
+                return Some(instruction);
+            }
         }
         use_ = next_use;
     }
@@ -250,6 +259,8 @@ fn gut_function<'ctx>(
     builder: &Builder<'ctx>,
     function: FunctionValue<'ctx>,
 ) {
+    // SAFETY: 调用方已确认 function 是本模块内的已定义函数（非声明），删除函数体后
+    // 符号本身仍由 Module 持有，后续会在新入口块中重建终止路径。
     unsafe {
         function.delete_body();
     }

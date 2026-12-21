@@ -15,22 +15,23 @@ use llvm_pass::inkwell::values::{
     ArrayValue, AsValueRef, BasicValue, BasicValueEnum, GlobalValue, InstructionValue,
 };
 use llvm_pass::llvm_sys::core::{
-    LLVMBuildMemSet, LLVMConstInt, LLVMConstIntGetZExtValue, LLVMCountIncoming,
-    LLVMCreateBuilderInContext, LLVMDeleteGlobal, LLVMDisposeBuilder, LLVMDisposeMessage,
-    LLVMGetAggregateElement, LLVMGetAlignment, LLVMGetBasicBlockParent,
+    LLVMBuildMemSet, LLVMConstInt, LLVMConstIntGetZExtValue, LLVMCountBasicBlocks,
+    LLVMCountIncoming, LLVMCreateBuilderInContext, LLVMDeleteGlobal, LLVMDisposeBuilder,
+    LLVMDisposeMessage, LLVMGetAggregateElement, LLVMGetAlignment, LLVMGetBasicBlockParent,
     LLVMGetCallSiteEnumAttribute, LLVMGetCalledValue, LLVMGetElementType, LLVMGetEntryBasicBlock,
     LLVMGetEnumAttributeAtIndex, LLVMGetEnumAttributeKindForName, LLVMGetEnumAttributeValue,
-    LLVMGetFirstInstruction, LLVMGetFirstUse, LLVMGetIncomingValue, LLVMGetInstructionOpcode,
-    LLVMGetInstructionParent, LLVMGetIntTypeWidth, LLVMGetModuleContext, LLVMGetNextInstruction,
-    LLVMGetNextUse, LLVMGetNumArgOperands, LLVMGetNumOperands, LLVMGetOperand,
-    LLVMGetPointerAddressSpace, LLVMGetTypeKind, LLVMGetUser, LLVMGetValueName2,
+    LLVMGetFirstBasicBlock, LLVMGetFirstInstruction, LLVMGetFirstUse, LLVMGetIncomingValue,
+    LLVMGetInstructionOpcode, LLVMGetInstructionParent, LLVMGetIntTypeWidth, LLVMGetModuleContext,
+    LLVMGetNextBasicBlock, LLVMGetNextInstruction, LLVMGetNextUse, LLVMGetNumArgOperands,
+    LLVMGetNumOperandBundles, LLVMGetNumOperands, LLVMGetOperand, LLVMGetPointerAddressSpace,
+    LLVMGetTailCallKind, LLVMGetTypeKind, LLVMGetUser, LLVMGetValueName2, LLVMInt1TypeInContext,
     LLVMInt8TypeInContext, LLVMIsAConstantArray, LLVMIsAConstantDataArray, LLVMIsAConstantExpr,
     LLVMIsAConstantInt, LLVMIsAFunction, LLVMIsAInstruction, LLVMIsATerminatorInst,
     LLVMPositionBuilderBefore, LLVMPrintValueToString, LLVMRemoveCallSiteEnumAttribute,
-    LLVMRemoveEnumAttributeAtIndex, LLVMSetAlignment, LLVMSetOperand, LLVMSetVolatile, LLVMTypeOf,
+    LLVMRemoveEnumAttributeAtIndex, LLVMSetAlignment, LLVMSetOperand, LLVMTypeOf,
 };
 use llvm_pass::llvm_sys::prelude::{LLVMBasicBlockRef, LLVMContextRef, LLVMValueRef};
-use llvm_pass::llvm_sys::{LLVMAttributeIndex, LLVMOpcode, LLVMTypeKind};
+use llvm_pass::llvm_sys::{LLVMAttributeIndex, LLVMOpcode, LLVMTailCallKind, LLVMTypeKind};
 use llvm_pass::{ModulePass, ModuleRef, PreservedAnalyses};
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -212,6 +213,8 @@ fn collect_instruction_users(global_ref: LLVMValueRef) -> (Vec<LLVMValueRef>, bo
 
 /// 将指令操作数中直接引用或经 `ConstantExpr` 间接引用的常量替换为运行期值。
 /// `call_val_ref` 为解密调用结果，作为 `ConstantExpr` 物化的运行期叶子。
+// 参数较多用于直接传递日志上下文，避免为单一调用点引入额外结构体。
+#[allow(clippy::too_many_arguments)]
 unsafe fn replace_uses_with_runtime_value(
     user: LLVMValueRef,
     global_ref: LLVMValueRef,
@@ -501,12 +504,71 @@ unsafe fn instruction_in_funclet_region(
     }
 }
 
+/// 被调值是否为 `llvm.memcpy.*` / `llvm.memmove.*` / `llvm.memcmp.*` 声明。
+///
+/// 名称必须按 `.` 分段精确匹配且被调函数不得带函数体：同名定义或仅前缀相似的
+/// 普通函数可能读取/逃逸栈指针，不能享受只读内存 intrinsic 豁免。
+unsafe fn is_supported_mem_intrinsic_decl(callee_fn: LLVMValueRef) -> bool {
+    unsafe {
+        if LLVMCountBasicBlocks(callee_fn) != 0 {
+            return false;
+        }
+        let mut name_len = 0usize;
+        let name_ptr = LLVMGetValueName2(callee_fn, &mut name_len);
+        if name_ptr.is_null() || name_len == 0 {
+            return false;
+        }
+        let name = std::slice::from_raw_parts(name_ptr as *const u8, name_len);
+        let mut segments = name.split(|&b| b == b'.');
+        let Some(namespace) = segments.next() else {
+            return false;
+        };
+        if namespace != b"llvm" {
+            return false;
+        }
+        let Some(kind) = segments.next() else {
+            return false;
+        };
+        matches!(kind, b"memcpy" | b"memmove" | b"memcmp") && segments.next().is_some()
+    }
+}
+
+/// 函数内存在 `musttail` 调用时禁止栈模式：`musttail` 必须紧邻 `ret`，
+/// 返回前插入擦除指令会破坏该约束。
+unsafe fn function_has_musttail_call(func_ref: LLVMValueRef) -> bool {
+    unsafe {
+        let mut bb = LLVMGetFirstBasicBlock(func_ref);
+        while !bb.is_null() {
+            let mut inst = LLVMGetFirstInstruction(bb);
+            while !inst.is_null() {
+                if LLVMGetInstructionOpcode(inst) == LLVMOpcode::LLVMCall
+                    && LLVMGetTailCallKind(inst) == LLVMTailCallKind::LLVMTailCallKindMustTail
+                {
+                    return true;
+                }
+                inst = LLVMGetNextInstruction(inst);
+            }
+            bb = LLVMGetNextBasicBlock(bb);
+        }
+        false
+    }
+}
+
 /// 检查调用传参是否不会造成栈指针逃逸。
 unsafe fn is_call_safe_for_stack_decryption(
     call_inst: LLVMValueRef,
     ptr_val: LLVMValueRef,
 ) -> bool {
     unsafe {
+        // `musttail` 调用会复用调用者栈帧，栈缓冲区无法在调用前安全回收明文。
+        if LLVMGetTailCallKind(call_inst) == LLVMTailCallKind::LLVMTailCallKindMustTail {
+            return false;
+        }
+        // operand bundle 可携带任意 SSA 值（例如 deopt 捕获指针），保守拒绝栈模式。
+        if LLVMGetNumOperandBundles(call_inst) != 0 {
+            return false;
+        }
+
         let num_args = LLVMGetNumArgOperands(call_inst);
         if LLVMGetOperand(call_inst, num_args) == ptr_val {
             return false;
@@ -532,20 +594,8 @@ unsafe fn is_call_safe_for_stack_decryption(
             std::ptr::null_mut()
         };
 
-        let is_readonly_mem_intrinsic = if !callee_fn.is_null() {
-            let mut name_len = 0usize;
-            let name_ptr = LLVMGetValueName2(callee_fn, &mut name_len);
-            if !name_ptr.is_null() && name_len > 0 {
-                let slice = std::slice::from_raw_parts(name_ptr as *const u8, name_len);
-                slice.starts_with(b"llvm.memcpy.")
-                    || slice.starts_with(b"llvm.memmove.")
-                    || slice.starts_with(b"llvm.memcmp.")
-            } else {
-                false
-            }
-        } else {
-            false
-        };
+        let is_readonly_mem_intrinsic =
+            !callee_fn.is_null() && is_supported_mem_intrinsic_decl(callee_fn);
 
         let nocapture_kind =
             LLVMGetEnumAttributeKindForName(b"nocapture".as_ptr() as *const c_char, 9);
@@ -588,7 +638,14 @@ unsafe fn is_user_safe_for_stack_decryption(
     }
     unsafe {
         let block = LLVMGetInstructionParent(user);
-        if block.is_null() || LLVMGetBasicBlockParent(block).is_null() {
+        if block.is_null() {
+            return false;
+        }
+        let function = LLVMGetBasicBlockParent(block);
+        if function.is_null() {
+            return false;
+        }
+        if function_has_musttail_call(function) {
             return false;
         }
         let num_ops = LLVMGetNumOperands(user);
@@ -672,6 +729,44 @@ unsafe fn position_builder_at_entry_alloca(
     }
 }
 
+/// 在指定指令前插入 volatile memset 擦除栈缓冲区明文；失败返回 false。
+unsafe fn wipe_stack_buffer_before_inst(
+    ctx_ref: LLVMContextRef,
+    before_inst: LLVMValueRef,
+    stack_buf_ref: LLVMValueRef,
+    byte_len_val_ref: LLVMValueRef,
+    align: u32,
+) -> bool {
+    unsafe {
+        let raw_builder = LLVMCreateBuilderInContext(ctx_ref);
+        if raw_builder.is_null() {
+            return false;
+        }
+        LLVMPositionBuilderBefore(raw_builder, before_inst);
+        let i8_ty = LLVMInt8TypeInContext(ctx_ref);
+        let zero_i8 = LLVMConstInt(i8_ty, 0, 0);
+        let memset_inst = LLVMBuildMemSet(
+            raw_builder,
+            stack_buf_ref,
+            zero_i8,
+            byte_len_val_ref,
+            align.max(1) as c_uint,
+        );
+        if !memset_inst.is_null() {
+            // `llvm.memset` 的最后一个参数是 `i1` volatile 标志；`LLVMSetVolatile`
+            // 对内存 intrinsic 调用并不修改该参数（在部分 LLVM 版本会把调用误标为
+            // tail），因此直接将该操作数置为 `i1 true`。
+            let num_args = LLVMGetNumArgOperands(memset_inst);
+            if num_args >= 1 {
+                let true_i1 = LLVMConstInt(LLVMInt1TypeInContext(ctx_ref), 1, 0);
+                LLVMSetOperand(memset_inst, num_args - 1, true_i1);
+            }
+        }
+        LLVMDisposeBuilder(raw_builder);
+        !memset_inst.is_null()
+    }
+}
+
 /// 在用户指令后用 volatile memset 擦除栈缓冲区明文。
 unsafe fn wipe_stack_buffer_after_inst(
     ctx_ref: LLVMContextRef,
@@ -690,24 +785,60 @@ unsafe fn wipe_stack_buffer_after_inst(
         if next_inst.is_null() {
             return;
         }
-        let raw_builder = LLVMCreateBuilderInContext(ctx_ref);
-        if raw_builder.is_null() {
-            return;
+        wipe_stack_buffer_before_inst(ctx_ref, next_inst, stack_buf_ref, byte_len_val_ref, align);
+    }
+}
+
+/// 栈解密缓冲区记录：用于函数返回前统一擦除明文。
+#[derive(Clone, Copy)]
+struct StackBufferRecord {
+    func_ref: LLVMValueRef,
+    buf_ref: LLVMValueRef,
+    byte_len_ref: LLVMValueRef,
+    align: u32,
+}
+
+/// 在每个 `ret` 前用 volatile memset 清零该函数内使用过的全部栈解密缓冲区。
+/// GEP 派生读取等不在单个用户指令后立即擦除的路径依赖此函数收尾。
+unsafe fn wipe_stack_buffers_before_rets(
+    ctx_ref: LLVMContextRef,
+    stack_buffers: &[StackBufferRecord],
+) {
+    unsafe {
+        let mut funcs: Vec<LLVMValueRef> = Vec::new();
+        for record in stack_buffers {
+            if !funcs.contains(&record.func_ref) {
+                funcs.push(record.func_ref);
+            }
         }
-        LLVMPositionBuilderBefore(raw_builder, next_inst);
-        let i8_ty = LLVMInt8TypeInContext(ctx_ref);
-        let zero_i8 = LLVMConstInt(i8_ty, 0, 0);
-        let memset_inst = LLVMBuildMemSet(
-            raw_builder,
-            stack_buf_ref,
-            zero_i8,
-            byte_len_val_ref,
-            align.max(1) as c_uint,
-        );
-        if !memset_inst.is_null() {
-            LLVMSetVolatile(memset_inst, 1);
+        for func_ref in funcs {
+            let mut rets: Vec<LLVMValueRef> = Vec::new();
+            let mut bb = LLVMGetFirstBasicBlock(func_ref);
+            while !bb.is_null() {
+                let mut inst = LLVMGetFirstInstruction(bb);
+                while !inst.is_null() {
+                    if LLVMGetInstructionOpcode(inst) == LLVMOpcode::LLVMRet {
+                        rets.push(inst);
+                    }
+                    inst = LLVMGetNextInstruction(inst);
+                }
+                bb = LLVMGetNextBasicBlock(bb);
+            }
+            for ret_inst in rets {
+                for record in stack_buffers
+                    .iter()
+                    .filter(|record| record.func_ref == func_ref)
+                {
+                    wipe_stack_buffer_before_inst(
+                        ctx_ref,
+                        ret_inst,
+                        record.buf_ref,
+                        record.byte_len_ref,
+                        record.align,
+                    );
+                }
+            }
         }
-        LLVMDisposeBuilder(raw_builder);
     }
 }
 
@@ -830,6 +961,8 @@ impl ModulePass for SliceObfuscationPass {
                 .then_with(|| ca.inst_users.len().cmp(&cb.inst_users.len()))
         });
 
+        // 预算在生成 IR 前按计划一次性预留：后续 alloca/解密调用失败会跳过该处改写，
+        // 但不会回滚预留，最坏情况只是少用预算，保证单函数栈占用不超过上限。
         let mut func_stack_used: FxHashMap<LLVMValueRef, usize> = FxHashMap::default();
 
         for idx in eligible_indices {
@@ -876,7 +1009,7 @@ impl ModulePass for SliceObfuscationPass {
         pinfo!(
             tag,
             module,
-            "发现 {} 个待混淆常量数组（其中 {} 个启用非 Lazy 栈解密，{} 个使用 Lazy 静态堆解密，单函数栈预算 = {} B），开始批量构建 IR...",
+            "发现 {} 个待混淆常量数组（其中 {} 个计划启用非 Lazy 栈解密，{} 个使用 Lazy 静态堆解密，单函数栈预算 = {} B），开始批量构建 IR...",
             candidates.len(),
             non_lazy_count,
             candidates.len() - non_lazy_count,
@@ -917,6 +1050,7 @@ impl ModulePass for SliceObfuscationPass {
         let raw_builder = RawBuilder::new(ctx_ref);
         let mut replaced_globals = 0usize;
         let mut replaced_uses = 0usize;
+        let mut stack_buffers: Vec<StackBufferRecord> = Vec::new();
 
         for (c, fn_name) in candidates.into_iter().zip(target_fns) {
             let Some(decrypt_fn) = inkwell_module.get_function(&fn_name) else {
@@ -956,6 +1090,7 @@ impl ModulePass for SliceObfuscationPass {
 
                 let mut func_alloca_cache: FxHashMap<LLVMValueRef, BasicValueEnum<'_>> =
                     FxHashMap::default();
+                let mut recorded_stack_bufs: FxHashSet<usize> = FxHashSet::default();
 
                 for user in c.inst_users {
                     unsafe {
@@ -1003,6 +1138,14 @@ impl ModulePass for SliceObfuscationPass {
                         let count = replace_instruction_operand(user, global_ref, stack_buf_ref);
                         if count > 0 {
                             replaced_uses += count;
+                            if recorded_stack_bufs.insert(stack_buf_ref as usize) {
+                                stack_buffers.push(StackBufferRecord {
+                                    func_ref: parent_fn,
+                                    buf_ref: stack_buf_ref,
+                                    byte_len_ref: byte_len_val_ref,
+                                    align: required_align,
+                                });
+                            }
                             wipe_stack_buffer_after_inst(
                                 ctx_ref,
                                 user,
@@ -1203,6 +1346,12 @@ impl ModulePass for SliceObfuscationPass {
                     );
                 }
             }
+        }
+
+        // SAFETY: stack_buffers 记录本次改写创建且仍存活的栈缓冲与字节长度常量，
+        // ctx_ref 为当前模块上下文；仅在 ret 前插入 volatile memset。
+        unsafe {
+            wipe_stack_buffers_before_rets(ctx_ref, &stack_buffers);
         }
 
         pinfo!(

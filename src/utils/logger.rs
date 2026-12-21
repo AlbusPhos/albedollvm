@@ -110,8 +110,14 @@ pub fn init_logger() {
         COLOR_STDERR.store(resolve_color_setting(), Ordering::Relaxed);
 
         let level = resolve_log_level();
-        let _ = log::set_logger(&LOGGER);
-        log::set_max_level(level);
+        if log::set_logger(&LOGGER).is_ok() {
+            log::set_max_level(level);
+        } else {
+            // 宿主进程已安装其它 logger 时不得改写宿主全局级别，保留宿主日志行为。
+            eprintln!(
+                "[!] [Logger] log backend already initialized; keeping host logger and level"
+            );
+        }
     });
 }
 
