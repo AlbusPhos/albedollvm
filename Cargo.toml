@@ -103,6 +103,10 @@ path = "tests/passes/remove_leak/test_cargo_cross_macos_x86_64-pc-windows-gnu.rs
 # ---- resolve_declare ----
 
 [[test]]
+name = "resolve_declare_ir_imp_prefix_elf"
+path = "tests/passes/resolve_declare/test_ir_imp_prefix_elf.rs"
+
+[[test]]
 name = "resolve_declare_ir_thunk_fallback"
 path = "tests/passes/resolve_declare/test_ir_thunk_fallback.rs"
 
@@ -185,6 +189,14 @@ name = "rust_remove_panic_cargo_cross_macos_x86_64_pc_windows_gnu"
 path = "tests/passes/rust_remove_panic/test_cargo_cross_macos_x86_64-pc-windows-gnu.rs"
 
 # ---- slice_obfuscation ----
+
+[[test]]
+name = "slice_obfuscation_ir_stack_call_safety"
+path = "tests/passes/slice_obfuscation/test_ir_stack_call_safety.rs"
+
+[[test]]
+name = "slice_obfuscation_ir_stack_ret_wipe"
+path = "tests/passes/slice_obfuscation/test_ir_stack_ret_wipe.rs"
 
 [[test]]
 name = "slice_obfuscation_ir_i128"
@@ -285,6 +297,10 @@ name = "basic_block_split_cargo_cross_macos_x86_64_pc_windows_gnu"
 path = "tests/passes/basic_block_split/test_cargo_cross_macos_x86_64-pc-windows-gnu.rs"
 
 # ---- control_flow_entanglement ----
+
+[[test]]
+name = "control_flow_entanglement_ir_twin_ptr_scratch"
+path = "tests/passes/control_flow_entanglement/test_ir_twin_ptr_scratch.rs"
 
 [[test]]
 name = "control_flow_entanglement_ir_disabled"
