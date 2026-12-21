@@ -33,6 +33,7 @@
 - 修复 `ControlFlowEntanglement` 对向量整数除/取模克隆出零除数、以及浮点转整数使用越界 `1.0` 导致 twin 运行期路径产生 UB/poison 的问题；现定长向量按元素角色逐 lane 合成 splat 常量，并区分非零浮点分母与范围内转换输入。
 - 修复 `ControlFlowEntanglement` 对模块级幽灵状态使用非原子 volatile 访问（并发调用同一函数构成数据竞争 UB）且未移除被改写函数 `readnone` / `readonly` / `memory(...)` 等矛盾属性的问题；现改用 atomic monotonic + volatile 访问并剥离不兼容的内存/副作用属性。
 - 修复 `ControlFlowEntanglement` 克隆带 `inalloca` / `swifterror` 等 ABI 敏感参数属性或非 C 调用约定的调用并替换实参为 scratch 缓冲区、产出 verifier 非法 IR 的问题；现仅克隆 C 约定、无 ABI 敏感属性且对齐要求不超过 scratch 缓冲区的调用。
+- 修复 `BasicBlockSplit` 切分含 `llvm.localescape` 的入口块导致该入口专用 intrinsic 被移入子块、输出非法 IR 的问题；现跳过此类函数。
 
 ### Security
 

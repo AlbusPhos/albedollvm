@@ -229,6 +229,10 @@ path = "tests/passes/slice_obfuscation/test_cargo_cross_macos_x86_64-pc-windows-
 # ---- basic_block_split ----
 
 [[test]]
+name = "basic_block_split_ir_localescape"
+path = "tests/passes/basic_block_split/test_ir_localescape.rs"
+
+[[test]]
 name = "basic_block_split_ir_split"
 path = "tests/passes/basic_block_split/test_ir_split.rs"
 

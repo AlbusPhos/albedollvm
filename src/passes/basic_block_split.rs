@@ -14,7 +14,8 @@
 use lib_unknown::rand::core::{random, random_range};
 use llvm_pass::inkwell::basic_block::BasicBlock;
 use llvm_pass::inkwell::values::{AsValueRef, FunctionValue, InstructionValue};
-use llvm_pass::llvm_sys::core::LLVMGetInstructionOpcode;
+use llvm_pass::llvm_sys::LLVMOpcode;
+use llvm_pass::llvm_sys::core::{LLVMGetCalledValue, LLVMGetInstructionOpcode, LLVMGetValueName2};
 use llvm_pass::{BasicBlockExt, InstructionExt, ModulePass, ModuleRef, PreservedAnalyses};
 
 use crate::utils::conf::CONFIG;
@@ -122,8 +123,43 @@ fn should_skip_function<'ctx>(tag: &str, func: FunctionValue<'ctx>, func_name: &
         pdebug!(tag, "函数 {} 跳过: 没有任何基本块", func_name);
         return true;
     }
+    // 入口专用 intrinsic 在入口块切分后会被移入子块，verifier 会拒绝。
+    if func
+        .get_basic_blocks()
+        .iter()
+        .any(|bb| bb.get_instructions().any(is_entry_only_intrinsic_call))
+    {
+        pdebug!(
+            tag,
+            "函数 {} 跳过: 含入口块专用 intrinsic llvm.localescape",
+            func_name
+        );
+        return true;
+    }
 
     false
+}
+
+/// 是否为入口块专用 intrinsic 调用（目前覆盖 `llvm.localescape`）。
+fn is_entry_only_intrinsic_call(inst: InstructionValue<'_>) -> bool {
+    let raw = inst.as_value_ref();
+    // SAFETY: inst 是存活指令；名称字节仅在调用期间借用。
+    unsafe {
+        if LLVMGetInstructionOpcode(raw) != LLVMOpcode::LLVMCall {
+            return false;
+        }
+        let called = LLVMGetCalledValue(raw);
+        if called.is_null() {
+            return false;
+        }
+        let mut name_len = 0usize;
+        let name_ptr = LLVMGetValueName2(called, &mut name_len);
+        if name_ptr.is_null() || name_len == 0 {
+            return false;
+        }
+        let name = std::slice::from_raw_parts(name_ptr as *const u8, name_len);
+        name.starts_with(b"llvm.localescape")
+    }
 }
 
 /// 检查函数原始块数是否超过 `skip_total_blocks` 安全阈值。

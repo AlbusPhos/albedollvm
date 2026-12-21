@@ -65,6 +65,8 @@ skip_total_blocks = 4096
 
 整函数跳过：
 
+- 含入口块专用 intrinsic（如 `llvm.localescape`）的函数；
+
 - 只有声明、没有函数体的函数；
 - EH personality 例程（当前按名称跳过 `rust_eh_personality`）；
 - 带 `naked` 或 `returns_twice` 属性的函数；
