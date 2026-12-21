@@ -16,9 +16,7 @@ mod operand;
 mod phi;
 mod use_list;
 
-pub(crate) use const_expr::{
-    collect_const_expr_users, materialize_const_expr_with_leaf, peel_constant_expr_users,
-};
+pub(crate) use const_expr::{collect_const_expr_users, materialize_const_expr_with_leaf};
 pub(crate) use funclet::{FuncletCache, build_funclet_call, is_non_insertable_eh_opcode};
 pub(crate) use operand::replace_instruction_operand;
 pub(crate) use phi::get_phi_incoming_terminator;

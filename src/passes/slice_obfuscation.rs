@@ -21,12 +21,12 @@ use llvm_pass::llvm_sys::core::{
     LLVMGetCallSiteEnumAttribute, LLVMGetCalledValue, LLVMGetElementType, LLVMGetEntryBasicBlock,
     LLVMGetEnumAttributeAtIndex, LLVMGetEnumAttributeKindForName, LLVMGetFirstInstruction,
     LLVMGetFirstUse, LLVMGetIncomingValue, LLVMGetInstructionOpcode, LLVMGetInstructionParent,
-    LLVMGetIntTypeWidth, LLVMGetModuleContext, LLVMGetNextInstruction, LLVMGetNumArgOperands,
-    LLVMGetNumOperands, LLVMGetOperand, LLVMGetPointerAddressSpace, LLVMGetTypeKind,
-    LLVMGetValueName2, LLVMInt8TypeInContext, LLVMIsAConstantArray, LLVMIsAConstantDataArray,
-    LLVMIsAConstantInt, LLVMIsAFunction, LLVMIsAInstruction, LLVMIsATerminatorInst,
-    LLVMPositionBuilderBefore, LLVMPrintValueToString, LLVMSetAlignment, LLVMSetOperand,
-    LLVMSetVolatile, LLVMTypeOf,
+    LLVMGetIntTypeWidth, LLVMGetModuleContext, LLVMGetNextInstruction, LLVMGetNextUse,
+    LLVMGetNumArgOperands, LLVMGetNumOperands, LLVMGetOperand, LLVMGetPointerAddressSpace,
+    LLVMGetTypeKind, LLVMGetUser, LLVMGetValueName2, LLVMInt8TypeInContext, LLVMIsAConstantArray,
+    LLVMIsAConstantDataArray, LLVMIsAConstantExpr, LLVMIsAConstantInt, LLVMIsAFunction,
+    LLVMIsAInstruction, LLVMIsATerminatorInst, LLVMPositionBuilderBefore, LLVMPrintValueToString,
+    LLVMSetAlignment, LLVMSetOperand, LLVMSetVolatile, LLVMTypeOf,
 };
 use llvm_pass::llvm_sys::prelude::{LLVMBasicBlockRef, LLVMContextRef, LLVMValueRef};
 use llvm_pass::llvm_sys::{LLVMAttributeIndex, LLVMOpcode, LLVMTypeKind};
@@ -35,9 +35,9 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::utils::conf::CONFIG;
 use crate::utils::ir_utils::{
-    FuncletCache, LinkOptions, build_funclet_call, for_each_user, get_phi_incoming_terminator,
-    is_non_insertable_eh_opcode, link_ir_to_module, peel_constant_expr_users,
-    replace_instruction_operand, slice2fn, to_ir,
+    FuncletCache, LinkOptions, RawBuilder, build_funclet_call, collect_const_expr_users,
+    for_each_user, get_phi_incoming_terminator, is_non_insertable_eh_opcode, link_ir_to_module,
+    materialize_const_expr_with_leaf, replace_instruction_operand, slice2fn, to_ir,
 };
 use crate::*;
 
@@ -181,7 +181,8 @@ fn generate_decrypt_fn(
     }
 }
 
-/// 收集全局常量的所有指令级 User（去重），并判断是否全部为直接指令引用
+/// 收集全局常量的所有指令级 User（含经 `ConstantExpr` 间接引用，去重），
+/// 并判断是否全部为直接指令引用。
 fn collect_instruction_users(global_ref: LLVMValueRef) -> (Vec<LLVMValueRef>, bool) {
     let mut inst_users = Vec::new();
     let mut seen_users = FxHashSet::default();
@@ -193,11 +194,131 @@ fn collect_instruction_users(global_ref: LLVMValueRef) -> (Vec<LLVMValueRef>, bo
                     inst_users.push(user);
                 }
             } else {
+                // ConstantExpr 或其他常量用户视为非直接引用，保守禁止栈模式。
                 all_direct_inst = false;
             }
         });
+        for const_expr in collect_const_expr_users(global_ref) {
+            for_each_user(const_expr, |user| {
+                if !LLVMIsAInstruction(user).is_null() && seen_users.insert(user as usize) {
+                    inst_users.push(user);
+                }
+            });
+        }
     }
     (inst_users, all_direct_inst)
+}
+
+/// 将指令操作数中直接引用或经 `ConstantExpr` 间接引用的常量替换为运行期值。
+/// `call_val_ref` 为解密调用结果，作为 `ConstantExpr` 物化的运行期叶子。
+unsafe fn replace_uses_with_runtime_value(
+    user: LLVMValueRef,
+    global_ref: LLVMValueRef,
+    call_val_ref: LLVMValueRef,
+    seen_exprs: &FxHashSet<usize>,
+    raw_builder: Option<&RawBuilder>,
+    tag: &str,
+    module: &ModuleRef<'_>,
+    global_name: &str,
+) -> usize {
+    let mut replaced = unsafe { replace_instruction_operand(user, global_ref, call_val_ref) };
+    if seen_exprs.is_empty() {
+        return replaced;
+    }
+    unsafe {
+        let num_ops = LLVMGetNumOperands(user);
+        for idx in 0..num_ops {
+            let idx = idx as c_uint;
+            let op = LLVMGetOperand(user, idx);
+            if !seen_exprs.contains(&(op as usize)) {
+                continue;
+            }
+            let Some(raw_builder) = raw_builder else {
+                pwarn!(
+                    tag,
+                    module,
+                    "无法创建 raw builder，跳过常量 {} 的 ConstantExpr 引用改写。",
+                    global_name
+                );
+                continue;
+            };
+            raw_builder.position_before(user);
+            let Some(rebuilt) = materialize_const_expr_with_leaf(
+                raw_builder.as_raw(),
+                op,
+                global_ref,
+                call_val_ref,
+                0,
+            ) else {
+                pwarn!(
+                    tag,
+                    module,
+                    "物化常量 {} 的 ConstantExpr 引用失败，跳过该操作数。",
+                    global_name
+                );
+                continue;
+            };
+            if LLVMIsAInstruction(rebuilt).is_null() {
+                pwarn!(
+                    tag,
+                    module,
+                    "ConstantExpr 物化结果不是指令，跳过常量 {} 的该处引用。",
+                    global_name
+                );
+                continue;
+            }
+            LLVMSetOperand(user, idx, rebuilt);
+            replaced += 1;
+        }
+    }
+    replaced
+}
+
+/// 判断 ConstantExpr 是否已无任何存活使用者（其用户也全部为死亡的 ConstantExpr）。
+/// LLVM 常量池不会回收未使用的 ConstantExpr，其操作数 Use 仍会挂在全局量上。
+unsafe fn constant_expr_is_dead(expr_ref: LLVMValueRef, visiting: &mut FxHashSet<usize>) -> bool {
+    unsafe {
+        if !visiting.insert(expr_ref as usize) {
+            return false;
+        }
+        let mut use_ref = LLVMGetFirstUse(expr_ref);
+        let mut dead = true;
+        while !use_ref.is_null() {
+            let user = LLVMGetUser(use_ref);
+            if user.is_null()
+                || LLVMIsAConstantExpr(user).is_null()
+                || !constant_expr_is_dead(user, visiting)
+            {
+                dead = false;
+                break;
+            }
+            use_ref = LLVMGetNextUse(use_ref);
+        }
+        visiting.remove(&(expr_ref as usize));
+        dead
+    }
+}
+
+/// 判断 `value_ref` 的剩余引用是否全部来自不再被任何指令/全局使用的 ConstantExpr。
+unsafe fn has_only_dead_const_expr_uses(value_ref: LLVMValueRef) -> bool {
+    unsafe {
+        let mut use_ref = LLVMGetFirstUse(value_ref);
+        if use_ref.is_null() {
+            return false;
+        }
+        let mut visiting = FxHashSet::default();
+        while !use_ref.is_null() {
+            let user = LLVMGetUser(use_ref);
+            if user.is_null()
+                || LLVMIsAConstantExpr(user).is_null()
+                || !constant_expr_is_dead(user, &mut visiting)
+            {
+                return false;
+            }
+            use_ref = LLVMGetNextUse(use_ref);
+        }
+        true
+    }
 }
 
 /// 计算常量及其直接/GEP 引用所需的最小内存对齐字节数（不低于元素自然字节对齐）
@@ -530,12 +651,6 @@ impl ModulePass for SliceObfuscationPass {
             return PreservedAnalyses::All;
         }
 
-        for (global, _, _, _, _) in &raw_globals {
-            unsafe {
-                peel_constant_expr_users(ctx_ref, global.as_value_ref());
-            }
-        }
-
         let mut funclet_cache = FuncletCache::default();
         let mut candidates = Vec::with_capacity(raw_globals.len());
 
@@ -665,10 +780,12 @@ impl ModulePass for SliceObfuscationPass {
 
         if let Err(err) = link_ir_to_module(&inkwell_module, ir_str, LinkOptions::INTERNALIZE) {
             perror!(tag, module, "链接混淆 IR 到宿主模块失败: {}", err);
-            return PreservedAnalyses::All;
+            // 链接失败前可能已部分改写宿主模块，保守作废全部分析。
+            return PreservedAnalyses::None;
         }
 
         let builder = context.create_builder();
+        let raw_builder = RawBuilder::new(ctx_ref);
         let mut replaced_globals = 0usize;
         let mut replaced_uses = 0usize;
 
@@ -769,6 +886,9 @@ impl ModulePass for SliceObfuscationPass {
                 }
             } else {
                 let natural_align = (elem_bytes as u32).max(1);
+                let const_exprs = unsafe { collect_const_expr_users(global_ref) };
+                let seen_exprs: FxHashSet<usize> =
+                    const_exprs.iter().map(|&expr| expr as usize).collect();
                 for user in c.inst_users {
                     unsafe {
                         let opcode = LLVMGetInstructionOpcode(user);
@@ -777,7 +897,10 @@ impl ModulePass for SliceObfuscationPass {
                                 FxHashMap::default();
                             let incoming_count = LLVMCountIncoming(user);
                             for idx in 0..incoming_count {
-                                if LLVMGetIncomingValue(user, idx) != global_ref {
+                                let in_val = LLVMGetIncomingValue(user, idx);
+                                let is_direct = in_val == global_ref;
+                                let is_const_expr = seen_exprs.contains(&(in_val as usize));
+                                if !is_direct && !is_const_expr {
                                     continue;
                                 }
                                 let Some((incoming_bb, terminator)) =
@@ -802,7 +925,46 @@ impl ModulePass for SliceObfuscationPass {
                                         phi_bb_cache.insert(incoming_bb, call_ref);
                                         call_ref
                                     };
-                                LLVMSetOperand(user, idx, call_val_ref);
+                                let replacement = if is_direct {
+                                    call_val_ref
+                                } else {
+                                    let Some(raw_builder) = raw_builder.as_ref() else {
+                                        pwarn!(
+                                            tag,
+                                            module,
+                                            "无法创建 raw builder，跳过常量 {} 的 PHI ConstantExpr 引用。",
+                                            c.name
+                                        );
+                                        continue;
+                                    };
+                                    raw_builder.position_before(terminator);
+                                    let Some(rebuilt) = materialize_const_expr_with_leaf(
+                                        raw_builder.as_raw(),
+                                        in_val,
+                                        global_ref,
+                                        call_val_ref,
+                                        0,
+                                    ) else {
+                                        pwarn!(
+                                            tag,
+                                            module,
+                                            "物化常量 {} 的 PHI ConstantExpr 引用失败。",
+                                            c.name
+                                        );
+                                        continue;
+                                    };
+                                    if LLVMIsAInstruction(rebuilt).is_null() {
+                                        pwarn!(
+                                            tag,
+                                            module,
+                                            "ConstantExpr 物化结果不是指令，跳过常量 {} 的 PHI 入边。",
+                                            c.name
+                                        );
+                                        continue;
+                                    }
+                                    rebuilt
+                                };
+                                LLVMSetOperand(user, idx, replacement);
                                 replaced_uses += 1;
                             }
                         } else {
@@ -824,7 +986,16 @@ impl ModulePass for SliceObfuscationPass {
                                 continue;
                             };
 
-                            let count = replace_instruction_operand(user, global_ref, call_val_ref);
+                            let count = replace_uses_with_runtime_value(
+                                user,
+                                global_ref,
+                                call_val_ref,
+                                &seen_exprs,
+                                raw_builder.as_ref(),
+                                tag,
+                                module,
+                                &c.name,
+                            );
                             if count > 0 {
                                 replaced_uses += count;
                                 // HeapBuffer 仅保证元素自然对齐；超对齐访问降级以避免 SIGSEGV。
@@ -855,6 +1026,38 @@ impl ModulePass for SliceObfuscationPass {
                             "全局常量 {} 具有外部可见性 ({:?})，保留符号声明以防链接失败。",
                             c.name,
                             c.linkage
+                        );
+                    }
+                } else if matches!(c.linkage, Linkage::Internal | Linkage::Private)
+                    && has_only_dead_const_expr_uses(global_ref)
+                {
+                    // 常量池残留的死亡 ConstantExpr 会占用 Use，无法删除全局量；
+                    // 运行期已无任何可达使用者，将初始化器清零以消除明文。
+                    let zeroed = match c.global.get_value_type() {
+                        llvm_pass::inkwell::types::AnyTypeEnum::ArrayType(array_ty) => {
+                            c.global.set_initializer(&array_ty.const_zero());
+                            true
+                        }
+                        llvm_pass::inkwell::types::AnyTypeEnum::StructType(struct_ty) => {
+                            c.global.set_initializer(&struct_ty.const_zero());
+                            true
+                        }
+                        _ => false,
+                    };
+                    if zeroed {
+                        pdebug!(
+                            tag,
+                            module,
+                            "全局常量 {} 仅剩失效 ConstantExpr 引用，已清零初始化器。",
+                            c.name
+                        );
+                        replaced_globals += 1;
+                    } else {
+                        pwarn!(
+                            tag,
+                            module,
+                            "全局常量 {} 仅剩失效 ConstantExpr 引用，但类型无法清零，保留原符号。",
+                            c.name
                         );
                     }
                 } else {

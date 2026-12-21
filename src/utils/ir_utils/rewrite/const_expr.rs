@@ -8,25 +8,20 @@
 
 // src/utils/ir_utils/rewrite/const_expr.rs
 
-//! `ConstantExpr` 用户发现、运行期物化与引用剥离。
+//! `ConstantExpr` 用户发现与运行期叶子物化。
 
 use std::ffi::c_uint;
 
 use llvm_pass::llvm_sys::LLVMOpcode;
 use llvm_pass::llvm_sys::core::{
     LLVMBuildAddrSpaceCast, LLVMBuildBitCast, LLVMBuildGEP2, LLVMBuildInBoundsGEP2,
-    LLVMBuildIntToPtr, LLVMBuildPtrToInt, LLVMCountIncoming, LLVMGetConstOpcode,
-    LLVMGetGEPSourceElementType, LLVMGetIncomingValue, LLVMGetInstructionOpcode,
-    LLVMGetNumOperands, LLVMGetOperand, LLVMIsAConstantExpr, LLVMIsAInstruction, LLVMIsInBounds,
-    LLVMSetOperand, LLVMTypeOf,
+    LLVMBuildIntToPtr, LLVMBuildPtrToInt, LLVMGetConstOpcode, LLVMGetGEPSourceElementType,
+    LLVMGetNumOperands, LLVMGetOperand, LLVMIsAConstantExpr, LLVMIsInBounds, LLVMTypeOf,
 };
-use llvm_pass::llvm_sys::prelude::{LLVMBuilderRef, LLVMContextRef, LLVMValueRef};
-use rustc_hash::{FxHashMap, FxHashSet};
+use llvm_pass::llvm_sys::prelude::{LLVMBuilderRef, LLVMValueRef};
+use rustc_hash::FxHashSet;
 
-use super::funclet::is_non_insertable_eh_opcode;
-use super::phi::get_phi_incoming_terminator;
 use super::use_list::for_each_user;
-use crate::utils::ir_utils::llvm_raw::RawBuilder;
 
 /// ConstantExpr 展开最大递归深度。
 const MAX_CONST_EXPR_DEPTH: usize = 8;
@@ -153,16 +148,6 @@ unsafe fn materialize_const_expr_impl(
     }
 }
 
-/// 在 builder 位置将依赖目标的 ConstantExpr 展开为普通指令。
-pub(crate) unsafe fn materialize_const_expr(
-    raw_builder: LLVMBuilderRef,
-    expr: LLVMValueRef,
-    target: LLVMValueRef,
-    depth: usize,
-) -> Option<LLVMValueRef> {
-    unsafe { materialize_const_expr_impl(raw_builder, expr, target, None, depth) }
-}
-
 /// 用运行期 `leaf` 替换目标叶子并重建常量表达式树。
 /// 不能直接以目标声明物化：全常量操作数会被 IRBuilder 折叠回 ConstantExpr。
 pub(crate) unsafe fn materialize_const_expr_with_leaf(
@@ -195,92 +180,5 @@ pub(crate) unsafe fn collect_const_expr_users(target_ref: LLVMValueRef) -> Vec<L
         }
 
         const_exprs
-    }
-}
-
-/// 展开引用目标的 ConstantExpr，使其暴露为直接指令操作数。
-pub(crate) unsafe fn peel_constant_expr_users(ctx_ref: LLVMContextRef, target_ref: LLVMValueRef) {
-    unsafe {
-        let const_exprs = collect_const_expr_users(target_ref);
-        if const_exprs.is_empty() {
-            return;
-        }
-        let seen_exprs: FxHashSet<usize> = const_exprs.iter().map(|&expr| expr as usize).collect();
-
-        let mut target_insts = Vec::new();
-        let mut seen_insts: FxHashSet<usize> = FxHashSet::default();
-        for &ce in &const_exprs {
-            for_each_user(ce, |user| {
-                if !LLVMIsAInstruction(user).is_null() && seen_insts.insert(user as usize) {
-                    target_insts.push(user);
-                }
-            });
-        }
-
-        if target_insts.is_empty() {
-            return;
-        }
-
-        let Some(raw_builder) = RawBuilder::new(ctx_ref) else {
-            return;
-        };
-
-        for inst in target_insts {
-            let opcode = LLVMGetInstructionOpcode(inst);
-            if opcode == LLVMOpcode::LLVMPHI {
-                let incoming_count = LLVMCountIncoming(inst);
-                let mut edge_cache: FxHashMap<(usize, usize), LLVMValueRef> = FxHashMap::default();
-                for idx in 0..incoming_count {
-                    let in_val = LLVMGetIncomingValue(inst, idx);
-                    if !seen_exprs.contains(&(in_val as usize)) {
-                        continue;
-                    }
-                    let Some((incoming_bb, terminator)) = get_phi_incoming_terminator(inst, idx)
-                    else {
-                        continue;
-                    };
-                    let key = (incoming_bb as usize, in_val as usize);
-                    let replacement = if let Some(&cached) = edge_cache.get(&key) {
-                        cached
-                    } else {
-                        raw_builder.position_before(terminator);
-                        let Some(mat) =
-                            materialize_const_expr(raw_builder.as_raw(), in_val, target_ref, 0)
-                        else {
-                            continue;
-                        };
-                        edge_cache.insert(key, mat);
-                        mat
-                    };
-                    LLVMSetOperand(inst, idx, replacement);
-                }
-            } else {
-                if is_non_insertable_eh_opcode(opcode) {
-                    continue;
-                }
-                let num_ops = LLVMGetNumOperands(inst);
-                let mut op_cache: FxHashMap<usize, LLVMValueRef> = FxHashMap::default();
-                for idx in 0..num_ops {
-                    let idx = idx as c_uint;
-                    let op = LLVMGetOperand(inst, idx);
-                    if !seen_exprs.contains(&(op as usize)) {
-                        continue;
-                    }
-                    let replacement = if let Some(&cached) = op_cache.get(&(op as usize)) {
-                        cached
-                    } else {
-                        raw_builder.position_before(inst);
-                        let Some(mat) =
-                            materialize_const_expr(raw_builder.as_raw(), op, target_ref, 0)
-                        else {
-                            continue;
-                        };
-                        op_cache.insert(op as usize, mat);
-                        mat
-                    };
-                    LLVMSetOperand(inst, idx, replacement);
-                }
-            }
-        }
     }
 }

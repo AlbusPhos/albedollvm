@@ -26,6 +26,7 @@
 - 修复 `RemoveLeak` 改写全局初始化器后仍保留 `GlobalsAA` 与函数分析缓存的问题；发生清理时现返回 `PreservedAnalyses::None()`。
 - 修复 `RustRemovePanic` 在非 C 调用约定（如 `fastcc`）的 panic 调用点沿用原调用约定调用 `exit` / `llvm.trap` 的问题；现统一使用被调函数调用约定。
 - 修复 `SliceObfuscation` 无法识别 `[N x i128]` 常量数组（LLVM 中表示为 `ConstantArray` 而非 `ConstantDataArray`）的问题，`width = 128` 规则现可正常命中并混淆。
+- 修复 `SliceObfuscation` 无法混淆经 `ConstantExpr`（如非零偏移 GEP）间接引用的常量数组、且链接失败路径返回 `PreservedAnalyses::All` 的问题；现以运行期解密调用为叶子物化 ConstantExpr 为普通指令，并保守作废分析。
 
 ### Security
 

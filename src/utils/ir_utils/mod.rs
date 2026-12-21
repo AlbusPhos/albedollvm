@@ -40,10 +40,12 @@ pub(crate) use entangle::{
 
 pub(crate) use link::{LinkOptions, link_ir_to_module};
 
+pub(crate) use llvm_raw::RawBuilder;
+
 pub(crate) use rewrite::{
     FuncletCache, build_funclet_call, collect_const_expr_users, for_each_user,
     get_phi_incoming_terminator, is_non_insertable_eh_opcode, materialize_const_expr_with_leaf,
-    peel_constant_expr_users, replace_instruction_operand,
+    replace_instruction_operand,
 };
 
 pub(crate) use rs2ir::{mem_builtins_ir, to_ir};
