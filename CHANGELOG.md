@@ -18,6 +18,21 @@
 
 <!-- 仅相对上一已发布 tag 判定 BREAKING；未发布新功能的多次迭代请合并收敛为最终态，勿按提交堆叠 -->
 
+### Added
+
+- CI 增加 `cargo deny check` 供应链门禁（advisories / bans / licenses / sources）。
+- `cargo xtask ci-test-plan` 在无 `[TEST_PASSES]` 的全量计划路径动态校验 `tests/passes/*` 与 `Cargo.toml` 测试注册的一致性。
+
+### Changed
+
+- **BREAKING**：所有配置结构统一启用 `deny_unknown_fields`，未知字段现在会导致整份配置解析失败并回退内置默认配置（此前部分配置段静默忽略未知字段）；请清理拼写错误或失效字段。
+- 测试 harness：嵌套 Cargo 构建统一启用 `--locked`；rustflags 改用 `CARGO_ENCODED_RUSTFLAGS` 传递并保留宿主 flags；`opt` / 插件构建 / 端到端构建 / `cargo clean` 增加超时与输出尾部诊断；target 缓存加入覆盖构建参数与配置文件内容哈希的 `.config_stamp` 失效机制；`default_target()` 按宿主架构推导（Windows 默认 MSVC）；`remove_leak` 与 `rust_remove_panic` 的 Cargo e2e / stress / 交叉测试改用自包含内联 TOML 配置。
+- `ControlFlowEntanglement` 限制单次真实块候选模拟次数（32 → 8）、新增单函数累计模拟预算（4096），并对超过 512 块的函数禁用真实块/假回边模拟；函数纠缠后块数超过 `skip_total_blocks` 的 2 倍时截断后续站点并记录日志。
+- `ControlFlowFlattening` 将 case 值查找改为只读哈希索引，降低入口/分发/终结符改写路径上的线性查找开销（行为不变）。
+- rs2ir：临时 Cargo 工程清单加入空 `[workspace]` 表；锁定缓存按 `extra_deps` 哈希隔离；恢复锁缓存后以 `--locked` 构建，失败时清理失效缓存并去 `--locked` 重试重建；`OLLVM_TEST_TARGET` 非法值告警并忽略；cargo/rustc 命令增加 600 秒超时；`mem_builtins` 编译失败不再永久缓存；构建根目录、`target_cache` 与单元目录增加 canonicalize / 独占创建 / 符号链接防护。
+- 根 `build.rs` 按启用 LLVM 特性选择对应 `LLVM_SYS_*_PREFIX` 并输出 `rerun-if-env-changed`；符号资产构建期校验与 `cargo xtask symbols check` 对齐，并补充 deny 清单检查。
+- `xtask symbols fetch` 统计并报告跳过文件/解析失败，解析失败或跳过超阈值时拒绝产出白名单；`write_symbols` 改为原子替换；`import_legacy` 复用现有符号格式校验。
+
 ### Fixed
 
 - 修复 `RemoveLeak` 将非 i8 的 `ConstantDataArray`（如 `[4 x i32]`）或 `zeroinitializer` / `undef` 初始化器误当字符串取字节，导致 LLVM 断言、进程崩溃或写出与全局类型不匹配初始化器的问题；现仅处理 i8 字符串常量，其余全局保持原样。
@@ -40,6 +55,22 @@
 - 修复 `AffineEncoding` 将 i64 大移位量常量截断为 `u32` 后误判为合法移位并改写的问题，以及未跳过不可达块、失败路径已插入指令仍按未修改返回 `PreservedAnalyses::All` 的问题。
 - 修复 `AntiDisassembly` 对非 UTF-8 函数名使用 lossy 字符串回查导致 panic/进程 abort 的问题（现保留原始函数句柄），并修正 `landingpad` 门控只检查首条指令遗漏前导 PHI、token 仅检查结果类型遗漏操作数的问题；模块目标架构与 rs2ir 编译目标不一致或模板不含内联汇编时现报错并跳过注入。
 - 修复配置数值字段越界或为负数时反序列化直接失败导致整份配置回退默认、重新启用显式禁用 Pass 的问题；`u8` / `usize` 及对应规则覆盖字段现接受有符号整数并饱和截断，再由 `finalize()` 归一。
+- 修复 `target_func` 规则的 `func` 与 `path` 段未裁剪首尾空白、空白项被静默保留导致匹配失败的问题；空白项现在会告警并丢弃。
+- 修复 Mach-O 目标错误剥离符号前导 `_`（如将 `_exit` 错解析为 `exit`、`__cxa_atexit` 错解析为 `_cxa_atexit`）的问题；`__imp_` / `_imp_` 前缀仅对 COFF 生效，ELF 非默认版本 `foo@VER` 不再盲目截断为 `foo`。
+- 修复 `MixedBooleanArithmetic` 与 `AffineEncoding` 的 `min_bitwidth` 超过 64 时未截断的问题，现统一告警并截断为 64。
+- 修复非 Windows 宿主错误接受 Windows 盘符 / UNC 路径作为 `rust_toolchain.target_dir` 的问题，并确保默认临时目录回退值通过 `is_valid_target_dir` 校验。
+- 修复全局符号解析缓存通过 `Box::leak` 永久泄漏的问题，改为容量上限 65536 的有界 `Arc` 缓存。
+- 修复系统库白名单 LZ4 解压失败时 panic 的问题，现输出一次性告警并降级为空白名单。
+- 脱敏配置告警日志：配置文件路径仅显示文件名，`remove_leak` / `slice_obfuscation` 不再回显正则、substrings、Base64 与 subarr 原值，`rust_toolchain.target_dir` / `toolchain` / `target` 不再回显原值。
+- 修复 `ResolveDeclare` 对非 `load ptr` 的 `__imp_*` 使用仍插入块顶解析调用后保留声明的死调用问题，并修正 `PreservedAnalyses`：数学内建提升、mem 桩注入及链接失败等已修改/可能修改模块的路径不再返回 `PreservedAnalyses::All`。
+- 修复 `ControlFlowEntanglement` 在只有语义双胞胎站点且 twin 纯计算池含 `ptrtoint` / `bitcast` 等指针操作数时未创建 scratch 全局量并静默跳过克隆的问题；普通调用克隆不再因被调函数指针操作数误创建 scratch 全局量。
+- 修复 `SliceObfuscation` 栈解密调用安全判定：拒绝 `musttail` 与带 operand bundle 的调用，含 `musttail` 的函数整体回退 Lazy，内存 intrinsic 只读豁免仅用于声明式 `llvm.memcpy.*` / `llvm.memmove.*` / `llvm.memcmp.*`；并在父函数每个 `ret` 前插入 volatile `llvm.memset` 擦除栈解密缓冲区（修复此前 `llvm.memset` volatile 标志实际未生效的问题）。
+- 修复 `MixedBooleanArithmetic` 与 `AffineEncoding` 替换后丢失原指令 debug location 的问题（新建中间/结果指令继承 `!dbg`）。
+- 修复 `logger` 在宿主已安装 logger 时仍覆盖宿主全局日志级别的问题。
+- 修复 `ir_utils::for_each_user` 预取 `Use*` 在回调删除当前 User 时可能访问悬垂指针的问题；现先快照 User 再回调。
+- 修复 ThinLTO GUID 与 LLVM `GlobalValue::getGUID()`（MD5 前 8 字节小端 u64）不一致及链接后按名称补 GUID 可能漏补/命中错误对象的问题，现于链接前直接为源模块定义写入 `!guid`。
+- 修复 `xtask symbols` 静默吞解析错误、非原子写盘可能丢失旧资产及 legacy 导入未校验符号格式的问题。
+- 修复根 `ollvm.toml` 中 `[basic_block_split]` 的 `max_added_blocks` / `split_pct` / `skip_total_blocks` 示例值与源码及文档默认值不同步的问题（同步为 `96` / `75` / `4096`）。
 
 ### Security
 
