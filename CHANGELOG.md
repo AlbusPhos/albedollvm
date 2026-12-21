@@ -59,7 +59,7 @@
 - 修复 `target_func` 规则的 `func` 与 `path` 段未裁剪首尾空白、空白项被静默保留导致匹配失败的问题；空白项现在会告警并丢弃。
 - 修复 Mach-O 目标错误剥离符号前导 `_`（如将 `_exit` 错解析为 `exit`、`__cxa_atexit` 错解析为 `_cxa_atexit`）的问题；`__imp_` / `_imp_` 前缀仅对 COFF 生效，ELF 非默认版本 `foo@VER` 不再盲目截断为 `foo`。
 - 修复 `MixedBooleanArithmetic` 与 `AffineEncoding` 的 `min_bitwidth` 超过 64 时未截断的问题，现统一告警并截断为 64。
-- 修复非 Windows 宿主错误接受 Windows 盘符 / UNC 路径作为 `rust_toolchain.target_dir` 的问题，并确保默认临时目录回退值通过 `is_valid_target_dir` 校验。
+- 修复非 Windows 宿主错误接受 Windows 盘符 / UNC 路径作为 `rust_toolchain.target_dir` 的问题；Windows 宿主现将路径段中的 `~`（8.3 短路径，如 `RUNNER~1`）视为合法，并确保默认临时目录回退值通过 `is_valid_target_dir` 校验。
 - 修复全局符号解析缓存通过 `Box::leak` 永久泄漏的问题，改为容量上限 65536 的有界 `Arc` 缓存。
 - 修复系统库白名单 LZ4 解压失败时 panic 的问题，现输出一次性告警并降级为空白名单。
 - 脱敏配置告警日志：配置文件路径仅显示文件名，`remove_leak` / `slice_obfuscation` 不再回显正则、substrings、Base64 与 subarr 原值，`rust_toolchain.target_dir` / `toolchain` / `target` 不再回显原值。

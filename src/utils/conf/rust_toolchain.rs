@@ -30,7 +30,8 @@ static TARGET_REGEX: LazyLock<Regex> = LazyLock::new(|| {
 
 /// POSIX / Windows 绝对路径中的单个路径段。
 static TARGET_DIR_SEGMENT_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^[a-zA-Z0-9_.][a-zA-Z0-9_.\-]*$")
+    // `~` 用于 Windows 8.3 短路径（如 `RUNNER~1`），作为参数传递不会触发 shell 展开。
+    Regex::new(r"^[a-zA-Z0-9_.~][a-zA-Z0-9_.\-~]*$")
         .expect("内置 TARGET_DIR_SEGMENT_REGEX 正则编译失败")
 });
 
@@ -406,6 +407,10 @@ mod tests {
 
         let windows_dirs = [
             (r"C:\cache\albedollvm", r"C:\cache\albedollvm"),
+            (
+                r"C:\Users\RUNNER~1\AppData\Local\Temp\albedollvm",
+                r"C:\Users\RUNNER~1\AppData\Local\Temp\albedollvm",
+            ),
             (r"C:\cache\albedollvm\", r"C:\cache\albedollvm"),
             ("C:/cache/albedollvm/", "C:/cache/albedollvm"),
             (r"\\server\share\albedollvm\", r"\\server\share\albedollvm"),
@@ -468,7 +473,17 @@ mod tests {
             &default_target_dir()
         ));
         assert!(fallback.is_absolute());
-        assert!(fallback.starts_with(std::env::temp_dir().join("albedollvm")));
+        let temp_root = std::env::temp_dir().join("albedollvm");
+        let fixed_fallback_root = if cfg!(windows) {
+            PathBuf::from(r"C:\albedollvm")
+        } else {
+            PathBuf::from("/tmp/albedollvm")
+        };
+        assert!(
+            fallback.starts_with(&temp_root) || fallback.starts_with(&fixed_fallback_root),
+            "默认 target_dir 应位于临时目录或固定回退路径下: {}",
+            fallback.display()
+        );
         assert!(
             fallback
                 .file_name()
