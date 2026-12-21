@@ -32,7 +32,6 @@ jobs:
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
 
-      # TODO: 固定 ubuntu/alpine image digest，避免 tag 漂移。
       - name: Export clean rootfs (Ubuntu + Alpine)
         run: |
           set -euo pipefail
@@ -156,8 +155,6 @@ jobs:
       - name: Show symbol counts
         run: wc -l assets/symbols/*.symbols
 
-      # 注意：GITHUB_TOKEN 创建的 PR 默认不会再触发 pull_request workflow。
-      # 若要求 bot PR 也跑完整 CI，请改用 GitHub App token 或细粒度 PAT。
       - uses: peter-evans/create-pull-request@v8
         with:
           base: main
