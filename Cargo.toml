@@ -191,6 +191,10 @@ name = "slice_obfuscation_ir_const_expr"
 path = "tests/passes/slice_obfuscation/test_ir_const_expr.rs"
 
 [[test]]
+name = "slice_obfuscation_ir_lazy_alignment"
+path = "tests/passes/slice_obfuscation/test_ir_lazy_alignment.rs"
+
+[[test]]
 name = "slice_obfuscation_ir_rules_phi"
 path = "tests/passes/slice_obfuscation/test_ir_rules_phi.rs"
 
