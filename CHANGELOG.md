@@ -25,6 +25,7 @@
 - 修复 `RemoveLeak` 同名自定义规则校验失败（空 regex、编译失败或长度非法）时内置规则已被提前删除且不再恢复的问题；现先校验自定义规则，仅以有效规则在原位置覆盖内置规则。
 - 修复 `RemoveLeak` 改写全局初始化器后仍保留 `GlobalsAA` 与函数分析缓存的问题；发生清理时现返回 `PreservedAnalyses::None()`。
 - 修复 `RustRemovePanic` 在非 C 调用约定（如 `fastcc`）的 panic 调用点沿用原调用约定调用 `exit` / `llvm.trap` 的问题；现统一使用被调函数调用约定。
+- 修复 `SliceObfuscation` 无法识别 `[N x i128]` 常量数组（LLVM 中表示为 `ConstantArray` 而非 `ConstantDataArray`）的问题，`width = 128` 规则现可正常命中并混淆。
 
 ### Security
 

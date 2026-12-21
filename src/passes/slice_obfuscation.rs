@@ -23,9 +23,10 @@ use llvm_pass::llvm_sys::core::{
     LLVMGetFirstUse, LLVMGetIncomingValue, LLVMGetInstructionOpcode, LLVMGetInstructionParent,
     LLVMGetIntTypeWidth, LLVMGetModuleContext, LLVMGetNextInstruction, LLVMGetNumArgOperands,
     LLVMGetNumOperands, LLVMGetOperand, LLVMGetPointerAddressSpace, LLVMGetTypeKind,
-    LLVMGetValueName2, LLVMInt8TypeInContext, LLVMIsAConstantDataArray, LLVMIsAConstantInt,
-    LLVMIsAFunction, LLVMIsAInstruction, LLVMIsATerminatorInst, LLVMPositionBuilderBefore,
-    LLVMPrintValueToString, LLVMSetAlignment, LLVMSetOperand, LLVMSetVolatile, LLVMTypeOf,
+    LLVMGetValueName2, LLVMInt8TypeInContext, LLVMIsAConstantArray, LLVMIsAConstantDataArray,
+    LLVMIsAConstantInt, LLVMIsAFunction, LLVMIsAInstruction, LLVMIsATerminatorInst,
+    LLVMPositionBuilderBefore, LLVMPrintValueToString, LLVMSetAlignment, LLVMSetOperand,
+    LLVMSetVolatile, LLVMTypeOf,
 };
 use llvm_pass::llvm_sys::prelude::{LLVMBasicBlockRef, LLVMContextRef, LLVMValueRef};
 use llvm_pass::llvm_sys::{LLVMAttributeIndex, LLVMOpcode, LLVMTypeKind};
@@ -84,10 +85,16 @@ unsafe fn parse_const_i128(elem_val: LLVMValueRef) -> Option<u128> {
     }
 }
 
-/// 从 `ConstantDataArray` 中提取元素位宽（8/16/32/64/128）与机器端序原始字节序列
+/// 从常量数组（`ConstantDataArray` 或 `ConstantArray`）中提取元素位宽
+/// （8/16/32/64/128）与机器端序原始字节序列。
+///
+/// LLVM 的 `ConstantDataSequential` 仅支持 ≤64 位整数元素，`[N x i128]` 以
+/// `ConstantArray` 表示，因此必须同时接受两种数组常量。
 fn extract_const_data_array(array: ArrayValue<'_>) -> Option<(Vec<u8>, u8)> {
     let array_ref = array.as_value_ref();
-    if unsafe { LLVMIsAConstantDataArray(array_ref).is_null() } {
+    let is_data_array = unsafe { !LLVMIsAConstantDataArray(array_ref).is_null() };
+    let is_constant_array = unsafe { !LLVMIsAConstantArray(array_ref).is_null() };
+    if !is_data_array && !is_constant_array {
         return None;
     }
 
@@ -107,6 +114,7 @@ fn extract_const_data_array(array: ArrayValue<'_>) -> Option<(Vec<u8>, u8)> {
     };
 
     if bit_width == 8
+        && is_data_array
         && let Some(raw_bytes) = array.as_const_string()
     {
         return (!raw_bytes.is_empty()).then(|| (raw_bytes.to_vec(), 8));
