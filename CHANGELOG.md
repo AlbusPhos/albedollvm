@@ -22,6 +22,10 @@
 
 - 修复 `RemoveLeak` 将非 i8 的 `ConstantDataArray`（如 `[4 x i32]`）或 `zeroinitializer` / `undef` 初始化器误当字符串取字节，导致 LLVM 断言、进程崩溃或写出与全局类型不匹配初始化器的问题；现仅处理 i8 字符串常量，其余全局保持原样。
 
+### Security
+
+- `RemoveLeak` 的 DEBUG 日志不再回显被擦除的敏感原文，仅记录规则名、匹配偏移与长度。
+
 ## [0.1.1-rc4] - 2026-12-21
 
 ### Added

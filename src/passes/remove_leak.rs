@@ -73,12 +73,14 @@ fn scrub_bytes<'a>(
                 modified = true;
             }
 
+            // 日志属于诊断输出，禁止回显待擦除的原文（密钥/路径等敏感内容）。
             pdebug!(
                 tag,
                 module,
-                "Found [{}]: {}",
+                "Found [{}] match at offset {}, length {}.",
                 rule.name,
-                String::from_utf8_lossy(&scratch_buf[match_pos..match_end])
+                match_pos,
+                match_end - match_pos
             );
 
             let target = &mut scratch_buf[match_pos..match_end];

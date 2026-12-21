@@ -32,6 +32,11 @@ fn run() {
     let (ir, logs) = common::run_opt("remove_leak", "leak.ll", "rl,verify", toml);
 
     assert!(logs.contains("已清理 3 个敏感字符串常量。"));
+    // 调试日志不得回显被擦除的敏感原文。
+    assert!(logs.contains("Found [InternalSecretKey] match at offset"));
+    assert!(!logs.contains("sk-live-0123456789abcdef"));
+    assert!(!logs.contains("/rustc/3659db0d3e2cd634c766fcda79ed118eca31a3fd"));
+    assert!(!logs.contains("src/utils/helper.rs"));
     assert!(!ir.contains("/rustc/3659db0d3e2cd634c766fcda79ed118eca31a3fd"));
     assert!(!ir.contains("src/utils/helper.rs"));
     assert!(!ir.contains("sk-live-0123456789abcdef"));
