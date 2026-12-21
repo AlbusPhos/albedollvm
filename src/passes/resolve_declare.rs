@@ -603,14 +603,17 @@ unsafe fn rewrite_decl_uses_instruction_level(
     let mut rewritten = 0usize;
 
     unsafe {
-        // 先处理 ConstantExpr 间接引用，再遍历直接 Use。
-        rewritten += rewrite_const_expr_uses_with_resolver(
-            ctx_ref,
-            decl_ref,
-            resolver_ref,
-            call_cache,
-            funclet_cache,
-        );
+        // 先处理 ConstantExpr 间接引用，再遍历直接 Use；导入指针槽只允许
+        // 直接 `load ptr` 形态替换，不能被 ConstantExpr 重写为槽地址。
+        if !matches!(form, ImportForm::ImportPointer | ImportForm::DelayLoad) {
+            rewritten += rewrite_const_expr_uses_with_resolver(
+                ctx_ref,
+                decl_ref,
+                resolver_ref,
+                call_cache,
+                funclet_cache,
+            );
+        }
 
         let mut user_insts = Vec::new();
         let mut seen_insts = FxHashSet::default();
@@ -622,6 +625,41 @@ unsafe fn rewrite_decl_uses_instruction_level(
 
         for inst in user_insts {
             let opcode = LLVMGetInstructionOpcode(inst);
+
+            // `__imp_foo` 指针槽仅 `load ptr` 可整体替换为解析桩返回值；
+            // 先校验操作数形态，非 load 使用（含 PHI / ConstantExpr / 其他指令）
+            // 不得创建或复用块顶解析调用后仍保留声明。
+            if matches!(form, ImportForm::ImportPointer | ImportForm::DelayLoad) {
+                let is_ptr_load = opcode == LLVMOpcode::LLVMLoad
+                    && LLVMGetOperand(inst, 0) == decl_ref
+                    && LLVMGetTypeKind(LLVMTypeOf(inst)) == LLVMTypeKind::LLVMPointerTypeKind;
+                if !is_ptr_load {
+                    pdebug!(
+                        tag,
+                        module,
+                        "导入指针槽 {} 存在非 load 使用，保留原声明。",
+                        raw_name
+                    );
+                    continue;
+                }
+                let parent_bb = LLVMGetInstructionParent(inst);
+                if parent_bb.is_null() {
+                    continue;
+                }
+                let Some(call_ref) = ensure_block_resolver_call(
+                    ctx_ref,
+                    resolver_ref,
+                    parent_bb,
+                    call_cache,
+                    funclet_cache,
+                ) else {
+                    continue;
+                };
+                LLVMReplaceAllUsesWith(inst, call_ref);
+                LLVMInstructionEraseFromParent(inst);
+                rewritten += 1;
+                continue;
+            }
 
             // PHI 边：在同一前驱块顶部插入一次解析调用，并重写对应入边。
             if opcode == LLVMOpcode::LLVMPHI {
@@ -681,26 +719,6 @@ unsafe fn rewrite_decl_uses_instruction_level(
             ) else {
                 continue;
             };
-
-            // `__imp_foo` 指针槽的 load 应整体替换为解析桩返回值。
-            if matches!(form, ImportForm::ImportPointer | ImportForm::DelayLoad) {
-                if opcode == LLVMOpcode::LLVMLoad
-                    && LLVMGetOperand(inst, 0) == decl_ref
-                    && LLVMGetTypeKind(LLVMTypeOf(inst)) == LLVMTypeKind::LLVMPointerTypeKind
-                {
-                    LLVMReplaceAllUsesWith(inst, call_ref);
-                    LLVMInstructionEraseFromParent(inst);
-                    rewritten += 1;
-                } else {
-                    pdebug!(
-                        tag,
-                        module,
-                        "导入指针槽 {} 存在非 load 使用，保留原声明。",
-                        raw_name
-                    );
-                }
-                continue;
-            }
 
             // CallBase 的 callee 位于实参之后（invoke/callbr 之后还有 successor），
             // 从末尾向前找最后一个匹配操作数，避免误改同名实参。
@@ -767,9 +785,11 @@ fn math_intrinsic_libcall(name: &str) -> Option<&'static str> {
 }
 
 /// 将数学内建调用提升为普通 libm 外部声明，纳入动态解析流程。
-unsafe fn promote_math_intrinsics(module_ref: LLVMModuleRef) -> usize {
+/// 返回 `(替换的调用点数, 是否修改了模块)`。
+unsafe fn promote_math_intrinsics(module_ref: LLVMModuleRef) -> (usize, bool) {
     unsafe {
         let mut promoted = 0usize;
+        let mut modified = false;
         let mut func = LLVMGetFirstFunction(module_ref);
         while !func.is_null() {
             let mut bb = LLVMGetFirstBasicBlock(func);
@@ -807,6 +827,7 @@ unsafe fn promote_math_intrinsics(module_ref: LLVMModuleRef) -> usize {
                                         decl = LLVMAddFunction(module_ref, c_name.as_ptr(), fn_ty);
                                         if !decl.is_null() {
                                             LLVMSetLinkage(decl, LLVMLinkage::LLVMExternalLinkage);
+                                            modified = true;
                                         }
                                     }
                                     if !decl.is_null() && LLVMGlobalGetValueType(decl) == fn_ty {
@@ -816,6 +837,7 @@ unsafe fn promote_math_intrinsics(module_ref: LLVMModuleRef) -> usize {
                                             if LLVMGetOperand(inst, idx) == called {
                                                 LLVMSetOperand(inst, idx, decl);
                                                 promoted += 1;
+                                                modified = true;
                                                 break;
                                             }
                                         }
@@ -830,7 +852,7 @@ unsafe fn promote_math_intrinsics(module_ref: LLVMModuleRef) -> usize {
             }
             func = LLVMGetNextFunction(func);
         }
-        promoted
+        (promoted, modified)
     }
 }
 
@@ -1061,6 +1083,7 @@ impl ModulePass for ResolveDeclarePass {
         }
 
         let mut blocked = 0usize;
+        let mut module_modified = false;
 
         let inkwell_module = module.as_inkwell();
         let m = &*inkwell_module;
@@ -1077,62 +1100,61 @@ impl ModulePass for ResolveDeclarePass {
             m.get_function(name)
                 .is_some_and(|func| func.get_first_basic_block().is_some())
         });
-        let mem_builtins_linked =
-            if cfg.stub_mem_builtins && !triple_str.contains("windows") && !mem_already_defined {
-                match mem_builtins_ir() {
-                    Ok(mem_ir) => match link_ir_to_module(m, mem_ir, LinkOptions::PRESERVE) {
-                        Ok(_) => {
-                            // 保持 weak 以便链接器合并，但设为 hidden，避免出现在
-                            // 最终二进制的 .dynsym 导出表中。
-                            for name in MEM_BUILTIN_SYMBOLS {
-                                if let Some(func) = m.get_function(name) {
-                                    unsafe {
-                                        LLVMSetVisibility(
-                                            func.as_value_ref(),
-                                            LLVMVisibility::LLVMHiddenVisibility,
-                                        );
-                                    }
+        let mut mem_builtins_linked = false;
+        if cfg.stub_mem_builtins && !triple_str.contains("windows") && !mem_already_defined {
+            match mem_builtins_ir() {
+                Ok(mem_ir) => match link_ir_to_module(m, mem_ir, LinkOptions::PRESERVE) {
+                    Ok(_) => {
+                        // 保持 weak 以便链接器合并，但设为 hidden，避免出现在
+                        // 最终二进制的 .dynsym 导出表中。
+                        for name in MEM_BUILTIN_SYMBOLS {
+                            if let Some(func) = m.get_function(name) {
+                                unsafe {
+                                    LLVMSetVisibility(
+                                        func.as_value_ref(),
+                                        LLVMVisibility::LLVMHiddenVisibility,
+                                    );
                                 }
                             }
-                            pdebug!(
-                                tag,
-                                module,
-                                "已注入 compiler_builtins::mem 本地 weak 定义。"
-                            );
-                            true
                         }
-                        Err(err) => {
-                            pwarn!(tag, module, "注入 compiler_builtins::mem IR 失败: {}", err);
-                            false
-                        }
-                    },
-                    Err(err) => {
-                        pwarn!(
+                        pdebug!(
                             tag,
                             module,
-                            "生成 compiler_builtins::mem IR 失败，回退为普通导入: {}",
-                            err
+                            "已注入 compiler_builtins::mem 本地 weak 定义。"
                         );
-                        false
+                        mem_builtins_linked = true;
                     }
-                }
-            } else {
-                if mem_already_defined {
-                    pdebug!(
+                    Err(err) => {
+                        pwarn!(tag, module, "注入 compiler_builtins::mem IR 失败: {}", err);
+                        // 链接失败可能已部分改写模块，保守标记为非未修改。
+                        module_modified = true;
+                    }
+                },
+                Err(err) => {
+                    pwarn!(
                         tag,
                         module,
-                        "模块已定义 mem/str 符号，跳过 compiler_builtins::mem 注入。"
+                        "生成 compiler_builtins::mem IR 失败，回退为普通导入: {}",
+                        err
                     );
                 }
-                false
-            };
+            }
+        } else if mem_already_defined {
+            pdebug!(
+                tag,
+                module,
+                "模块已定义 mem/str 符号，跳过 compiler_builtins::mem 注入。"
+            );
+        }
+        module_modified |= mem_builtins_linked;
 
         // 先把 llvm.pow 等数学内建提升为普通声明，纳入统一解析流程。
-        let promoted_math = if cfg.resolve_math_intrinsics {
+        let (promoted_math, math_modified) = if cfg.resolve_math_intrinsics {
             unsafe { promote_math_intrinsics(m.as_mut_ptr()) }
         } else {
-            0
+            (0, false)
         };
+        module_modified |= math_modified;
         if promoted_math > 0 {
             pdebug!(
                 tag,
@@ -1234,7 +1256,7 @@ impl ModulePass for ResolveDeclarePass {
             if blocked > 0 {
                 pdebug!(tag, module, "白名单闸门拦截 {} 个符号。", blocked);
             }
-            return if mem_builtins_linked {
+            return if module_modified {
                 PreservedAnalyses::None
             } else {
                 PreservedAnalyses::All
@@ -1269,7 +1291,7 @@ impl ModulePass for ResolveDeclarePass {
         }
 
         if resolver_units.is_empty() {
-            return if mem_builtins_linked {
+            return if module_modified {
                 PreservedAnalyses::None
             } else {
                 PreservedAnalyses::All
@@ -1284,7 +1306,7 @@ impl ModulePass for ResolveDeclarePass {
             Ok(ir) => ir,
             Err(err) => {
                 perror!(tag, module, "动态编译导入解析桩失败: {}", err);
-                return if mem_builtins_linked {
+                return if module_modified {
                     PreservedAnalyses::None
                 } else {
                     PreservedAnalyses::All
@@ -1297,11 +1319,8 @@ impl ModulePass for ResolveDeclarePass {
 
         if let Err(err) = link_ir_to_module(m, ir_text, LinkOptions::INTERNALIZE) {
             perror!(tag, module, "链接导入解析桩 IR 失败: {}", err);
-            return if mem_builtins_linked {
-                PreservedAnalyses::None
-            } else {
-                PreservedAnalyses::All
-            };
+            // 链接失败可能已部分改写模块，保守返回 None 避免复用过期分析。
+            return PreservedAnalyses::None;
         }
         // 模块 IR 已修改，后续不可再返回 PreservedAnalyses::All。
 

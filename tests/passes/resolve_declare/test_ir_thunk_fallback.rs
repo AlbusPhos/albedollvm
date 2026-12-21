@@ -136,7 +136,7 @@ fn run() {
         "安全属性应被保留: {pure_attrs}"
     );
 
-    // 变参函数 / 弱符号 / returns_twice / 自定义 section / 全局数据 / __imp__ 槽：
+    // 变参函数 / 弱符号 / returns_twice / 自定义 section / 全局数据：
     // 走指令级替换兜底
     assert!(!ir.contains("declare i32 @printf("));
     assert!(!ir.contains("declare extern_weak ptr @pthread_atfork("));
@@ -144,7 +144,7 @@ fn run() {
     assert!(!ir.contains("declare ptr @strdup("));
     assert!(ir.contains("call i32 (ptr, ...) %sym_ptr(ptr null)"));
     assert!(!ir.contains("@environ = external global ptr"));
-    assert!(!ir.contains("@__imp_getenv = external global ptr"));
+    assert!(!ir.contains("@stdout = external global ptr"));
 
     // 固定安全策略：dso_local 与 hidden 可见性声明不做动态解析
     assert!(ir.contains("declare dso_local ptr @calloc("));

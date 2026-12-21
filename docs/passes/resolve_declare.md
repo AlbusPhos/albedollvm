@@ -1,6 +1,6 @@
 # ResolveDeclare (`rd`)
 
-将外部函数 / 全局数据导入改写为零导入的动态符号解析桩：在运行期通过 `lib-unknown` 按名称解析系统库符号，不依赖静态导入表。支持 PHI、`ConstantExpr`、`__imp_*` 导入槽与 EH funclet。
+将外部函数 / 全局数据导入改写为零导入的动态符号解析桩：在运行期通过 `lib-unknown` 按名称解析系统库符号，不依赖静态导入表。支持 PHI、`ConstantExpr`、COFF `__imp_*` 导入槽与 EH funclet。
 
 ## 配置
 
@@ -22,9 +22,17 @@ resolve_math_intrinsics = false
 | `resolve_math_intrinsics` | `bool` | `false` | 将 `llvm.pow` 等数学内建提升为普通 `libm` 动态解析导入 |
 
 
+## 符号归一化
+
+- 先剥离 `\x01` 前缀、LLVM 优化后缀（`.llvm.*`、`.cold`、`.part.*` 等）与 `switch.table.` 前缀。
+- **Mach-O**：IR 符号名即 `dlsym` 使用的逻辑名，不剥离前导 `_`；`_exit`、`__cxa_atexit`、`exit`、`malloc` 等保持原名参与白名单校验，避免把 `_exit` 错解析为 `exit` 或把 `__cxa_atexit` 错解析为 `_cxa_atexit`。
+- **COFF**：32 位 COFF 的 cdecl / stdcall 对象符号可剥离一个前导 `_`（MSVC `?` 修饰名保持原样），并保留原始修饰名作为 `alt_name()` 供白名单与运行期解析回退；`__imp_` / `_imp_`（普通导入槽）与 `__imp_load_` / `_imp_load_`（延迟加载槽）前缀仅对 COFF 识别与剥离。
+- **ELF**：默认版本尾缀 `foo@@VER` 归一化为 `foo`（完整版本名保留在 `alt_name()`）；非默认版本 `foo@VER` **不**截断为 `foo`，保留原名进入白名单校验（通常因版本节点不在白名单中而保持原导入）。
+- 其他目标（含 ELF / Mach-O）上字面名为 `__imp_foo` 的符号按普通符号处理，不会被误判为导入指针槽。
+
 ## 符号选择顺序
 
-1. 跳过空名、`llvm.*` / `_llvm_*` / `__llvm_*` 内部符号，以及延迟加载槽（`__imp_load_*` 等）。
+1. 跳过空名、`llvm.*` / `_llvm_*` / `__llvm_*` 内部符号，以及延迟加载槽（`__imp_load_*` 等，仅 COFF 语义）。
 2. **系统库白名单入口闸门**：动态符号名必须位于目标平台（ELF / Mach-O / COFF）白名单中；32 位 COFF 允许用 `alt_name()`（如 `_foo@12`）回退匹配。未命中白名单的声明保持原导入，并计入拦截统计。该闸门在 `target_func` 规则与 `other_pct` 抽样之前执行，避免对大量非白名单 mangled 声明触发全模块 SlotTracker。
 3. 以规则键 `resolve_declare` 查询 `target_func`（日志展示使用 `PASS_NAME = "ResolveDeclare"`）：
    - 命中 `exclude = true` 规则 → 跳过；
@@ -40,6 +48,7 @@ resolve_math_intrinsics = false
 
 - 非变参强符号函数且无 Comdat / section / 受限属性时，优先原地改写为 `define internal` 跳板，调用点无需改动；跳板直接 tail call 解析结果。
 - 无法走跳板的目标（全局变量、变参 / 弱符号等）走指令级替换路径：在首个非 PHI 位置插入解析调用并替换引用。
+- COFF `__imp_*` / `__imp_load_*` 导入指针槽仅在直接 `load ptr, ptr @slot` 形态下整体替换为解析桩返回值；其他非 load 使用（如 `ptrtoint`、函数实参）会保留原声明且不插入块顶解析调用，避免产生死调用或错误语义。
 - 动态解析失败语义由解析桩按外部声明的 LLVM 语义统一决定：
   - 普通未定义 / `dllimport` 强导入（`External` / `DLLImport` / `dllimport` storage）：解析桩输出诊断（stderr）并执行目标平台 trap，绝不把空指针返回给调用方，等价于原加载期/链接期缺失符号的致命错误；跳板与指令级路径共享同一行为。
   - `extern_weak` 弱导入（`ExternalWeak`）：解析桩返回空指针，不打印、不 trap，保持弱符号可通过 `ptrtoint` / `icmp` 观测存在性的语义；解析结果（包括失败得到的 null）在进程生命周期内缓存。
@@ -47,10 +56,11 @@ resolve_math_intrinsics = false
 - 解析桩自身的依赖、延迟加载槽（`__imp_load_*`）、未命中白名单 / 规则排除 / 抽样未命中的声明保持原静态导入语义，不做改写。
 - 改写过程中会剥离可处理的 `ConstantExpr`、处理 PHI 与 EH funclet；仍残留常量级 / 元数据级静态引用的声明会保留，避免非法 IR 或 ThinLTO 崩溃。
 - 完成后输出统计日志：原地跳板数、指令级重写引用数、彻底移除的声明数、保留的声明数（包含解析桩自依赖保护、常量级引用及其他无法指令级移除的声明）。
+- `PreservedAnalyses` 语义：仅在模块完全未修改时返回 `All`（配置禁用、无待解析声明且未注入 `mem` 桩 / 未提升数学内建、无有效解析桩或桩编译失败且此前无模块改写）；只要发生过任何模块改写（注入 `compiler_builtins::mem`、提升 `llvm.*` 数学内建、成功链接解析桩，或链接失败可能已部分改写），提前返回与正常结束都统一返回 `None`。
 
 ## 系统库白名单与零导入
 
-- 白名单按平台保存在 `assets/symbols/elf.symbols` / `macho.symbols` / `coff.symbols`，由 `build.rs` 在构建期用 LZ4 压缩嵌入，首次查询懒解压，检索使用零分配字节行二分查找。
+- 白名单按平台保存在 `assets/symbols/elf.symbols` / `macho.symbols` / `coff.symbols`，由 `build.rs` 在构建期用 LZ4 压缩嵌入，首次查询懒解压，检索使用零分配字节行二分查找。解压失败时不会 panic：输出一次告警并降级为空白名单（所有待解析符号保持原导入）。
 - 白名单机制与资产维护（禁止手改、`cargo xtask symbols check/fetch`）见 [assets/symbols/README.md](../../assets/symbols/README.md)。
 - 构建期配合（`mem*` 本地化、libm 解析、CRT 启动符号与自定义 `_start`）见 [zero-import.md](../zero-import.md)。
 - 该 Pass 只能改写 Rust CGU 的 LLVM IR；链接进来的 C / C++ 目标文件中的外部调用不在处理范围内。

@@ -4,8 +4,7 @@
 ;   `define internal` 跳板（直接 tail call 解析结果，失败由 PrintAndTrap 解析桩处理），
 ;   调用点、PHI、全局函数指针表与 ConstantExpr 均无需改动；
 ; - 变参函数（printf）、弱符号（pthread_atfork）、returns_twice（setjmp）、
-;   自定义 section（strdup）、外部全局数据（environ）与 `__imp_*` 导入指针槽
-;   （__imp_getenv）走指令级操作数替换兜底；
+;   自定义 section（strdup）、外部全局数据（environ / stdout）走指令级操作数替换兜底；
 ; - dso_local（calloc）与 hidden（realloc）声明固定跳过；
 ; - Mangled 声明与白名单之外的普通 C 符号（my_dso_local_fn / pure_lookup）
 ;   由「系统 C ABI 白名单」闸门拦截，保持原导入。
@@ -14,7 +13,7 @@ target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:
 target triple = "x86_64-unknown-linux-gnu"
 
 @environ = external global ptr
-@__imp_getenv = external global ptr
+@stdout = external global ptr
 
 ; 全局初始化器引用 getenv：跳板路径下可直接引用 internal 跳板定义，无需保留 declare。
 @keep_table = global [1 x ptr] [ptr @getenv]
@@ -85,8 +84,8 @@ entry:
   ret i32 0
 }
 
-define ptr @load_import_slot() {
+define ptr @load_stdout() {
 entry:
-  %p = load ptr, ptr @__imp_getenv, align 8
+  %p = load ptr, ptr @stdout, align 8
   ret ptr %p
 }

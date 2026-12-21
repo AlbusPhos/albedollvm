@@ -9,7 +9,7 @@
 // tests/passes/resolve_declare/test_ir_failure_policy.rs
 
 //
-// 场景：同一 lookup 名的强导入槽与 extern_weak 声明必须按失败策略拆分解析桩。
+// 场景：同一 lookup 名的强导入声明与 extern_weak 声明必须按失败策略拆分解析桩。
 //
 // IR 样本与 rs2ir 目标固定为 x86_64-unknown-linux-gnu，仅在 Linux 上运行。
 
@@ -48,8 +48,8 @@ fn run() {
         .count();
     assert_eq!(resolver_defs, 2, "应生成两个独立解析桩定义:\n{ir}");
     assert!(
-        !ir.contains("@__imp_getenv = external global ptr"),
-        "强导入槽应被动态解析替换:\n{ir}"
+        !ir.contains("declare ptr @getenv.cold"),
+        "强导入声明应被动态解析替换:\n{ir}"
     );
     assert!(
         !ir.contains("declare extern_weak ptr @getenv"),
