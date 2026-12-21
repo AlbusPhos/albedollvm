@@ -18,6 +18,8 @@
 
 <!-- 仅相对上一已发布 tag 判定 BREAKING；未发布新功能的多次迭代请合并收敛为最终态，勿按提交堆叠 -->
 
+## [0.1.1-rc4] - 2026-12-21
+
 ### Added
 
 - 新增 `ControlFlowEntanglement`（`cfe`）Pass：为无条件 `br`、条件分支 `br i1`、`switch` 目标与 `invoke` 正常后继生成不透明谓词守卫；假边按 `real_block_pct` 指向同函数原始真实基本块或克隆垃圾块（rich 假块拓扑含多出口、假回边/局部假环与随机打散布局，支持含 PHI 目标并同步所有 PHI incoming），条件分支 / `switch` / `invoke` 通过 trampoline 块承接原目标；支持运行期语义双胞胎分支（`twin_pct`），谓词桩、守卫混合模板与函数级 state / scratch 全局量采用随机命名与随机化构建以消除统一指纹。
@@ -30,16 +32,16 @@
   - 配置段 `[affine_encoding]`：`enabled`、`other_pct`、`skip_total_insts`、`max_replaced_insts`、`min_bitwidth`、`encode_pct`、`rekey_pct`；接入 `target_func` 规则键 `affine_encoding` 与规则级覆盖；
   - `icmp eq/ne` 改写不消耗 `max_replaced_insts` 预算；带 `nsw`/`nuw` 的 `trunc` 与 `icmp samesign` 等形态按标志约束保持原指令或边界解码，避免引入错误 poison。
 - 新增 `ControlFlowFlattening`（`cff`）Pass：将函数控制流改写为 PRNG 状态机分发器，通过 `rs2ir` 编译 `SplitMix64` / `Xoshiro256PlusPlus` / `Cwg64` 的 `init` / `peek` / `consume` helper，在栈上维护不透明 PRNG 状态；PHI 与跨块 SSA 值降级到栈槽，原基本块随机排序后生成 switch 状态机分发器并支持诱饵 case。
-  - 配置段 `[control_flow_flattening]`：`enabled`、`other_pct`、`skip_total_blocks`、`max_native_switch_cases`、`max_fix_stack_iters`、`decoy_cases_pct`、`dispatch`（`splitmix64` / `xoshiro` / `cwg`，默认 `xoshiro`）；接入 `target_func` 规则键 `control_flow_flattening` 与规则级覆盖；
-  - 跳过含非静态 / 非 entry alloca、token / EH / `musttail`、`returns_twice`、协程敏感 intrinsic、原生 switch 超限或缺少可安全改写终结符的函数，避免产生非法 IR；helper 按生成器族按需编译并复用，存在不完整定义时跳过平坦化以避免符号冲突。
+  - 配置段 `[control_flow_flattening]`：`enabled`、`other_pct`、`skip_total_blocks`、`max_native_switch_cases`、`max_fix_stack_iters`（有效下限 `2`，`0` / `1` 归一为 `2`）、`decoy_cases_pct`、`dispatch`（`splitmix64` / `xoshiro` / `cwg`，默认 `xoshiro`）；接入 `target_func` 规则键 `control_flow_flattening` 与规则级覆盖；
+  - 跳过含非静态 / 非 entry alloca、token / EH / `musttail`、含 target extension / `x86_amx` 等不支持栈槽降级结果类型（含聚合嵌套）、`returns_twice`（穿透 `GlobalAlias` 链识别）与协程敏感 intrinsic、原生 switch 超限或缺少可安全改写终结符的函数，避免产生非法 IR；helper 按生成器族按需编译并复用，存在不完整定义时跳过平坦化以避免符号冲突。
 - 新增 `AntiDisassembly`（`ad`）Pass：通过 `rs2ir` 编译 `anti_disassembly!` 模板函数，并借助 `AlwaysInlinerPass` 与 `GlobalDCEPass` 在选中函数入口及可选中间基本块注入反反汇编内联汇编；支持 x86 / x86_64 / AArch64（含 `arm64` LLVM 三元组别名）。
   - 配置段 `[anti_disassembly]`：`enabled`、`other_pct`、`insert_count_max`、`insert_pct`、`asm_count`、`asm_garbage`；接入 `target_func` 规则键 `anti_disassembly` 与规则级覆盖；
-  - 命中函数入口必定注入（入口不安全时整函数跳过并告警），允许以 `invoke` 终结的块与含 `musttail` 的入口块注入，`musttail` 中间块跳过；模板与调用点均显式标记 `nounwind`，模板链接后内部化并处理 MergeFunctions 产生的 `GlobalAlias` 以兼容 macOS。
+  - 命中函数入口必定注入（入口不安全时整函数跳过并告警），允许以 `invoke` 终结的块与含 `musttail` 的入口块注入，`musttail` 中间块跳过；模板与调用点均显式标记 `nounwind`，模板依赖 `anti-disassembly` 0.1.2（固定启用 `red-zone-safety` 特性），链接后内部化并处理 MergeFunctions 产生的 `GlobalAlias` 以兼容 macOS。
 - 新增 [赞助说明](docs/sponsorship.md) 与 GitHub Sponsor 入口，支持 USDT（TRON TRC-20 / BNB Smart Chain BEP-20）。
 
 ### Changed
 
-- 调整内置默认配置以提升开箱即用强度（仅改变未显式配置时的默认值）：`slice_obfuscation` `other_pct` 0 → 20；`resolve_declare` `other_level` 0 → 1；`anti_disassembly` `other_pct` 30 → 55、`insert_count_max` 3 → 5、`insert_pct` 30 → 50、`asm_count` 1 → 2、`asm_garbage` 2 → 12；`mixed_boolean_arithmetic` `other_pct` 32 → 55、`inst_pct` 60 → 80；`affine_encoding` `other_pct` 30 → 55、`encode_pct` 80 → 90、`rekey_pct` 50 → 75；`basic_block_split` `max_added_blocks` 60 → 96、`split_pct` 45 → 75；`control_flow_entanglement` `pred_level` `fast` → `mixed`、`real_block_pct` 60 → 75；`control_flow_flattening` `decoy_cases_pct` 10 → 25。
+- 调整内置默认配置以提升开箱即用强度（仅改变未显式配置时的默认值）：`slice_obfuscation` `other_pct` 0 → 20；`resolve_declare` `other_level` 0 → 1；`basic_block_split` `max_added_blocks` 30 → 96。
 - **BREAKING**：`TargetFuncRule.passes` 由字符串/数组改为 `HashMap<String, PassRule>`，规则中的 Pass 名统一为 snake_case（`resolve_declare`、`basic_block_split` 等，日志展示用 `PASS_NAME` 保持 PascalCase），语法为 `passes = { resolve_declare = { level = 3 } }`；顶层 `level` 字段移除，`resolve_declare` 规则等级迁至 `passes.resolve_declare.level`。旧 `pass = [...]` / `passes = [...]`、PascalCase 键与顶层 `level` 不再接受，请同步更新配置文件。
 - **BREAKING**：统一 `target_func` 未命中时的配置命名：`resolve_declare` 的 `level` 重命名为 `other_level`，`basic_block_split` 的 `prob_pct` 重命名为 `other_pct`；旧配置键不再识别，请同步更新配置文件。
 - **BREAKING**：将 `BasicBlockSplit` 拆分为纯切分 Pass 与独立的 `ControlFlowEntanglement` 边纠缠 Pass，并简化 `[basic_block_split]` 配置：
@@ -51,7 +53,6 @@
 - 统一 Pass 命名约定：`ModulePass::name()` 与日志标签使用 PascalCase（`RemoveLeak`、`RustRemovePanic`、`SliceObfuscation`、`ResolveDeclare`、`BasicBlockSplit` 等），配置段、`target_func` 规则键与 `-C passes` 长名统一使用 snake_case（`resolve_declare`、`basic_block_split` 等）。
 - 升级依赖并刷新 `Cargo.lock`：`lz4_flex` 0.13 → 0.14、`object` 0.39 → 0.41、`llvm-pass` 0.4.2、`rustc-hash` 2.1.5、`memchr` 2.8.4、`toml` 1.2.3、`serde` 1.0.230；`llvm-pass 0.4.2` 提供原生 `AlwaysInlinerPass`、`VerifierPass` 与 `FunctionRef` 属性/链接性辅助接口。
 - 升级 `lib-unknown` 依赖链至 `0.8.1`：主项目 `lib-unknown` 由 `0.7.0` 更新，`rs2ir` 临时工程同步升级 `lib-unknown-sys` 0.8.1 与 `obfstr2` 0.8.1；解析桩改用 `lib_unknown_sys::resolve::resolve`。
-- 升级 `rs2ir` 临时工程的 `anti-disassembly` 依赖至 `0.1.2`（保持固定启用 `red-zone-safety` 特性），并接入其新增的 `aarch64` 模板生成支持。
 - 测试 harness 的编译产物符号解析统一改用 `object` crate：替换手写 ELF64 `.dynsym` 与 PE32/PE32+ 导入目录解析，并移除 Mach-O 的 `nm` 外部兜底；现原生支持 ELF 32/64 位、PE 与 Mach-O（含 fat/universal），仅作为 `dev-dependencies` 引入，不影响插件运行期依赖。
 
 ### Fixed
@@ -59,8 +60,6 @@
 - 修复 `[rust_toolchain] target_dir` 校验接受绝对路径中 `.` / `..` 段的问题，拒绝路径穿越并补充对应单测。
 - 修复 `RustRemovePanic` 在目标仅被间接引用、无实际改写时仍创建/修改 `exit` / `llvm.trap` 声明却返回 `PreservedAnalyses::All` 的问题；无改写时保持 IR 不变。
 - `BasicBlockSplit` 在无可切分函数时不修改 IR 并返回 `PreservedAnalyses::All`；整函数跳过新增 `naked` 与 `returns_twice` 属性保护。
-- `ControlFlowFlattening` 整函数跳过含 target extension / `x86_amx` 等不支持栈槽降级结果类型（含聚合嵌套）的函数，避免跨块降级时触发 LLVM 崩溃；`returns_twice` 与 intrinsic 名称门控改为穿透 `GlobalAlias` 链。
-- `ControlFlowFlattening` 将 `max_fix_stack_iters` 有效下限归一为 `2`（`0` / `1` 修正为 `2`），修复跨块使用 PHI 结果需两轮降级时配置 `1` 误报未收敛并留下部分降级 IR 的问题。
 - 删除未文档化的临时环境变量开关 `OLLVM_TEMP_NO_HIDDEN`。
 - 更正文档与 CHANGELOG 中的若干事实偏差：`ControlFlowFlattening` 的 `max_native_switch_cases` 按单个原生 switch 的 case 数判定、`v0.1.1-rc3` 发布说明中的 `-nostartfiles` 链接参数（实际使用 `-lc`，原文误写为 `-lm`）、`CACHEDIR.TAG` 由 Cargo 生成而非测试 harness 写入。
 - 统一 `ResolveDeclare` 动态解析失败语义：删除 Pass 内的 `trap_fn_ref` 与跳板判空，
@@ -390,7 +389,8 @@
 
 ---
 
-[Unreleased]: https://github.com/AlbusPhos/albedollvm/compare/v0.1.1-rc3...HEAD
+[Unreleased]: https://github.com/AlbusPhos/albedollvm/compare/v0.1.1-rc4...HEAD
+[0.1.1-rc4]: https://github.com/AlbusPhos/albedollvm/compare/v0.1.1-rc3...v0.1.1-rc4
 [0.1.1-rc3]: https://github.com/AlbusPhos/albedollvm/compare/v0.1.1-rc2...v0.1.1-rc3
 [0.1.1-rc2]: https://github.com/AlbusPhos/albedollvm/compare/v0.1.1-rc1...v0.1.1-rc2
 [0.1.1-rc1]: https://github.com/AlbusPhos/albedollvm/compare/b8f54ae0c3b4c7c13a7ca7f3472062d72522da0a...v0.1.1-rc1
