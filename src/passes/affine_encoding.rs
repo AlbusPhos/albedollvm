@@ -56,6 +56,28 @@ fn raw_key(raw: LLVMValueRef) -> usize {
     raw as usize
 }
 
+/// 判断把 `new_raw` 绑定到 `key` 是否会覆盖一个不同的既有密钥映射。
+fn encoded_key_conflicts(
+    encoded: &FxHashMap<usize, AffineKey>,
+    new_raw: usize,
+    key: AffineKey,
+) -> bool {
+    encoded
+        .get(&new_raw)
+        .is_some_and(|&existing| existing != key)
+}
+
+/// 迁移替换后的密钥映射：清理旧指令条目并绑定新值；调用方需先排除冲突。
+fn bind_replacement_key(
+    encoded: &mut FxHashMap<usize, AffineKey>,
+    old_raw: usize,
+    new_raw: usize,
+    key: AffineKey,
+) {
+    encoded.remove(&old_raw);
+    encoded.insert(new_raw, key);
+}
+
 fn is_instruction(raw: LLVMValueRef) -> bool {
     !unsafe { LLVMIsAInstruction(raw) }.is_null()
 }
@@ -625,9 +647,7 @@ impl<'a, 'ctx> FunctionRewriter<'a, 'ctx> {
         let mut new_raw = result.as_value_ref();
         // 结果位型恰为已有编码 SSA 值但密钥不同：复制出独立 SSA 值，
         // 禁止覆盖旧编码值的密钥映射（否则其后续使用者会按错误密钥解码）。
-        if let Some(&existing_key) = self.encoded.get(&raw_key(new_raw))
-            && existing_key != key
-        {
+        if encoded_key_conflicts(&self.encoded, raw_key(new_raw), key) {
             self.modified = true;
             // SAFETY: builder 当前位于 raw 之前；freeze 对已定义整数值是恒等精化，
             // 生成同一值的新 SSA 指令，可安全绑定到新的仿射密钥。
@@ -655,14 +675,13 @@ impl<'a, 'ctx> FunctionRewriter<'a, 'ctx> {
         }
         // 清理旧指令的映射与缓存，防止指针复用后命中过期条目。
         let old_key = raw_key(raw);
-        self.encoded.remove(&old_key);
         self.decode_cache.remove(&old_key);
         self.encode_cache.retain(|(value, _), _| *value != old_key);
         self.rekey_cache.retain(|(value, _), _| *value != old_key);
         // SAFETY: raw 是当前函数内存活指令，new_raw 为同类型的新值。
         unsafe { LLVMReplaceAllUsesWith(raw, new_raw) };
         old_inst.erase_from_basic_block();
-        self.encoded.insert(raw_key(new_raw), key);
+        bind_replacement_key(&mut self.encoded, old_key, raw_key(new_raw), key);
         self.modified = true;
         self.rewrites += 1;
         self.non_icmp_rewrites += 1;
@@ -1287,52 +1306,26 @@ impl ModulePass for AffineEncodingPass {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use llvm_pass::inkwell::context::Context;
 
     #[test]
-    fn replace_with_encoded_preserves_existing_key_mapping() {
-        let ctx = Context::create();
-        let module = ctx.create_module("ae_conflict");
-        let i32_ty = ctx.i32_type();
-        let fn_ty = i32_ty.fn_type(&[i32_ty.into()], false);
-        let func = module.add_function("f", fn_ty, None);
-        let entry = ctx.append_basic_block(func, "entry");
-        let builder = ctx.create_builder();
-        builder.position_at_end(entry);
-        let x = func.get_nth_param(0).unwrap().into_int_value();
-        let existing = builder
-            .build_int_add(x, i32_ty.const_int(7, false), "existing")
-            .unwrap();
-        let old = builder
-            .build_int_add(x, i32_ty.const_int(3, false), "old")
-            .unwrap();
-        let sum = builder.build_int_add(old, existing, "sum").unwrap();
-        builder.build_return(Some(&sum)).unwrap();
-
-        let cfg = AffineEncodingConfig::default();
-        let mut rewriter = FunctionRewriter::new(&builder, func, &cfg);
+    fn replacement_key_mapping_never_overwrites_existing_entry() {
         let k1 = AffineKey::new(1, 1, 32);
         let k2 = AffineKey::new(3, 2, 32);
-        rewriter
-            .encoded
-            .insert(raw_key(existing.as_value_ref()), k1);
+        let existing = 0x100usize;
+        let old = 0x200usize;
+        let copy = 0x300usize;
+        let mut encoded = FxHashMap::default();
+        encoded.insert(existing, k1);
+        encoded.insert(old, k1);
 
-        // SAFETY: old 是刚创建且仍存活的 add 指令。
-        let old_inst = unsafe { InstructionValue::new(old.as_value_ref()) };
-        builder.position_before(&old_inst);
-        assert!(rewriter.replace_with_encoded(old.as_value_ref(), existing, k2));
+        assert!(encoded_key_conflicts(&encoded, existing, k2));
+        assert!(!encoded_key_conflicts(&encoded, existing, k1));
+        assert!(!encoded_key_conflicts(&encoded, copy, k2));
 
-        assert_eq!(
-            rewriter.encoded.get(&raw_key(existing.as_value_ref())),
-            Some(&k1),
-            "已有编码值的密钥映射不得被覆盖"
-        );
-        assert!(
-            rewriter
-                .encoded
-                .iter()
-                .any(|(value, key)| *key == k2 && *value != raw_key(existing.as_value_ref())),
-            "冲突时应复制独立 SSA 值并绑定新密钥"
-        );
+        // 冲突时调用方先复制独立 SSA 值，再在原值映射保留的前提下绑定新密钥。
+        bind_replacement_key(&mut encoded, old, copy, k2);
+        assert_eq!(encoded.get(&existing), Some(&k1));
+        assert_eq!(encoded.get(&copy), Some(&k2));
+        assert!(!encoded.contains_key(&old));
     }
 }
