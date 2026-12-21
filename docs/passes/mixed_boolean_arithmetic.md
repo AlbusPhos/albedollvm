@@ -27,7 +27,7 @@ poison_refinement_enabled = true
 | `skip_total_insts` | `usize` | `20000` | 函数原始指令总数超过该值时整函数跳过（安全阀）；`0` 表示跳过所有非空函数 |
 | `max_replaced_insts` | `usize` | `4096` | 单函数最多成功替换的原始候选指令数（安全阀）；达到后剩余候选不再替换；`0` 修正为 `1` |
 | `inst_pct` | `u8` | `80` | 候选二元/比较指令被替换的概率（`0..=100`，越界截断）；一条向量指令按 1 个候选抽样，不按 lane 拆分 |
-| `min_bitwidth` | `usize` | `8` | 参与替换的最小整数位宽；下限 `2`；向量按元素位宽判断 |
+| `min_bitwidth` | `usize` | `8` | 参与替换的最小整数位宽；下限 `2`，上限 `64`（越界截断并告警）；向量按元素位宽判断 |
 | `simd_enabled` | `bool` | `true` | 是否启用整数向量（SIMD）指令的 MBA 替换；关闭时仅处理标量整数 |
 | `poison_refinement_enabled` | `bool` | `true` | 是否允许将带 `nsw` / `nuw` 的 `add` / `sub` 与带 `disjoint` 的 `or` 通过无 flag 包裹算术替换（合法 poison refinement）；关闭时跳过这些带标志指令 |
 
@@ -59,6 +59,7 @@ exclude = false
 - **二元运算**：处理标量整数与整数向量（固定宽度及可扩展向量）的 `add/sub/xor/and/or`，元素类型必须为整数且元素位宽不小于 `min_bitwidth`；`simd_enabled = false` 时整数向量全部跳过；同一 opcode 的 MBA 变体在内部等概率随机选择。
 - **比较运算**：处理标量整数与整数向量上的 `icmp eq` / `icmp ne`，改写为 `(A ^ B) == 0` / `!= 0`；标量结果为 `i1`，固定向量结果为 `<N x i1>`，可扩展向量结果为 `<vscale x N x i1>`。
 - 替换后的指令保留原指令名；中间指令使用 `mba.*` 命名，便于日志与测试定位。
+- 替换生成的 `freeze`、MBA 中间指令与最终结果继承原指令的 debug location（原指令无 `!dbg` 时不设置）。
 - 候选在阶段开始时一次性收集，逐条在原指令之前构建等价表达式，随后 `RAUW` 并删除原指令；同一函数内后续候选重新读取操作数，正确处理前序替换带来的更新。
 - 若原始操作数为 `undef` 或 `poison`，替换前对 `a`、`b` 各插入一次 `freeze`（`LLVMBuildFreeze` 支持标量、固定向量与可扩展向量），整个 MBA 展开图共享冻结后的 SSA 值，避免展开表达式对 `undef` 进行多次独立求值。
 - 默认 `poison_refinement_enabled = true` 时，带 `nsw` / `nuw` 的 `add` / `sub` 与带 `disjoint` 的 `or` 也会参与替换；新表达式使用无 flag 的包裹算术，属于合法的 LLVM 语义精化（将可能产生的 poison 精化为确定值）。关闭该开关时这些带标志指令保持原指令与标志。

@@ -542,18 +542,26 @@ fn substitute_bin_ops<'ctx>(
         builder.position_before(&inst);
         // 在 freeze/展开可能写入指令前先标记 touched，避免失败分支遗留指令却报告未修改。
         touched = true;
+        let debug_location = inst.get_debug_location();
+        if let Some(location) = debug_location {
+            builder.set_current_debug_location(location);
+        }
         // 仅对原始 a、b 各冻结一次，后续整个 MBA 展开图共享冻结后的 SSA 值，
         // 避免 undef 在展开表达式中被多次独立求值。
-        let (Some(a), Some(b)) = (
+        let frozen = (
             a.freeze_if_needed(builder, "mba.freeze.a"),
             b.freeze_if_needed(builder, "mba.freeze.b"),
-        ) else {
-            continue;
+        );
+        let new_val = match frozen {
+            (Some(a), Some(b)) => match cand.kind {
+                CandidateKind::Bin(kind) => pick_and_build_value(builder, kind, a, b),
+                CandidateKind::ICmp(pred) => build_icmp_value(builder, pred, a, b),
+            },
+            _ => None,
         };
-        let new_val = match cand.kind {
-            CandidateKind::Bin(kind) => pick_and_build_value(builder, kind, a, b),
-            CandidateKind::ICmp(pred) => build_icmp_value(builder, pred, a, b),
-        };
+        if debug_location.is_some() {
+            builder.unset_current_debug_location();
+        }
         let Some(new_val) = new_val else {
             continue;
         };

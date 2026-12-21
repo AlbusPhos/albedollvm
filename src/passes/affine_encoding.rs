@@ -616,6 +616,7 @@ impl<'a, 'ctx> FunctionRewriter<'a, 'ctx> {
         key: AffineKey,
     ) -> bool {
         let old_inst = Self::raw_inst(raw);
+        let debug_location = old_inst.get_debug_location();
         let old_name = old_inst
             .get_name()
             .and_then(|name| name.to_str().ok())
@@ -638,8 +639,19 @@ impl<'a, 'ctx> FunctionRewriter<'a, 'ctx> {
             new_raw = dup;
         }
         let new_value = self.int_value(new_raw);
-        if !old_name.is_empty() && new_raw != raw {
-            new_value.set_name(&old_name);
+        if new_raw != raw {
+            if !old_name.is_empty() {
+                new_value.set_name(&old_name);
+            }
+            if let Some(location) = debug_location
+                && is_instruction(new_raw)
+            {
+                let new_inst = Self::raw_inst(new_raw);
+                // 仅在没有已有 !dbg 时继承旧指令位置，避免覆盖复用值自身的调试信息。
+                if new_inst.get_debug_location().is_none() {
+                    new_inst.set_debug_location(Some(location));
+                }
+            }
         }
         // 清理旧指令的映射与缓存，防止指针复用后命中过期条目。
         let old_key = raw_key(raw);
