@@ -98,7 +98,7 @@ fn must_be_resolved_symbols() -> &'static [&'static str] {
 }
 
 fn build_cross(suite_tag: &str, custom_toml: &str) -> PathBuf {
-    common::build_demo_atest_for_target(
+    common::build_demo_for_target(
         "resolve_declare",
         suite_tag,
         "rd",

@@ -7,7 +7,7 @@
 - `src/utils/conf/`：TOML 配置模型与 `CONFIG` 单例（`LazyLock`）；顶层 Pass 配置提供 `Default` 与（需要时）`finalize()`，规则覆盖配置与部分简化结构使用 `derive(Default)` / `serde(default)`，由 `OllvmConfig::load()` 调用已实现的 `finalize()`；`default_rules/` 负责符号白名单懒解压与二分查询。
 - `src/utils/ir_utils/`：Pass 共享 IR 基础设施：`affine.rs`（模 `2^n` 仿射编码运算原语）、`cfg.rs`（函数/基本块门控原语）、`entangle.rs`（不透明谓词守卫边、真实块假边支配分析、克隆垃圾块、幽灵状态与运行期 twin/trampoline）、`link.rs`（跨模块链接与 GUID）、`llvm_raw.rs`（raw LLVM 资源 RAII 封装）、`rewrite/`（指令 / 常量 / PHI / EH 改写原语）、`rs2ir/`（临时 Cargo 工程、分配器策略、缓存与 Rust → LLVM IR 编译）、`stubs/`（Pass 专用运行期桩源码模板：混淆/解析/谓词/PRNG helper/反反汇编模板）。
 - `build.rs`：构建期校验并 LZ4 压缩 `assets/symbols/*.symbols` 到 `OUT_DIR`，供插件通过 `include_bytes!` 嵌入。
-- `tests/`：IR 级、Cargo e2e、Linux / macOS → Windows 交叉编译测试（通过 Wine 运行验证，部分用例做 PE 静态断言）、公共压测样例 `samples/poj_cargo` 与 harness。
+- `tests/`：IR 级、Cargo e2e、Linux / macOS → Windows 交叉编译测试（通过 Wine 运行验证，部分用例做 PE 静态断言）、公共压测样例 `samples/stress_cargo` 与 harness。
 - `xtask/`：符号白名单抓取 / 校验与 CI 定向测试规划工具。
 
 Pass 运行期处理流程：
@@ -116,7 +116,7 @@ rustc -Z llvm-plugins=... -C passes=<pass>
 │   │   ├── mod.rs                    # 测试 harness（插件构建、opt / Cargo 构建与运行）
 │   │   └── toolchain.rs              # LLVM ↔ Rust 规则表与工具链自动探测
 │   ├── samples
-│   │   └── poj_cargo                 # 各 Pass 共用的独立压测样例工程
+│   │   └── stress_cargo              # 各 Pass 共用的独立压测样例工程
 │   │       ├── build.rs
 │   │       ├── Cargo.lock
 │   │       ├── Cargo.toml

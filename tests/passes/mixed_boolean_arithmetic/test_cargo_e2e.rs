@@ -25,11 +25,11 @@ fn run() {
         min_bitwidth = 8
 
         [[target_func.rules]]
-        path = ["atest"]
+        path = ["demo"]
         passes = { mixed_boolean_arithmetic = {} }
         exclude = false
     "#;
 
-    let bin_path = common::build_demo_atest("mixed_boolean_arithmetic", "mba", "mba", Some(toml));
+    let bin_path = common::build_demo("mixed_boolean_arithmetic", "mba", "mba", Some(toml));
     common::run_demo(&bin_path, &[]);
 }

@@ -6,7 +6,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-#include "poj_cargo/src/ffi_abi.rs.h"
+#include "stress_cargo/src/ffi_abi.rs.h"
 #include <stdexcept>
 
 CxxCipherEngine::CxxCipherEngine(uint64_t seed) : seed_(seed), rounds_(0) {}

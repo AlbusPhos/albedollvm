@@ -19,7 +19,7 @@ use std::time::Duration;
 
 #[test]
 fn run() {
-    let bin_path = common::build_demo_atest("rust_remove_panic", "rp", "rp", None);
+    let bin_path = common::build_demo("rust_remove_panic", "rp", "rp", None);
 
     let output = common::run_capturing(&bin_path, &[], Duration::from_secs(120));
 

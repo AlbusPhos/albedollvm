@@ -26,12 +26,12 @@ fn run() {
         insert_count_max = 3
 
         [[target_func.rules]]
-        path = ["atest"]
+        path = ["demo"]
         passes = { anti_disassembly = {
         insert_count_max = 5
         } }
     "#;
 
-    let bin_path = common::build_demo_atest("anti_disassembly", "ad", "ad", Some(toml));
+    let bin_path = common::build_demo("anti_disassembly", "ad", "ad", Some(toml));
     common::run_demo(&bin_path, &[]);
 }

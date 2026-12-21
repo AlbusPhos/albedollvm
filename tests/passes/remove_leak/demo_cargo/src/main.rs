@@ -10,7 +10,7 @@
 
 //! `RemoveLeak` 的效果验证 demo：只包含敏感字符串 / 源码路径擦除断言。
 //!
-//! Pass 是否破坏程序语义由公共压测样例 `tests/samples/poj_cargo` 验证。
+//! Pass 是否破坏程序语义由公共压测样例 `tests/samples/stress_cargo` 验证。
 
 use std::hint::black_box;
 

@@ -31,12 +31,12 @@ fn run() {
         dispatch = "splitmix64"
 
         [[target_func.rules]]
-        path = ["atest"]
+        path = ["demo"]
         passes = { control_flow_flattening = {} }
         exclude = false
     "#;
 
-    let bin_path = common::build_demo_atest_for_target(
+    let bin_path = common::build_demo_for_target(
         "control_flow_flattening",
         "cff-cross",
         "cff",

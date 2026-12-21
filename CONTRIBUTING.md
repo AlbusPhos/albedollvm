@@ -77,7 +77,7 @@ LLVM 主版本通过互斥 Cargo 特性选择（必须且只能启用一个）�
 
 ```text
 tests/passes/<pass>/
-├── demo_cargo/              # 最小 Cargo 工程：name = "atest"，含空 [workspace] 表，提交 Cargo.lock
+├── demo_cargo/              # 最小 Cargo 工程：name = "demo"，含空 [workspace] 表，提交 Cargo.lock
 │   ├── Cargo.toml
 │   ├── Cargo.lock
 │   └── src/main.rs
@@ -87,7 +87,7 @@ tests/passes/<pass>/
 ├── test_cargo_e2e.rs        # 必选：demo_cargo 编译 + 运行期自检通过
 ├── test_cargo_cross_linux_x86_64-pc-windows-gnu.rs  # 可选：Linux 交叉编译 Windows + Wine 运行
 ├── test_cargo_cross_macos_x86_64-pc-windows-gnu.rs  # 可选：macOS 交叉编译 Windows + Wine 运行
-├── test_cargo_stress.rs     # 必选：poj_cargo 在 gate profile 下全部检查项通过
+├── test_cargo_stress.rs     # 必选：stress_cargo 在 gate profile 下全部检查项通过
 └── support.rs               # 可选：多个用例共享构建配置时使用
 ```
 
@@ -102,7 +102,7 @@ tests/passes/<pass>/
 4. 场景配置 TOML 就近内联为 `r#"..."#`；需要探测工具链时填写 `toolchain = "__TEST_TOOLCHAIN__"` 占位符。harness 仅在检测到该占位符时探测本机工具链，保证未使用 `rs2ir` 的纯 IR 测试在无匹配工具链的机器上仍可独立运行；包含占位符的 IR 测试会要求存在 LLVM 主版本匹配的工具链。
 5. IR 级测试统一调用 `common::run_opt("<pass>", "<sample>.ll", "<短名>,verify", toml)`；平台专属用例使用文件级门控（如 `#![cfg(target_os = "linux")]`）。
 6. 构建、运行与符号解析等公共能力统一调用 `tests/common/mod.rs`，禁止在单个测试文件内重复实现；同一配置组合必须保持固定 `suite_tag`，避免缓存失效导致重复编译标准库。
-7. `demo_cargo` 只写验证该 Pass 效果所需的最小代码；通用语言特性与运行时语义回归统一交给 `tests/samples/poj_cargo`。
+7. `demo_cargo` 只写验证该 Pass 效果所需的最小代码；通用语言特性与运行时语义回归统一交给 `tests/samples/stress_cargo`。
 
 `Cargo.toml` 注册规范（按 Pass 分组并保留分隔注释）：
 
@@ -125,9 +125,9 @@ path = "tests/passes/slice_obfuscation/test_cargo_e2e.rs"
 | IR 级 | `demo_llvm_ir/` + `test_ir_*.rs` | 验证 IR 变换形态、跳过条件、配置开关 |
 | Cargo 效果 | `demo_cargo/` + `test_cargo_e2e.rs` | 验证编译期与运行期可见效果（擦除/解密、panic 终止、导入表收敛等） |
 | 交叉编译 | `demo_cargo/` + `test_cargo_cross_{linux,macos}_x86_64-pc-windows-gnu.rs` | 验证 Linux / macOS → Windows（`x86_64-pc-windows-gnu`）交叉编译，通过 Wine 运行；部分用例另做 PE 静态断言 |
-| 语义压测 | `tests/samples/poj_cargo` + `test_cargo_stress.rs` | 验证不破坏程序语义（控制流与 PHI、并发与 TLS、原子操作、FFI、内联汇编、SIMD、unwind、正则与压缩、本地 HTTP 服务） |
+| 语义压测 | `tests/samples/stress_cargo` + `test_cargo_stress.rs` | 验证不破坏程序语义（控制流与 PHI、并发与 TLS、原子操作、FFI、内联汇编、SIMD、unwind、正则与压缩、本地 HTTP 服务） |
 
-- `poj_cargo` 使用 `gate` profile（`opt-level = 3` + fat LTO + 单 CGU + `panic = "unwind"`）；默认开启 `panic-probes`，剥离 panic 机制的 Pass（如 `rust_remove_panic`）压测时须通过 `--no-default-features` 关闭。
+- `stress_cargo` 使用 `gate` profile（`opt-level = 3` + fat LTO + 单 CGU + `panic = "unwind"`）；默认开启 `panic-probes`，剥离 panic 机制的 Pass（如 `rust_remove_panic`）压测时须通过 `--no-default-features` 关闭。
 - 共享能力统一通过 `tests/common/mod.rs` 调用（路径解析、插件构建、`run_opt`、e2e / stress 构建与运行、符号解析、工具链探测），禁止在单个测试文件中重复实现。
 - **日志断言契约**：Pass 的关键日志文案与统计口径属于测试契约，修改时必须同步更新对应断言；新增 Pass 至少输出“配置禁用时的跳过日志”与“变换完成时的统计摘要日志”两类可断言日志；断言统一使用 `logs.contains(...)`，避免依赖整行精确匹配。
 - 平台专属用例使用文件级 `#![cfg(...)]` 门控；不得为了“强行通过 CI”而削弱断言或静默跳过核心检查；主动跳过的复杂 IR 形态必须在代码注释与文档中明确记录原因。
@@ -144,7 +144,7 @@ path = "tests/passes/slice_obfuscation/test_cargo_e2e.rs"
 
 ### 4.2 文件头、格式化与静态检查
 
-- 所有 `.rs` 源文件顶部必须包含 MPL-2.0 SPDX 许可证头，空一行后以仓库相对路径注释标注文件（如 `// src/passes/<pass>.rs`）；完整模板见任意现有源文件。`tests/samples/poj_cargo` 作为模拟用户工程的压测夹具，允许用一行中文描述替代路径注释。
+- 所有 `.rs` 源文件顶部必须包含 MPL-2.0 SPDX 许可证头，空一行后以仓库相对路径注释标注文件（如 `// src/passes/<pass>.rs`）；完整模板见任意现有源文件。`tests/samples/stress_cargo` 作为模拟用户工程的压测夹具，允许用一行中文描述替代路径注释。
 - 提交前执行 `cargo fmt --all`（仓库采用 `rustfmt` 默认风格，**不要**在功能 PR 中新增或修改 `rustfmt.toml`）；`cargo clippy --all-targets -- -D warnings` 与 `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps` 必须零警告通过。
 - 禁止随意添加 `#[allow(...)]` 压制警告（`src/lib.rs` 顶层已有 `#![allow(unused)]`，子模块内勿重复堆叠）。
 
@@ -169,7 +169,7 @@ path = "tests/passes/slice_obfuscation/test_cargo_e2e.rs"
 | 阶段 | 目标与必备交付 | 合并验收 |
 |---|---|---|
 | 1 能实现 | 先编写 `demo_llvm_ir` 与 `demo_cargo` 锚定预期输入输出，再实现 Pass；完成 §2.1 全部落点与同步项；交付至少一个 `test_ir_<scenario>` + `test_cargo_e2e`（推荐同时提供 `test_ir_disabled`）；配置仅暴露跑通核心路径所需的最小字段；CHANGELOG 只客观描述已实现效果，不承诺对抗强度或全语法覆盖 | 新增测试目标全绿；`fmt` 与 `clippy -D warnings` 零警告 |
-| 2 稳定 | 交付 `test_cargo_stress`（`poj_cargo` 在 `gate` profile 下全部通过）；补齐边界 IR 用例（空/仅声明函数、复杂 PHI、`ConstantExpr`、共享常量、Comdat、WinEH funclet、变参、超大函数、`invoke`/`landingpad`、`musttail` 等）；至少在当前与另一 LLVM 主版本各跑一次全量测试，三特性 `check`/`clippy` 零警告且 `doc -D warnings` 通过；跳过形态写注释与文档；每个 Bug 修复配最小回归测试 | CI 全矩阵通过；无无理由 `#[allow]`、无遗留临时调试开关 |
+| 2 稳定 | 交付 `test_cargo_stress`（`stress_cargo` 在 `gate` profile 下全部通过）；补齐边界 IR 用例（空/仅声明函数、复杂 PHI、`ConstantExpr`、共享常量、Comdat、WinEH funclet、变参、超大函数、`invoke`/`landingpad`、`musttail` 等）；至少在当前与另一 LLVM 主版本各跑一次全量测试，三特性 `check`/`clippy` 零警告且 `doc -D warnings` 通过；跳过形态写注释与文档；每个 Bug 修复配最小回归测试 | CI 全矩阵通过；无无理由 `#[allow]`、无遗留临时调试开关 |
 | 3 扩展 | 每轮只扩展一个正交维度（`level`、`other_pct`、预算上限、平台/符号覆盖、LLVM 主版本）；配置项变更同步默认值、`finalize()`、`ollvm.toml`、`docs/configuration.md`、`docs/passes/<pass>.md` 与 CHANGELOG（仅相对最近已发布版本的破坏性改动标 **BREAKING**，见 §2.1 发布基线原则）；符号扩展须写明数据源并通过 `cargo xtask symbols check`；LLVM 版本扩展须同步 Cargo 特性、`LLVM_SYS_*_PREFIX`、CI 矩阵与 `tests/common/toolchain.rs`；每轮完整重跑阶段 2 全部压测与边界用例，不得降低既有断言强度 | 阶段 2 全量回归通过 + 文档同步 |
 
 **Commit Message**：英文 Conventional Commits，坚持单一主题（不要将全局格式化、CI 调整与功能开发混杂）；破坏性配置或接口变更（**仅限破坏已发布版本中的既有契约**）在 type/scope 后加 `!`（或附 `BREAKING CHANGE:` footer），并与 `CHANGELOG.md` 保持一致。调整 `[Unreleased]` 期间尚未随任一 tag 发布过的新功能 / 新配置时**不要**加 `!` 或 `BREAKING CHANGE:`，直接使用 `feat(...)` / `refactor(...)` / `fix(...)`：

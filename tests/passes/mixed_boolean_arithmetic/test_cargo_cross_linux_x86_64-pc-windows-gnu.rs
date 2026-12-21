@@ -28,12 +28,12 @@ fn run() {
         min_bitwidth = 8
 
         [[target_func.rules]]
-        path = ["atest"]
+        path = ["demo"]
         passes = { mixed_boolean_arithmetic = {} }
         exclude = false
     "#;
 
-    let bin_path = common::build_demo_atest_for_target(
+    let bin_path = common::build_demo_for_target(
         "mixed_boolean_arithmetic",
         "mba-cross",
         "mba",

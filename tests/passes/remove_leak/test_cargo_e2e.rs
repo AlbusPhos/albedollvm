@@ -18,7 +18,7 @@ use std::fs;
 
 #[test]
 fn run() {
-    let bin_path = common::build_demo_atest("remove_leak", "rl", "rl", None);
+    let bin_path = common::build_demo("remove_leak", "rl", "rl", None);
 
     common::run_demo(&bin_path, &[]);
 

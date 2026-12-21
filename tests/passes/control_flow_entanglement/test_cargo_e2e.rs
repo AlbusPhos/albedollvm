@@ -37,11 +37,11 @@ fn run() {
         twin_pct = 40
 
         [[target_func.rules]]
-        path = ["atest"]
+        path = ["demo"]
         passes = { basic_block_split = {}, control_flow_entanglement = {} }
     "#;
 
-    let bin_path = common::build_demo_atest(
+    let bin_path = common::build_demo(
         "control_flow_entanglement",
         "cfe",
         "bbs,cfe,bbs,cfe",

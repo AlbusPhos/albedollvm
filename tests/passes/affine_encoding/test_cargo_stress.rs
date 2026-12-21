@@ -28,7 +28,7 @@ fn run() {
         rekey_pct = 50
 
         [[target_func.rules]]
-        path = ["poj_cargo"]
+        path = ["stress_cargo"]
         passes = { affine_encoding = {} }
         exclude = false
     "#;

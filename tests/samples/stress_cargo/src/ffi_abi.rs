@@ -199,7 +199,7 @@ mod cxx_ffi {
     }
 
     unsafe extern "C++" {
-        include!("poj_cargo/src/cxx_bridge.hpp");
+        include!("stress_cargo/src/cxx_bridge.hpp");
 
         type CxxCipherEngine;
 

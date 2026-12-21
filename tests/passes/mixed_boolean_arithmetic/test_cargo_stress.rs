@@ -23,7 +23,7 @@ fn run() {
         other_pct = 0
 
         [[target_func.rules]]
-        path = ["poj_cargo"]
+        path = ["stress_cargo"]
         passes = { mixed_boolean_arithmetic = {} }
         exclude = false
     "#;

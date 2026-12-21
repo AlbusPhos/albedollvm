@@ -25,7 +25,7 @@ use std::time::Duration;
 
 #[test]
 fn run() {
-    let bin_path = common::build_demo_atest_for_target(
+    let bin_path = common::build_demo_for_target(
         "rust_remove_panic",
         "rp-cross-macos",
         "rp",

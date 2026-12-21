@@ -49,20 +49,20 @@ pub(super) fn cargo_lock_cache_path(shared_target_dir: &Path, alloc_tag: &str) -
 
 /// 若已有锁缓存则复制到临时工程中。
 pub(super) fn restore_cargo_lock(project: &IrProject, cache_path: &Path) {
-    let poj_lock = project.dir.join("Cargo.lock");
+    let cargo_lock = project.dir.join("Cargo.lock");
     if cache_path.is_file() {
-        let _ = fs::copy(cache_path, &poj_lock);
+        let _ = fs::copy(cache_path, &cargo_lock);
     }
 }
 
 /// 首次编译成功后原子写回锁缓存，供后续 CGU 复用。
 pub(super) fn persist_cargo_lock(project: &IrProject, alloc_tag: &str, cache_path: &Path) {
-    let poj_lock = project.dir.join("Cargo.lock");
-    if !cache_path.exists() && poj_lock.is_file() {
+    let cargo_lock = project.dir.join("Cargo.lock");
+    if !cache_path.exists() && cargo_lock.is_file() {
         let tmp_lock = project
             .shared_target_dir
             .join(format!("Cargo.lock.{alloc_tag}.tmp.{}", project.unit));
-        if fs::copy(&poj_lock, &tmp_lock).is_ok() {
+        if fs::copy(&cargo_lock, &tmp_lock).is_ok() {
             let _ = fs::rename(&tmp_lock, cache_path);
             let _ = fs::remove_file(&tmp_lock);
         }

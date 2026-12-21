@@ -24,7 +24,7 @@ use std::fs;
 
 #[test]
 fn run() {
-    let bin_path = common::build_demo_atest_for_target(
+    let bin_path = common::build_demo_for_target(
         "remove_leak",
         "rl-cross-macos",
         "rl",

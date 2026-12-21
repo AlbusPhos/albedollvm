@@ -27,7 +27,7 @@ fn run() {
         other_pct = 50
     "#;
 
-    let bin_path = common::build_demo_atest_for_target(
+    let bin_path = common::build_demo_for_target(
         "anti_disassembly",
         "ad-cross-macos",
         "ad",

@@ -795,27 +795,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
-name = "poj_cargo"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "axum",
- "base64",
- "cxx",
- "cxx-build",
- "futures-util",
- "inventory",
- "obfstr",
- "pulp",
- "rand",
- "regex",
- "reqwest",
- "tokio",
- "tower-http 0.7.1",
- "zstd",
-]
-
-[[package]]
 name = "potential_utf"
 version = "0.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1118,6 +1097,27 @@ name = "stable_deref_trait"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
+
+[[package]]
+name = "stress_cargo"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "base64",
+ "cxx",
+ "cxx-build",
+ "futures-util",
+ "inventory",
+ "obfstr",
+ "pulp",
+ "rand",
+ "regex",
+ "reqwest",
+ "tokio",
+ "tower-http 0.7.1",
+ "zstd",
+]
 
 [[package]]
 name = "strsim"

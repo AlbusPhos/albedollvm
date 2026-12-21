@@ -29,12 +29,12 @@ fn run() {
         rekey_pct = 100
 
         [[target_func.rules]]
-        path = ["atest"]
+        path = ["demo"]
         passes = { affine_encoding = {} }
         exclude = false
     "#;
 
-    let bin_path = common::build_demo_atest_for_target(
+    let bin_path = common::build_demo_for_target(
         "affine_encoding",
         "ae-cross",
         "ae",

@@ -83,12 +83,12 @@ pub fn cargo_demo(pass: &str) -> PathBuf {
 /// Linux 交叉编译 Windows 测试使用的目标三元组。
 pub const WINDOWS_GNU_TARGET: &str = "x86_64-pc-windows-gnu";
 
-/// 各 Pass 共用的独立压测样例工程（`tests/samples/poj_cargo`）。
+/// 各 Pass 共用的独立压测样例工程（`tests/samples/stress_cargo`）。
 pub fn stress_sample() -> PathBuf {
-    manifest_dir().join("tests/samples/poj_cargo")
+    manifest_dir().join("tests/samples/stress_cargo")
 }
 
-pub const STRESS_SAMPLE_PACKAGE: &str = "poj_cargo";
+pub const STRESS_SAMPLE_PACKAGE: &str = "stress_cargo";
 
 /// 压测样例 profile：`opt-level = 3` + fat LTO + 单 CGU + unwind。
 pub const STRESS_SAMPLE_PROFILE: &str = "gate";
@@ -230,26 +230,21 @@ pub struct StressOptions<'a> {
 
 /// 使用指定 Pass 的 `demo_cargo`、passes 和可选的自定义 TOML 配置编译真实工程，
 /// 返回编译后的二进制路径。
-pub fn build_demo_atest(
-    pass: &str,
-    suite_tag: &str,
-    passes: &str,
-    custom_toml: Option<&str>,
-) -> PathBuf {
-    build_demo_atest_for_target(pass, suite_tag, passes, custom_toml, None)
+pub fn build_demo(pass: &str, suite_tag: &str, passes: &str, custom_toml: Option<&str>) -> PathBuf {
+    build_demo_for_target(pass, suite_tag, passes, custom_toml, None)
 }
 
-/// 与 [`build_demo_atest`] 相同，但显式指定目标三元组（用于交叉编译测试）。
-pub fn build_demo_atest_for_target(
+/// 与 [`build_demo`] 相同，但显式指定目标三元组（用于交叉编译测试）。
+pub fn build_demo_for_target(
     pass: &str,
     suite_tag: &str,
     passes: &str,
     custom_toml: Option<&str>,
     target: Option<&str>,
 ) -> PathBuf {
-    build_demo_atest_with(CargoBuildOptions {
+    build_demo_with(CargoBuildOptions {
         project_dir: cargo_demo(pass),
-        package: "atest",
+        package: "demo",
         profile: "release",
         suite_tag,
         passes,
@@ -287,7 +282,7 @@ pub fn build_stress_sample(opts: StressOptions<'_>) -> PathBuf {
 }
 
 /// 可指定工程、追加 rustflags / cargo features 的端到端构建入口。
-pub fn build_demo_atest_with(opts: CargoBuildOptions<'_>) -> PathBuf {
+pub fn build_demo_with(opts: CargoBuildOptions<'_>) -> PathBuf {
     build_cargo_project(opts)
 }
 
@@ -552,7 +547,7 @@ pub fn run_capturing(bin: &Path, args: &[&str], timeout: Duration) -> Output {
         .unwrap_or_else(|reason| panic!("运行 {} 失败: {reason}", bin.display()))
 }
 
-/// 运行 Pass 效果验证 demo（`atest`），要求它在超时前成功退出。
+/// 运行 Pass 效果验证 demo（`demo`），要求它在超时前成功退出。
 pub fn run_demo(bin: &Path, args: &[&str]) {
     let output = run_capturing(bin, args, Duration::from_secs(120));
     assert!(

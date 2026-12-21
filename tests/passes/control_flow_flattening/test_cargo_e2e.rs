@@ -28,11 +28,11 @@ fn run() {
         dispatch = "xoshiro"
 
         [[target_func.rules]]
-        path = ["atest"]
+        path = ["demo"]
         passes = { control_flow_flattening = {} }
         exclude = false
     "#;
 
-    let bin_path = common::build_demo_atest("control_flow_flattening", "cff", "cff", Some(toml));
+    let bin_path = common::build_demo("control_flow_flattening", "cff", "cff", Some(toml));
     common::run_demo(&bin_path, &[]);
 }

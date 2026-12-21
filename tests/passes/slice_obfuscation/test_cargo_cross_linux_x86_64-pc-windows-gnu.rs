@@ -40,7 +40,7 @@ fn run() {
         level = 2
     "#;
 
-    let bin_path = common::build_demo_atest_for_target(
+    let bin_path = common::build_demo_for_target(
         "slice_obfuscation",
         "so-cross",
         "so",

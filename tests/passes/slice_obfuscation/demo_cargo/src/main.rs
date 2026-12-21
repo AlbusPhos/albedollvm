@@ -10,7 +10,7 @@
 
 //! `SliceObfuscation` 的效果验证 demo：只包含命中混淆规则的密钥及其运行期解密断言。
 //!
-//! Pass 是否破坏程序语义由公共压测样例 `tests/samples/poj_cargo` 验证。
+//! Pass 是否破坏程序语义由公共压测样例 `tests/samples/stress_cargo` 验证。
 
 use std::hint::black_box;
 

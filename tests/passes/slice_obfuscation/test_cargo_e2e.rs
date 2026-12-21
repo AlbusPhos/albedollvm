@@ -37,7 +37,7 @@ fn run() {
         level = 2
     "#;
 
-    let bin_path = common::build_demo_atest("slice_obfuscation", "so", "so", Some(toml));
+    let bin_path = common::build_demo("slice_obfuscation", "so", "so", Some(toml));
 
     common::run_demo(&bin_path, &[]);
 

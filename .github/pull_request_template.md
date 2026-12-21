@@ -23,7 +23,7 @@ PR 自检清单。勾选即可，未覆盖项请写明原因。
 
 - [ ] IR 级：`tests/passes/<pass>/test_ir_*.rs`
 - [ ] Cargo 效果：`tests/passes/<pass>/test_cargo_e2e.rs`
-- [ ] 压测：`tests/passes/<pass>/test_cargo_stress.rs`（`poj_cargo` gate profile）
+- [ ] 压测：`tests/passes/<pass>/test_cargo_stress.rs`（`stress_cargo` gate profile）
 - [ ] 新增测试文件已在 `Cargo.toml` 注册 `[[test]]`
 - [ ] 每个测试文件只有一个 `#[test] fn run()`
 

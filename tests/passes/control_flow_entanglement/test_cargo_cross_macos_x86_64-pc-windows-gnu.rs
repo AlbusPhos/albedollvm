@@ -36,12 +36,12 @@ fn run() {
         pred_level = "mixed"
 
         [[target_func.rules]]
-        path = ["atest"]
+        path = ["demo"]
         passes = { control_flow_entanglement = {} }
         exclude = false
     "#;
 
-    let bin_path = common::build_demo_atest_for_target(
+    let bin_path = common::build_demo_for_target(
         "control_flow_entanglement",
         "cfe-cross-macos",
         "cfe",

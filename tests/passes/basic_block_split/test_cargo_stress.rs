@@ -29,7 +29,7 @@ fn run() {
         other_pct = 0
 
         [[target_func.rules]]
-        path = ["poj_cargo"]
+        path = ["stress_cargo"]
         passes = { basic_block_split = {} }
         exclude = false
     "#;

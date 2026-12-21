@@ -12,7 +12,7 @@
 // 场景：效果验证——真实 Cargo 工程在 bbs 下编译并运行，
 // 直块/循环/match/递归的语义自检全部通过。
 //
-// 只用 target_func 把 atest 自身设为强制目标（other_pct 归零）：
+// 只用 target_func 把 demo 自身设为强制目标（other_pct 归零）：
 // 与本项目其它 Pass 的 e2e 策略一致，不把 std/core 等依赖纳入。
 
 #[path = "../../common/mod.rs"]
@@ -30,11 +30,11 @@ fn run() {
         other_pct = 0
 
         [[target_func.rules]]
-        path = ["atest"]
+        path = ["demo"]
         passes = { basic_block_split = {} }
         exclude = false
     "#;
 
-    let bin_path = common::build_demo_atest("basic_block_split", "bbs", "bbs", Some(toml));
+    let bin_path = common::build_demo("basic_block_split", "bbs", "bbs", Some(toml));
     common::run_demo(&bin_path, &[]);
 }

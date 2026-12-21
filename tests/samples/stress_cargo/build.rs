@@ -10,7 +10,7 @@ fn main() {
     cxx_build::bridge("src/ffi_abi.rs")
         .file("src/cxx_bridge.cpp")
         .std("c++17")
-        .compile("poj_cxx_bridge");
+        .compile("stress_cxx_bridge");
 
     println!("cargo:rerun-if-changed=src/cxx_bridge.hpp");
     println!("cargo:rerun-if-changed=src/cxx_bridge.cpp");

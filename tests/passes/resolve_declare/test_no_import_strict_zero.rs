@@ -36,9 +36,9 @@ fn run_self_check(bin: &Path) {
 #[test]
 fn run() {
     let extra_rustflags = format!("{KEEP_LIBC} -C link-arg=-nostartfiles");
-    let bin = common::build_demo_atest_with(common::CargoBuildOptions {
+    let bin = common::build_demo_with(common::CargoBuildOptions {
         project_dir: common::cargo_demo_nostartfiles("resolve_declare"),
-        package: "atest",
+        package: "demo",
         profile: "release",
         suite_tag: "rd-no-import-strict",
         passes: "rd",

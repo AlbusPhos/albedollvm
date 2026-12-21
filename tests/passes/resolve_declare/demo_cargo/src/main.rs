@@ -12,7 +12,7 @@
 //! 用于断言「除 CRT / 链接器符号外的导入全部被消除」。
 //!
 //! 导入表是否只减不增、Pass 是否破坏程序语义，由公共压测样例
-//! `tests/samples/poj_cargo` 验证。
+//! `tests/samples/stress_cargo` 验证。
 
 mod runtime;
 

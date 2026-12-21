@@ -22,7 +22,7 @@ pub async fn test_unicode_regex_dfa_switch() -> Result<()> {
     ]))?;
 
     let m0: Vec<usize> = set.matches("混淆检测-2026").into_iter().collect();
-    let m1: Vec<usize> = set.matches("poj_cargo::regex_dfa").into_iter().collect();
+    let m1: Vec<usize> = set.matches("stress_cargo::regex_dfa").into_iter().collect();
     let m2: Vec<usize> = set.matches(obfstr!("192.168.1.254")).into_iter().collect();
     let m3: Vec<usize> = set.matches(black_box("Αλφα Привет")).into_iter().collect();
 

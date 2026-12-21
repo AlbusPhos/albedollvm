@@ -31,7 +31,7 @@ fn run() {
 
         [[slice_obfuscation.rules]]
         name = "StressSampleConstArrays"
-        module = "poj_cargo"
+        module = "stress_cargo"
         level = 2
     "#;
 

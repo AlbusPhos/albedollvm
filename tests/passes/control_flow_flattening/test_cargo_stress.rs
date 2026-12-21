@@ -27,7 +27,7 @@ fn run() {
         other_pct = 0
 
         [[target_func.rules]]
-        path = ["poj_cargo"]
+        path = ["stress_cargo"]
         passes = { control_flow_flattening = {} }
         exclude = false
     "#;
