@@ -8,8 +8,7 @@
 
 // tests/passes/anti_disassembly/test_cargo_stress.rs
 
-// 压测固定在 x86 系宿主按默认目标构建；AArch64 模板注入由 test_ir_aarch64 覆盖。
-#![cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#![cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
 
 #[path = "../../common/mod.rs"]
 mod common;

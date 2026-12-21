@@ -36,6 +36,7 @@
 
 ### Fixed
 
+- 修复 macOS CI 全局 `OLLVM_TEST_TARGET` 覆盖 IR 用例内联 TOML 中显式 `[rust_toolchain].target`、在严格目标 triple 校验下导致 `AntiDisassembly` AArch64 等用例跳过注入失败的问题；`run_opt` 现对显式声明目标的用例移除继承的 `OLLVM_TEST_TARGET`，并将 `opt` 超时放宽到 300 秒以覆盖跨目标 `-Z build-std` 首次编译。
 - 修复 `RemoveLeak` 将非 i8 的 `ConstantDataArray`（如 `[4 x i32]`）或 `zeroinitializer` / `undef` 初始化器误当字符串取字节，导致 LLVM 断言、进程崩溃或写出与全局类型不匹配初始化器的问题；现仅处理 i8 字符串常量，其余全局保持原样。
 - 修复 `RemoveLeak` 的 `min_len` / `max_len` 错误约束整串长度导致短模式（如 `.llvm.`、`punycode{}`、`Tokio `）漏擦、超过 1024 字节的长串内路径被整体跳过的问题；现改为按正则匹配跨度判定，并同步校准内置规则长度下界。
 - 修复 `RemoveLeak` 同名自定义规则校验失败（空 regex、编译失败或长度非法）时内置规则已被提前删除且不再恢复的问题；现先校验自定义规则，仅以有效规则在原位置覆盖内置规则。

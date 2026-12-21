@@ -12,10 +12,11 @@ Cargo 目标名统一为 `<pass>_<layer>_<scenario>`；场景配置就近内联�
 
 - 所有嵌套 Cargo build 均带 `--locked`：插件构建与 `demo_cargo` / `stress_cargo` 端到端构建使用仓库根、各 `demo_cargo` 与 `stress_cargo` 已提交的 `Cargo.lock`；更新依赖时必须同步锁文件。target 目录未失效时先执行的 `cargo clean -p <package>` 不需要锁文件。
 - 测试构建注入的 rustflags 统一通过 `CARGO_ENCODED_RUSTFLAGS`（`\x1f` 分隔的独立参数）传递并移除 `RUSTFLAGS`，同时保留宿主已有的 `CARGO_ENCODED_RUSTFLAGS`（或按空白拆分宿主 `RUSTFLAGS`）；因此插件路径含空格或非 ASCII 字符也不会被拆坏。
-- harness 的构建、`opt` 与产物进程均带超时保护：`opt` 运行 120 秒，插件构建 / 端到端 Cargo 构建 1800 秒，`cargo clean` 300 秒，demo 运行 120 秒，压测运行 600 秒。超时会强制终止子进程并在错误中包含已捕获 stdout / stderr 的尾部；管道由独立线程持续排空，避免输出写满阻塞子进程。
+- harness 的构建、`opt` 与产物进程均带超时保护：`opt` 运行 300 秒，插件构建 / 端到端 Cargo 构建 1800 秒，`cargo clean` 300 秒，demo 运行 120 秒，压测运行 600 秒。超时会强制终止子进程并在错误中包含已捕获 stdout / stderr 的尾部；管道由独立线程持续排空，避免输出写满阻塞子进程。
 - 端到端构建目录为 `target/test-<package>-llvm<LLVM_VERSION_MAJOR>-<suite_tag>`。插件 mtime、`CACHEDIR.TAG` 或 `.config_stamp` 任一变化（含 `profile` / `passes` / `target` / 编码后的 rustflags / Cargo features / `no_default_features` / 配置文件内容的 FNV-1a 哈希；未传内联 TOML 时读取根 `ollvm.toml` 内容参与哈希）会删除并重建整个 target 目录；未变化时仅执行 `cargo clean -p <package> --profile ... --target ...` 清理待测 crate，保留依赖缓存。
 - Cargo 效果 / 压测 / 交叉编译测试必须通过 `Some(toml)` 传入最小内联 TOML（含 `[rust_toolchain] toolchain = "__TEST_TOOLCHAIN__"`，交叉用例另写与构建 target 一致的 `target = "x86_64-pc-windows-gnu"`），不要依赖仓库根 `ollvm.toml`；内联配置需显式保留测试期望的 Pass 行为与规则。
 - 目标三元组默认按宿主平台推导：Linux 按架构映射（如 `x86_64-unknown-linux-gnu`、`aarch64-unknown-linux-gnu`），macOS 按 x86_64 / aarch64 映射，Windows 默认 MSVC（`x86_64-pc-windows-msvc` / `aarch64-pc-windows-msvc`）；可用 `OLLVM_TEST_TARGET` 覆盖，Windows GNU 交叉测试显式传入 `x86_64-pc-windows-gnu`。
+- IR 用例在内联 TOML 中显式声明 `[rust_toolchain].target` 时，`run_opt` 会移除子进程继承的 `OLLVM_TEST_TARGET`，避免 CI / 宿主全局变量覆盖用例目标；未声明目标的 IR 用例以及 Cargo e2e / 交叉构建仍按宿主默认或 harness 注入的 `OLLVM_TEST_TARGET` 执行。
 
 ## 测试分层
 

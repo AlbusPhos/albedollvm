@@ -7,8 +7,6 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 // tests/passes/anti_disassembly/test_ir_aarch64.rs
-//
-// 验证 AArch64 目标不再被跳过：rs2ir 使用 aarch64 目标编译模板并内联注入。
 
 #[path = "../../common/mod.rs"]
 mod common;

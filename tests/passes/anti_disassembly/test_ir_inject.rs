@@ -8,9 +8,7 @@
 
 // tests/passes/anti_disassembly/test_ir_inject.rs
 
-// 本用例固定 x86_64 目标模板并断言 Intel 方言；在非 x86 宿主上若 OLLVM_TEST_TARGET
-// 被强制为其他架构，rs2ir 会生成空模板，因此仅在 x86 系宿主运行本用例。
-#![cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#![cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
 
 #[path = "../../common/mod.rs"]
 mod common;

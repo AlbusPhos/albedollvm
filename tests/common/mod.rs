@@ -23,7 +23,7 @@ use std::sync::{LazyLock, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const OPT_TIMEOUT: Duration = Duration::from_secs(120);
+const OPT_TIMEOUT: Duration = Duration::from_secs(300);
 const CARGO_BUILD_TIMEOUT: Duration = Duration::from_secs(1800);
 const CARGO_CLEAN_TIMEOUT: Duration = Duration::from_secs(300);
 const OUTPUT_TAIL_BYTES: usize = 8 * 1024;
@@ -175,6 +175,17 @@ fn expand_test_toml(content: &str) -> String {
     } else {
         content.to_owned()
     }
+}
+
+/// 从测试 TOML 中提取显式声明的 `[rust_toolchain].target`。
+fn declared_rust_toolchain_target(content: &str) -> Option<String> {
+    let config: toml::Value = toml::from_str(content).ok()?;
+    let target = config
+        .get("rust_toolchain")?
+        .get("target")?
+        .as_str()?
+        .trim();
+    (!target.is_empty()).then(|| target.to_owned())
 }
 
 /// 获取插件 dylib；整个测试生命周期只构建一次。
@@ -396,12 +407,17 @@ pub fn run_opt(
 
     let cfg_file = temp_file("cfg", "toml");
     let out_ir_file = temp_file("out", "ll");
-    fs::write(&cfg_file, expand_test_toml(toml_content)).expect("write temp config");
+    let expanded_toml = expand_test_toml(toml_content);
+    let has_declared_target = declared_rust_toolchain_target(&expanded_toml).is_some();
+    fs::write(&cfg_file, &expanded_toml).expect("write temp config");
 
     let mut command = Command::new(&opt_bin);
     command
         .env("OLLVM_CONFIG", &cfg_file)
-        .env("OLLVM_LOG_LEVEL", "DEBUG")
+        .env(
+            "OLLVM_LOG_LEVEL",
+            env::var("OLLVM_LOG_LEVEL").unwrap_or("DEBUG".to_string()),
+        )
         .env("OLLVM_LOG_COLOR", "always")
         .arg(format!("-load-pass-plugin={}", plugin.display()))
         .arg(format!("-passes={passes}"))
@@ -409,6 +425,11 @@ pub fn run_opt(
         .arg("-o")
         .arg(&out_ir_file)
         .arg(&ir_file);
+    if has_declared_target {
+        // 用例显式声明的目标优先于宿主全局覆盖（CI 为 lib/端到端测试设置
+        // OLLVM_TEST_TARGET，不能让它改变 IR 用例声明的 rs2ir 编译目标）。
+        command.env_remove("OLLVM_TEST_TARGET");
+    }
     let result = execute_checked(&mut command, OPT_TIMEOUT, &opt_bin);
     let _ = fs::remove_file(&cfg_file);
     let output = match result {
@@ -676,7 +697,10 @@ pub fn build_cargo_project(opts: CargoBuildOptions<'_>) -> PathBuf {
         // 让 rs2ir 编译运行期桩时使用与本次 Cargo 构建一致的目标三元组。
         .env("OLLVM_TEST_TARGET", &target)
         .env("OLLVM_CONFIG", &cfg_path)
-        .env("OLLVM_LOG_LEVEL", "INFO")
+        .env(
+            "OLLVM_LOG_LEVEL",
+            env::var("OLLVM_LOG_LEVEL").unwrap_or("DEBUG".to_string()),
+        )
         .env("OLLVM_LOG_COLOR", "always");
     let build_result = execute_checked(&mut build_cmd, CARGO_BUILD_TIMEOUT, "cargo build");
     let build_succeeded = build_result

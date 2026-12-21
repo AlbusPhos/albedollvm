@@ -8,8 +8,7 @@
 
 // tests/passes/anti_disassembly/test_ir_invoke_gate.rs
 
-// 注入效果断言依赖 x86 系目标模板，仅在 x86 / x86_64 宿主运行。
-#![cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#![cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
 
 #[path = "../../common/mod.rs"]
 mod common;

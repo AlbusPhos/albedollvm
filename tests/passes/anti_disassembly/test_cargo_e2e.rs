@@ -8,8 +8,7 @@
 
 // tests/passes/anti_disassembly/test_cargo_e2e.rs
 
-// 本用例在 x86 系宿主上以默认目标运行；AArch64 模板注入由 test_ir_aarch64 覆盖。
-#![cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#![cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
 
 #[path = "../../common/mod.rs"]
 mod common;
