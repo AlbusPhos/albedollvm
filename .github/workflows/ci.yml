@@ -309,7 +309,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          sudo apt-get update
+          sudo bash "$GITHUB_WORKSPACE/.github/scripts/apt-update-ubuntu.sh"
           sudo apt-get install -y --no-install-recommends wine wine64 gcc-mingw-w64-x86-64
 
       - name: Verify test toolchain LLVM major
@@ -359,7 +359,7 @@ jobs:
       - name: Install LLVM 23
         run: |
           set -euo pipefail
-          sudo apt-get update
+          sudo bash "$GITHUB_WORKSPACE/.github/scripts/apt-update-ubuntu.sh"
           sudo apt-get install -y wget lsb-release software-properties-common gnupg
           wget -qO- https://apt.llvm.org/llvm.sh | sudo bash -s -- 23
           sudo apt-get install -y llvm-23-dev clang-23
@@ -389,7 +389,7 @@ jobs:
       - name: Install LLVM 23
         run: |
           set -euo pipefail
-          sudo apt-get update
+          sudo bash "$GITHUB_WORKSPACE/.github/scripts/apt-update-ubuntu.sh"
           sudo apt-get install -y wget lsb-release software-properties-common gnupg
           wget -qO- https://apt.llvm.org/llvm.sh | sudo bash -s -- 23
           sudo apt-get install -y llvm-23-dev clang-23
