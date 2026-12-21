@@ -35,6 +35,7 @@
 - 修复 `ControlFlowEntanglement` 克隆带 `inalloca` / `swifterror` 等 ABI 敏感参数属性或非 C 调用约定的调用并替换实参为 scratch 缓冲区、产出 verifier 非法 IR 的问题；现仅克隆 C 约定、无 ABI 敏感属性且对齐要求不超过 scratch 缓冲区的调用。
 - 修复 `BasicBlockSplit` 切分含 `llvm.localescape` 的入口块导致该入口专用 intrinsic 被移入子块、输出非法 IR 的问题；现跳过此类函数。
 - 修复 `ControlFlowEntanglement` 未识别 WinEH funclet 区域（仅检查 token 结果类型，漏掉 token 操作数）、可能在 funclet 内注入不带 `"funclet"` operand bundle 的谓词调用或跨 funclet 假边的问题；现整函数跳过含 funclet/token 指令的函数，并扩展 `block_has_token` 检查操作数 token。
+- 修复 `MixedBooleanArithmetic` 仅对字面 `undef`/`poison` 插入 `freeze`、派生 undef（如 PHI/select 结果）在 MBA 展开中被重复求值导致误编译的问题；现对所有非常量操作数无条件 `freeze`，并在失败路径仍返回 `PreservedAnalyses::None`。
 
 ### Security
 

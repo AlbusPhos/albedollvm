@@ -24,7 +24,8 @@ use llvm_pass::inkwell::values::{
 use llvm_pass::llvm_sys::core::{
     LLVMBuildFreeze, LLVMGetElementType, LLVMGetICmpPredicate, LLVMGetICmpSameSign,
     LLVMGetInstructionOpcode, LLVMGetIntTypeWidth, LLVMGetIsDisjoint, LLVMGetNSW, LLVMGetNUW,
-    LLVMGetOperand, LLVMGetTypeKind, LLVMIsPoison, LLVMIsUndef, LLVMReplaceAllUsesWith, LLVMTypeOf,
+    LLVMGetOperand, LLVMGetTypeKind, LLVMIsAConstantFP, LLVMIsAConstantInt,
+    LLVMIsAConstantPointerNull, LLVMIsAGlobalValue, LLVMReplaceAllUsesWith, LLVMTypeOf,
 };
 use llvm_pass::llvm_sys::prelude::LLVMValueRef;
 use llvm_pass::llvm_sys::{LLVMIntPredicate, LLVMOpcode, LLVMTypeKind};
@@ -117,9 +118,18 @@ macro_rules! impl_mba_int_value {
 
             fn freeze_if_needed(self, builder: &Builder<'ctx>, name: &str) -> Option<Self> {
                 let raw = self.as_value_ref();
-                // SAFETY: raw 是当前函数中的有效操作数；两个查询只读取值类别。
-                let needs_freeze = unsafe { LLVMIsUndef(raw) != 0 || LLVMIsPoison(raw) != 0 };
-                if !needs_freeze {
+                // 仅确定无 undef/poison 的叶子常量（整数字面量、浮点字面量、全局/函数地址、
+                // 空指针）可跳过；字面/派生 undef、poison、ConstantExpr、可能含 undef 的
+                // 向量/聚合常量以及所有运行期 SSA 值都无条件 freeze（对已定义值恒等，
+                // 对 undef/poison 是合法精化），避免 MBA 展开重复求值。
+                // SAFETY: raw 是当前函数中的有效操作数；以下查询均为只读判断值类别。
+                let skip_freeze = unsafe {
+                    !LLVMIsAConstantInt(raw).is_null()
+                        || !LLVMIsAConstantFP(raw).is_null()
+                        || !LLVMIsAGlobalValue(raw).is_null()
+                        || !LLVMIsAConstantPointerNull(raw).is_null()
+                };
+                if skip_freeze {
                     return Some(self);
                 }
                 let c_name = std::ffi::CString::new(name).ok()?;
@@ -503,13 +513,16 @@ fn collect_binop_candidates<'ctx>(
     candidates
 }
 
+/// 返回 `(完整替换数量, 是否写过任何临时/展开指令)`；后者用于失败路径正确返回
+/// `PreservedAnalyses::None`（freeze 或半成品 MBA 指令可能已插入块内）。
 fn substitute_bin_ops<'ctx>(
     builder: &Builder<'ctx>,
     func: FunctionValue<'ctx>,
     cfg: &MixedBooleanArithmeticConfig,
-) -> usize {
+) -> (usize, bool) {
     let candidates = collect_binop_candidates(func, cfg);
     let mut replaced = 0usize;
+    let mut touched = false;
     for cand in candidates {
         if replaced >= cfg.max_replaced_insts {
             break;
@@ -527,6 +540,8 @@ fn substitute_bin_ops<'ctx>(
             continue;
         };
         builder.position_before(&inst);
+        // 在 freeze/展开可能写入指令前先标记 touched，避免失败分支遗留指令却报告未修改。
+        touched = true;
         // 仅对原始 a、b 各冻结一次，后续整个 MBA 展开图共享冻结后的 SSA 值，
         // 避免 undef 在展开表达式中被多次独立求值。
         let (Some(a), Some(b)) = (
@@ -564,7 +579,7 @@ fn substitute_bin_ops<'ctx>(
         }
         replaced += 1;
     }
-    replaced
+    (replaced, touched)
 }
 
 fn function_has_enum_attribute(func: FunctionValue<'_>, name: &str) -> bool {
@@ -685,7 +700,10 @@ impl ModulePass for MixedBooleanArithmeticPass {
         for planned in &planned {
             let func = planned.func;
             let func_cfg = &planned.cfg;
-            let bin_replaced = substitute_bin_ops(&builder, func, func_cfg);
+            let (bin_replaced, touched) = substitute_bin_ops(&builder, func, func_cfg);
+            if touched {
+                any_modified = true;
+            }
             if bin_replaced > 0 {
                 any_modified = true;
                 modified_functions += 1;

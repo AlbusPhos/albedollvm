@@ -559,6 +559,10 @@ path = "tests/passes/affine_encoding/test_cargo_cross_macos_x86_64-pc-windows-gn
 # ---- mixed_boolean_arithmetic ----
 
 [[test]]
+name = "mixed_boolean_arithmetic_ir_freezes_derived_undef"
+path = "tests/passes/mixed_boolean_arithmetic/test_ir_freezes_derived_undef.rs"
+
+[[test]]
 name = "mixed_boolean_arithmetic_ir_mba"
 path = "tests/passes/mixed_boolean_arithmetic/test_ir_mba.rs"
 
