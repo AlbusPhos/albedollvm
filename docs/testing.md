@@ -43,7 +43,7 @@ Cargo 目标名统一为 `<pass>_<layer>_<scenario>`；场景配置就近内联�
 
 ## Linux / macOS → Windows 交叉编译测试
 
-每个 Pass 目录均提供两个目标为 `x86_64-pc-windows-gnu` 的交叉编译用例：
+每个 Pass 目录提供 Linux 与 macOS 两个目标为 `x86_64-pc-windows-gnu` 的 Wine 交叉编译用例（WSL2 专用用例见下节）：
 - `test_cargo_cross_linux_x86_64-pc-windows-gnu.rs`（Cargo 目标名 `<pass>_cargo_cross_linux_x86_64_pc_windows_gnu`）：`#![cfg(target_os = "linux")]` 门控；构建 PE 后由 harness 自动通过 `wine` / `wine64` 运行，验证效果与运行期正确性。
 - `test_cargo_cross_macos_x86_64-pc-windows-gnu.rs`（Cargo 目标名 `<pass>_cargo_cross_macos_x86_64_pc_windows_gnu`）：`#![cfg(target_os = "macos")]` 门控；构建 PE 后同样由 harness 调用 Wine 运行，部分用例另保留 PE 静态效果断言。
 - harness 为非 Windows 宿主上的 `.exe` 自动选择 Wine；跨目标构建由 harness 注入 `OLLVM_TEST_TARGET` 保证 rs2ir 目标一致（使用自有 TOML 的用例也应保持 `[rust_toolchain] target` 与构建 target 一致）。
