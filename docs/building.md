@@ -59,7 +59,7 @@ LLVM 安装前缀环境变量由启用的 Cargo 特性决定：`llvm21` / `llvm2
 - `cargo deny check` 供应链门禁（`deny.toml`：advisories / bans / licenses / sources）；
 - `rustfmt` 格式检查与 `symbols` 资产校验；
 - LLVM 21 ~ 23 的矩阵化 `cargo check --all-targets` 与 `clippy -D warnings`（Linux 覆盖 LLVM 21/22/23；Windows 仅 LLVM 21-link；macOS 仅 LLVM 21）；
-- 平台测试矩阵：Linux 覆盖 LLVM 21/22/23，Windows 覆盖 LLVM 21（`windows-2025` 镜像，`llvm21-link`，仅运行 `cargo test --lib`），macOS 覆盖 LLVM 23；各平台安装与 LLVM 主版本匹配的 Rust 工具链及 `rust-src`，Linux / macOS 还运行 Cargo 端到端测试与 Linux / macOS → Windows 交叉编译测试（Linux 任务安装 `wine` / `wine64` 与 `gcc-mingw-w64-x86-64`，macOS 任务安装 Homebrew `mingw-w64`、Rosetta 2 与 Gcenx Wine）；
+- 平台测试矩阵：Linux 覆盖 LLVM 21/22/23，Windows 覆盖 LLVM 21（`windows-2025` 镜像，`llvm21-link`，原生仅运行 `cargo test --lib`），macOS 覆盖 LLVM 23；各平台安装与 LLVM 主版本匹配的 Rust 工具链及 `rust-src`，Linux / macOS 还运行 Cargo 端到端测试与 Linux / macOS → Windows 交叉编译测试（Linux 任务安装 `wine` / `wine64` 与 `gcc-mingw-w64-x86-64`，macOS 任务安装 Homebrew `mingw-w64`、Rosetta 2 与 Gcenx Wine）；另有 `WSL2 test windows-2025` 任务：在 WSL2 中加载插件、交叉编译 Windows GNU 产物并通过 interop 在真实 Windows 上运行 e2e / stress；
 - 所有 push（含 `main`）与 PR 的提交信息包含 `[TEST_PASSES pass1,pass2]` 时，各平台仅运行对应 Pass 的集成测试（定向模式不运行 `--lib` 与 `tests/toolchain_rules.rs`）；无标记或手动触发执行全量测试；
 - MSRV `1.92` + LLVM 23 的 `cargo check`，以及 LLVM 23 下的 `cargo doc -D warnings`。
 

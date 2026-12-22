@@ -25,6 +25,7 @@ Cargo 目标名统一为 `<pass>_<layer>_<scenario>`；场景配置就近内联�
 | IR 级 | `tests/passes/<pass>/demo_llvm_ir/` + `test_ir_*.rs` | 验证 IR 变换形态、跳过条件、配置开关；通过 `opt-<LLVM_VERSION_MAJOR>`（如 `opt-23`）加载插件运行指定 Pass | 每次改动 IR 生成或改写逻辑 |
 | Cargo 效果 | `demo_cargo/` + `test_cargo_e2e.rs` | 验证编译期与运行期可见效果（字符串擦除、运行期解密、panic 终止、导入表收敛、零导入等） | 每次改动用户可见功能 |
 | 交叉编译 | `demo_cargo/` + `test_cargo_cross_{linux,macos}_x86_64-pc-windows-gnu.rs` | 以 `x86_64-pc-windows-gnu` 交叉编译每个 Pass 的 demo，在 Linux / macOS 上通过 Wine 运行验证效果与运行期正确性；部分 Pass 另做 PE 静态断言 | 改动 Cargo 构建、目标平台相关代码或 Pass 行为时 |
+| WSL2 交叉运行 | `demo_cargo/` / `stress_cargo` + `test_cargo_cross_windows_wsl2_x86_64-pc-windows-gnu_{e2e,stress}.rs` | 在 WSL2（Linux 宿主）中加载插件并交叉编译 `x86_64-pc-windows-gnu`，产物经 interop 在真实 Windows 上运行；由 `albedollvm_wsl2` cfg 门控 | 改动 Windows 目标行为或 WSL2 CI 时 |
 | 语义压测 | `tests/samples/stress_cargo` + `test_cargo_stress.rs` | 验证**不破坏程序语义**：控制流与 PHI、并发与 TLS、原子操作、FFI 与 C++ 桥接、内联汇编、SIMD、unwind、正则与压缩、本地 HTTP 服务、内嵌字节码 VM/解释器 | 每次改动 Pass 本体或共享 `ir_utils` |
 
 - `demo_cargo` 是各 Pass 独立的最小 Cargo 工程，使用与所选 LLVM 版本匹配的 Rust 工具链（自动探测，可用 `OLLVM_TEST_TOOLCHAIN` 覆盖）+ `-Z build-std` 编译。
@@ -43,7 +44,6 @@ Cargo 目标名统一为 `<pass>_<layer>_<scenario>`；场景配置就近内联�
 ## Linux / macOS → Windows 交叉编译测试
 
 每个 Pass 目录均提供两个目标为 `x86_64-pc-windows-gnu` 的交叉编译用例：
-
 - `test_cargo_cross_linux_x86_64-pc-windows-gnu.rs`（Cargo 目标名 `<pass>_cargo_cross_linux_x86_64_pc_windows_gnu`）：`#![cfg(target_os = "linux")]` 门控；构建 PE 后由 harness 自动通过 `wine` / `wine64` 运行，验证效果与运行期正确性。
 - `test_cargo_cross_macos_x86_64-pc-windows-gnu.rs`（Cargo 目标名 `<pass>_cargo_cross_macos_x86_64_pc_windows_gnu`）：`#![cfg(target_os = "macos")]` 门控；构建 PE 后同样由 harness 调用 Wine 运行，部分用例另保留 PE 静态效果断言。
 - harness 为非 Windows 宿主上的 `.exe` 自动选择 Wine；跨目标构建由 harness 注入 `OLLVM_TEST_TARGET` 保证 rs2ir 目标一致（使用自有 TOML 的用例也应保持 `[rust_toolchain] target` 与构建 target 一致）。
@@ -58,6 +58,17 @@ Cargo 目标名统一为 `<pass>_<layer>_<scenario>`；场景配置就近内联�
 - 单跑示例：
   `cargo test --test remove_leak_cargo_cross_linux_x86_64_pc_windows_gnu`、
   `cargo test --test remove_leak_cargo_cross_macos_x86_64_pc_windows_gnu`。
+
+## WSL2：Linux 构建 + Windows 原生运行
+
+每个 Pass 另提供 `test_cargo_cross_windows_wsl2_x86_64-pc-windows-gnu_{e2e,stress}.rs`（Cargo 目标名 `<pass>_cargo_cross_windows_wsl2_x86_64_pc_windows_gnu_{e2e,stress}`），只在 WSL2 中运行：
+
+- 文件级门控为 `#![cfg(all(target_os = "linux", target_arch = "x86_64", albedollvm_wsl2))]`；`albedollvm_wsl2` 由根 `build.rs` 在 `OLLVM_TEST_WSL2` 存在时通过 `cargo:rustc-cfg` 设置，普通 Linux / macOS / Windows 构建不会定义。
+- 插件在 WSL2 的 Linux rustc 中加载，目标为 `x86_64-pc-windows-gnu`；与 Wine 交叉测试不同，产物通过 `OLLVM_TEST_WINDOWS_RUNNER=interop` 交给**真实 Windows** 执行（`cmd.exe` + 文件重定向，规避 WSL interop 的管道 EOF 与路径问题）。
+- 产物先复制到 `OLLVM_TEST_WINDOWS_STAGE_DIR` 指定的 Windows 可见目录；MinGW 运行库（`libstdc++-6.dll` 等）由 harness 通过 `x86_64-w64-mingw32-g++ -print-file-name=` 查询并自动复制到产物目录。
+- e2e 用例以对应 Linux 交叉用例为基线（含 PE 静态断言），stress 用例复用各 Pass 的 `test_cargo_stress.rs` 配置并显式传入 Windows GNU 目标。
+- 该层验证 **Windows 目标产物**的运行期语义，不验证 Windows 宿主的插件加载（原生 Windows 任务仍只运行 `--lib`）。
+- CI 任务 `WSL2 test windows-2025` 在 `windows-2025` 镜像上导入 Ubuntu 24.04 WSL2 发行版并运行；可在提交信息中使用 `[TEST_PASSES ...]` 缩小到对应 Pass。
 
 ## 工具链自动探测与 LLVM 版本
 
@@ -80,6 +91,12 @@ OLLVM_TEST_TOOLCHAIN=nightly-2026-04-02 \
 
 # 本地预览 CI 定向测试范围：
 cargo xtask ci-test-plan --message "[TEST_PASSES basic_block_split]"
+
+# WSL2 内手动运行单个 Windows GNU 交叉用例（stage 目录须为 Windows 可见路径）：
+OLLVM_TEST_WSL2=1 \
+OLLVM_TEST_WINDOWS_RUNNER=interop \
+OLLVM_TEST_WINDOWS_STAGE_DIR=/mnt/c/Windows/Temp \
+  cargo test --test remove_leak_cargo_cross_windows_wsl2_x86_64_pc_windows_gnu_e2e
 ```
 
 `cargo xtask ci-test-plan` 在无标记（全量计划）路径同样会动态扫描 `tests/passes/*` 与 `Cargo.toml` 中的 `[[test]]` 注册，发现未注册测试文件、缺失测试文件、未注册目录或缺失 target 时直接失败。

@@ -64,6 +64,12 @@ pub(crate) fn run(args: CiTestPlanArgs) -> Result<()> {
     if plan.scoped {
         println!("[ci-test-plan] 定向测试 Pass: {}", plan.passes.join(", "));
         println!("[ci-test-plan] 测试目标: {}", plan.targets.join(", "));
+        if !plan.wsl2_targets.is_empty() {
+            println!(
+                "[ci-test-plan] WSL2 测试目标: {}",
+                plan.wsl2_targets.join(", ")
+            );
+        }
     } else {
         println!("[ci-test-plan] 未指定 TEST_PASSES，运行全量测试");
     }
@@ -88,15 +94,20 @@ struct TestPlan {
     passes: Vec<String>,
     targets: Vec<String>,
     test_args: String,
+    wsl2_targets: Vec<String>,
+    wsl2_test_args: String,
 }
 
 impl TestPlan {
-    fn full() -> Self {
+    fn full(wsl2_targets: Vec<String>) -> Self {
+        let wsl2_test_args = build_test_args(&wsl2_targets);
         Self {
             scoped: false,
             passes: Vec::new(),
             targets: Vec::new(),
             test_args: String::new(),
+            wsl2_targets,
+            wsl2_test_args,
         }
     }
 }
@@ -111,10 +122,11 @@ type PassTargets = BTreeMap<String, Vec<TestTarget>>;
 
 fn format_github_output(plan: &TestPlan) -> String {
     format!(
-        "scoped={}\npasses={}\ntest_args={}\n",
+        "scoped={}\npasses={}\ntest_args={}\nwsl2_test_args={}\n",
         plan.scoped,
         plan.passes.join(","),
-        plan.test_args
+        plan.test_args,
+        plan.wsl2_test_args
     )
 }
 
@@ -131,11 +143,18 @@ fn resolve_plan_with_targets(
 ) -> Result<TestPlan> {
     let Some(raw_passes) = raw_passes else {
         check_all_pass_registrations(root, pass_targets)?;
-        return Ok(TestPlan::full());
+        let wsl2_targets = pass_targets
+            .values()
+            .flatten()
+            .filter(|target| is_wsl2_target(&target.name))
+            .map(|target| target.name.clone())
+            .collect();
+        return Ok(TestPlan::full(wsl2_targets));
     };
 
     let passes = resolve_pass_names(raw_passes, pass_targets)?;
     let mut targets = Vec::new();
+    let mut wsl2_targets = Vec::new();
     for pass in &passes {
         let pass_targets_for = pass_targets
             .get(pass)
@@ -145,16 +164,25 @@ fn resolve_plan_with_targets(
             "Pass `{pass}` 没有已注册的测试 target"
         );
         check_pass_registration(root, pass, pass_targets_for)?;
-        targets.extend(pass_targets_for.iter().map(|target| target.name.clone()));
+        for target in pass_targets_for {
+            if is_wsl2_target(&target.name) {
+                wsl2_targets.push(target.name.clone());
+            } else {
+                targets.push(target.name.clone());
+            }
+        }
     }
 
     ensure!(!targets.is_empty(), "选中的 Pass 没有可执行的测试 target");
     let test_args = build_test_args(&targets);
+    let wsl2_test_args = build_test_args(&wsl2_targets);
     Ok(TestPlan {
         scoped: true,
         passes,
         targets,
         test_args,
+        wsl2_targets,
+        wsl2_test_args,
     })
 }
 
@@ -237,6 +265,11 @@ fn build_test_args(targets: &[String]) -> String {
         .map(|target| format!("--test {target}"))
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// WSL2 交叉测试目标名带固定中缀，用于与普通平台测试拆分。
+fn is_wsl2_target(name: &str) -> bool {
+    name.contains("_cargo_cross_windows_wsl2_")
 }
 
 fn load_pass_targets(root: &Path) -> Result<PassTargets> {
@@ -635,7 +668,7 @@ mod tests {
             vec![target("alpha_ir_ok", "alpha", "test_ok.rs")],
         )]);
         let plan = resolve_plan_with_targets(None, &repo.root, &targets).unwrap();
-        assert_eq!(plan, TestPlan::full());
+        assert_eq!(plan, TestPlan::full(Vec::new()));
 
         repo.write_pass_test("alpha", "test_unregistered.rs");
         let err = resolve_plan_with_targets(None, &repo.root, &targets).unwrap_err();
@@ -695,7 +728,45 @@ mod tests {
 
     #[test]
     fn full_plan_outputs_no_test_args() {
-        let content = format_github_output(&TestPlan::full());
-        assert_eq!(content, "scoped=false\npasses=\ntest_args=\n");
+        let content = format_github_output(&TestPlan::full(Vec::new()));
+        assert_eq!(
+            content,
+            "scoped=false\npasses=\ntest_args=\nwsl2_test_args=\n"
+        );
+    }
+
+    #[test]
+    fn splits_wsl2_targets_from_regular_targets() {
+        let repo = TempRepo::new("wsl2_split");
+        repo.write_pass_test("alpha", "test_e2e.rs");
+        repo.write_pass_test(
+            "alpha",
+            "test_cargo_cross_windows_wsl2_x86_64-pc-windows-gnu_stress.rs",
+        );
+        let targets = BTreeMap::from([(
+            "alpha".to_owned(),
+            vec![
+                target("alpha_cargo_e2e", "alpha", "test_e2e.rs"),
+                target(
+                    "alpha_cargo_cross_windows_wsl2_x86_64_pc_windows_gnu_stress",
+                    "alpha",
+                    "test_cargo_cross_windows_wsl2_x86_64-pc-windows-gnu_stress.rs",
+                ),
+            ],
+        )]);
+
+        let plan =
+            resolve_plan_with_targets(Some(&["alpha".to_owned()]), &repo.root, &targets).unwrap();
+        assert_eq!(plan.test_args, "--test alpha_cargo_e2e");
+        assert_eq!(
+            plan.wsl2_test_args,
+            "--test alpha_cargo_cross_windows_wsl2_x86_64_pc_windows_gnu_stress"
+        );
+
+        let full = resolve_plan_with_targets(None, &repo.root, &targets).unwrap();
+        assert_eq!(
+            full.wsl2_test_args,
+            "--test alpha_cargo_cross_windows_wsl2_x86_64_pc_windows_gnu_stress"
+        );
     }
 }

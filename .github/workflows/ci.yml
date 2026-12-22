@@ -136,6 +136,7 @@ jobs:
       scoped: ${{ steps.plan.outputs.scoped }}
       passes: ${{ steps.plan.outputs.passes }}
       test_args: ${{ steps.plan.outputs.test_args }}
+      wsl2_test_args: ${{ steps.plan.outputs.wsl2_test_args }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -348,6 +349,15 @@ jobs:
       - name: cargo test (Windows lib only)
         if: runner.os == 'Windows' && needs.prepare.outputs.scoped != 'true'
         run: cargo test --lib --no-default-features --features "${{ matrix.cargo_feature }}" --locked
+
+  # WSL2 提供 Linux 宿主（加载插件）与真实 Windows 执行（interop）的组合；
+  # 目标固定 x86_64-pc-windows-gnu，测试列表由 prepare 的 wsl2_test_args 决定。
+  test-wsl2:
+    name: WSL2 test windows-2025
+    needs: prepare
+    uses: ./.github/workflows/wsl2.yml
+    with:
+      test_args: ${{ needs.prepare.outputs.wsl2_test_args }}
 
   msrv:
     name: MSRV 1.92 + LLVM 23

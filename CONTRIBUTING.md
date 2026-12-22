@@ -22,7 +22,7 @@ LLVM 主版本通过互斥 Cargo 特性选择（必须且只能启用一个）�
 - 构建：`cargo build --release`（默认 llvm23）；切换版本用 `--no-default-features --features llvm<XX>`；Windows 使用 `llvm*-link` 特性。
 - `rs2ir` 被 `slice_obfuscation`、`resolve_declare`、`control_flow_entanglement`（谓词桩）、`control_flow_flattening`（PRNG helper）、`anti_disassembly`（模板）使用，要求 `[rust_toolchain] toolchain` 的 LLVM 主版本与插件一致；`stub_mem_builtins` 与需要 `-Z build-std` 回退的场景（全部 Cargo 端到端测试固定使用 `-Z build-std`）还要求匹配工具链安装 `rust-src`，缺组件时测试会提前失败并提示 `rustup component add rust-src`。未包含 `__TEST_TOOLCHAIN__` 占位符的纯 IR 测试不依赖匹配工具链；包含占位符的 IR 测试在展开配置时会探测并要求存在 LLVM 主版本匹配的工具链（其中调用 `rs2ir` 且触发 `-Z build-std` 回退的用例同样需要 `rust-src`）。
 - 工具链探测：`OLLVM_TEST_TOOLCHAIN` 优先级最高并校验 LLVM 主版本；未设置时由 `tests/common/toolchain.rs` 自动探测。
-- 平台限制：macOS **不要**设全局 `DYLD_LIBRARY_PATH`（`build.rs` 已写 LLVM rpath，避免干扰宿主 rustc）；Windows 无未解析符号机制，插件以 `llvm*-link` 静态链接 LLVM（CI 使用 `llvm21-link`），原生任务仅可跑 `--lib`，加载型测试由 Linux / macOS 交叉测试覆盖。
+- 平台限制：macOS **不要**设全局 `DYLD_LIBRARY_PATH`（`build.rs` 已写 LLVM rpath，避免干扰宿主 rustc）；Windows 无未解析符号机制，插件以 `llvm*-link` 静态链接 LLVM（CI 使用 `llvm21-link`），原生任务仅可跑 `--lib`；Windows 目标的加载型测试由 Linux / macOS 交叉测试与 WSL2 CI 任务（`albedollvm_wsl2` cfg，WSL2 内构建、真实 Windows 运行）覆盖。
 - Linux → Windows 交叉编译运行测试依赖 `wine` / `wine64` 与 MinGW-w64 链接器 `x86_64-w64-mingw32-gcc`（Debian / Ubuntu：`sudo apt-get install -y wine wine64 gcc-mingw-w64-x86-64`）；macOS → Windows 交叉编译测试依赖 Homebrew `mingw-w64` 与 Gcenx 提供的 x86_64 Wine（Homebrew 的 `wine-stable` cask 自 2026-09-01 起因 Gatekeeper 校验失败被禁用，`--no-quarantine` 已移除），Apple Silicon 还需 Rosetta 2。两类用例的目标三元组均为 `x86_64-pc-windows-gnu`，非对应平台通过文件级 `#![cfg(...)]` 跳过；CI Linux 任务安装 Wine / MinGW-w64，macOS 任务安装 `mingw-w64`、Rosetta 2 与 Gcenx Wine。
 
 本地分级验证（改动越靠近 Pass 本体或共享 `ir_utils`，验证层级越高）：
@@ -88,6 +88,8 @@ tests/passes/<pass>/
 ├── test_cargo_e2e.rs        # 必选：demo_cargo 编译 + 运行期自检通过
 ├── test_cargo_cross_linux_x86_64-pc-windows-gnu.rs  # 可选：Linux 交叉编译 Windows + Wine 运行
 ├── test_cargo_cross_macos_x86_64-pc-windows-gnu.rs  # 可选：macOS 交叉编译 Windows + Wine 运行
+├── test_cargo_cross_windows_wsl2_x86_64-pc-windows-gnu_e2e.rs     # 可选：WSL2 交叉编译 Windows + 真机运行
+├── test_cargo_cross_windows_wsl2_x86_64-pc-windows-gnu_stress.rs  # 可选：WSL2 压测交叉编译 Windows + 真机运行
 ├── test_cargo_stress.rs     # 必选：stress_cargo 在 gate profile 下全部检查项通过
 └── support.rs               # 可选：多个用例共享构建配置时使用
 ```
@@ -126,6 +128,7 @@ path = "tests/passes/slice_obfuscation/test_cargo_e2e.rs"
 | IR 级 | `demo_llvm_ir/` + `test_ir_*.rs` | 验证 IR 变换形态、跳过条件、配置开关 |
 | Cargo 效果 | `demo_cargo/` + `test_cargo_e2e.rs` | 验证编译期与运行期可见效果（擦除/解密、panic 终止、导入表收敛等） |
 | 交叉编译 | `demo_cargo/` + `test_cargo_cross_{linux,macos}_x86_64-pc-windows-gnu.rs` | 验证 Linux / macOS → Windows（`x86_64-pc-windows-gnu`）交叉编译，通过 Wine 运行；部分用例另做 PE 静态断言 |
+| WSL2 交叉运行 | `demo_cargo/` / `stress_cargo` + `test_cargo_cross_windows_wsl2_x86_64-pc-windows-gnu_{e2e,stress}.rs` | 验证 WSL2（Linux 宿主）中加载插件、交叉编译 Windows GNU 产物，并经 interop 在真实 Windows 上运行 |
 | 语义压测 | `tests/samples/stress_cargo` + `test_cargo_stress.rs` | 验证不破坏程序语义（控制流与 PHI、并发与 TLS、原子操作、FFI、C++ FFI 桥接、内联汇编、SIMD、unwind、正则与压缩、本地 HTTP 服务、内嵌字节码 VM/解释器） |
 
 - `stress_cargo` 使用 `gate` profile（`opt-level = 3` + fat LTO + 单 CGU + `panic = "unwind"`）；默认开启 `panic-probes`，剥离 panic 机制的 Pass（如 `rust_remove_panic`）压测时须通过 `--no-default-features` 关闭。
