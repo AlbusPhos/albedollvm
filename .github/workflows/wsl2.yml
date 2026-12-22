@@ -1,4 +1,4 @@
-name: WSL2 probe
+name: WSL2 tests
 
 on:
   workflow_dispatch:
@@ -7,10 +7,10 @@ permissions:
   contents: read
 
 jobs:
-  probe:
-    name: WSL2 probe windows-2025
+  wsl2-test:
+    name: WSL2 test windows-2025
     runs-on: windows-2025
-    timeout-minutes: 60
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v7
 
@@ -55,32 +55,26 @@ jobs:
           }
           wsl -d $distro -u root -- test -e /proc/sys/fs/binfmt_misc/WSLInterop
           wsl -d $distro -u root -- cmd.exe /c "echo INTEROP_OK"
-          wsl -d $distro -u root -- powershell.exe -NoProfile -NonInteractive -Command "Write-Output POWERSHELL_INTEROP_OK"
 
-      - name: Cross-build and run Windows hello
+      - name: Install WSL2 build dependencies
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           $distro = "Ubuntu-24.04"
           $workspace = $env:GITHUB_WORKSPACE
           $wslWorkspace = "/mnt/" + $workspace.Substring(0, 1).ToLower() + ($workspace.Substring(2) -replace '\\', '/')
-          @'
-          #include <stdio.h>
-          int main(void) {
-            puts("HELLO_FROM_WSL2_CROSS");
-            return 0;
-          }
-          '@ | Out-File -Encoding ascii (Join-Path $workspace "wsl2_probe_hello.c")
-          wsl -d $distro -u root -- bash "$wslWorkspace/.github/scripts/wsl2-probe.sh" "$wslWorkspace"
-          & (Join-Path $workspace "wsl2_probe_hello.exe")
-          if ($LASTEXITCODE -ne 0) {
-            throw "native hello.exe failed with exit code $LASTEXITCODE"
-          }
+          wsl -d $distro -u root -- bash "$wslWorkspace/.github/scripts/wsl2-setup.sh"
 
-      - name: Cleanup probe artifacts
-        if: always()
+      - name: Run WSL2 tests
         shell: pwsh
         run: |
-          Remove-Item -Force -ErrorAction SilentlyContinue `
-            (Join-Path $env:GITHUB_WORKSPACE "wsl2_probe_hello.c"),
-            (Join-Path $env:GITHUB_WORKSPACE "wsl2_probe_hello.exe")
+          $ErrorActionPreference = "Stop"
+          $distro = "Ubuntu-24.04"
+          $workspace = $env:GITHUB_WORKSPACE
+          $wslWorkspace = "/mnt/" + $workspace.Substring(0, 1).ToLower() + ($workspace.Substring(2) -replace '\\', '/')
+          $stageDir = Join-Path $env:RUNNER_TEMP "wsl2-bin"
+          New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+          $wslStageDir = "/mnt/" + $stageDir.Substring(0, 1).ToLower() + ($stageDir.Substring(2) -replace '\\', '/')
+          wsl -d $distro -u root -- bash "$wslWorkspace/.github/scripts/wsl2-test.sh" `
+            "$wslWorkspace" "$wslStageDir" `
+            --test remove_leak_cargo_cross_windows_wsl2_x86_64_pc_windows_gnu_e2e

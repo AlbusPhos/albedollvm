@@ -499,6 +499,9 @@ pub struct StressOptions<'a> {
     pub cargo_features: &'a [&'a str],
     /// 是否传入 `--no-default-features`（关闭依赖 panic / unwind 的探测项）
     pub no_default_features: bool,
+    /// 目标三元组；`None` 时回退到 `OLLVM_TEST_TARGET` 环境变量或 `default_target()`。
+    /// 交叉编译时传入例如 `Some("x86_64-pc-windows-gnu")`。
+    pub target: Option<&'a str>,
 }
 
 /// 使用指定 Pass 的 `demo_cargo`、passes 和可选的自定义 TOML 配置编译真实工程，
@@ -544,7 +547,7 @@ pub fn build_stress_sample(opts: StressOptions<'_>) -> PathBuf {
         project_dir: stress_sample(),
         package: STRESS_SAMPLE_PACKAGE,
         profile: STRESS_SAMPLE_PROFILE,
-        target: None,
+        target: opts.target,
         suite_tag: opts.suite_tag,
         passes: opts.passes,
         custom_toml: opts.custom_toml,
@@ -784,12 +787,165 @@ fn wine_program() -> &'static str {
     *WINE
 }
 
+/// 非 Windows 宿主运行 PE 产物时选择执行方式。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WindowsRunner {
+    /// 通过 Wine 运行（Linux / macOS CI 默认）。
+    Wine,
+    /// WSL2 下通过 interop 交给真实 Windows 运行。
+    Interop,
+}
+
+/// 读取 `OLLVM_TEST_WINDOWS_RUNNER`；未设置时保持 Wine。
+fn windows_runner() -> WindowsRunner {
+    match env::var("OLLVM_TEST_WINDOWS_RUNNER") {
+        Err(_) => WindowsRunner::Wine,
+        Ok(value) if value == "wine" => WindowsRunner::Wine,
+        Ok(value) if value == "interop" => WindowsRunner::Interop,
+        Ok(value) => panic!("未知的 OLLVM_TEST_WINDOWS_RUNNER={value:?}，可选值: wine / interop"),
+    }
+}
+
+/// 当前进程是否运行在 WSL 中；仅 interop runner 会用到。
+fn is_wsl() -> bool {
+    env::var_os("WSL_DISTRO_NAME").is_some()
+        || env::var_os("WSL_INTEROP").is_some()
+        || Path::new("/proc/sys/fs/binfmt_misc/WSLInterop").exists()
+}
+
+/// 把 WSL 路径转换为 Windows 路径（依赖 `wslpath -w`）。
+fn windows_path(path: &Path) -> String {
+    let output = Command::new("wslpath")
+        .arg("-w")
+        .arg(path)
+        .output()
+        .unwrap_or_else(|err| panic!("执行 wslpath 失败: {err}"));
+    assert!(
+        output.status.success(),
+        "wslpath -w {} 失败: {}",
+        path.display(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+}
+
+/// 为 `cmd.exe` 命令行拼接单个参数；仅覆盖测试实际使用的简单参数。
+fn quote_cmd_arg(arg: &str) -> String {
+    let simple = !arg.is_empty()
+        && arg.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(b, b'-' | b'_' | b'.' | b'/' | b':' | b'\\' | b'=')
+        });
+    if simple {
+        arg.to_owned()
+    } else {
+        format!("\"{}\"", arg.replace('"', "\\\""))
+    }
+}
+
+/// 在 WSL2 下把 PE 产物交给真实 Windows 执行。
+///
+/// 产物先复制到 Windows 可见的 stage 目录，再由 `cmd.exe` 运行并把
+/// stdout / stderr 重定向到文件；这样绕开 WSL interop 管道 EOF 与
+/// 路径（`\\wsl.localhost\...`）的已知问题。
+fn run_windows_interop(bin: &Path, args: &[&str], timeout: Duration) -> Result<Output, String> {
+    assert!(
+        is_wsl(),
+        "OLLVM_TEST_WINDOWS_RUNNER=interop 只能在 WSL 中使用"
+    );
+    let stage = env::var_os("OLLVM_TEST_WINDOWS_STAGE_DIR")
+        .map(PathBuf::from)
+        .expect(
+            "OLLVM_TEST_WINDOWS_RUNNER=interop 需要 OLLVM_TEST_WINDOWS_STAGE_DIR 指向 Windows 可见目录",
+        );
+    fs::create_dir_all(&stage)
+        .unwrap_or_else(|err| panic!("无法创建 stage 目录 {}: {err}", stage.display()));
+
+    let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let stem = format!(
+        "{}-{}-{id}",
+        bin.file_stem().and_then(|s| s.to_str()).unwrap_or("probe"),
+        std::process::id()
+    );
+    let exe = stage.join(format!("{stem}.exe"));
+    let out_path = stage.join(format!("{stem}.stdout"));
+    let err_path = stage.join(format!("{stem}.stderr"));
+    fs::copy(bin, &exe)
+        .unwrap_or_else(|err| panic!("复制 {} 到 {} 失败: {err}", bin.display(), exe.display()));
+
+    let mut command_line = format!("\"{}\"", windows_path(&exe));
+    for arg in args {
+        command_line.push(' ');
+        command_line.push_str(&quote_cmd_arg(arg));
+    }
+    command_line.push_str(&format!(
+        " > \"{}\" 2> \"{}\"",
+        windows_path(&out_path),
+        windows_path(&err_path)
+    ));
+
+    let mut command = Command::new("cmd.exe");
+    command.arg("/C").arg(&command_line).current_dir(&stage);
+    let result = execute_with_timeout(&mut command, timeout);
+
+    let cleanup = || {
+        let _ = fs::remove_file(&exe);
+        let _ = fs::remove_file(&out_path);
+        let _ = fs::remove_file(&err_path);
+    };
+
+    let output = match result {
+        Ok(output) => output,
+        Err(ExecFailure::Spawn(err)) => {
+            cleanup();
+            panic!("无法启动 cmd.exe: {err}");
+        }
+        Err(ExecFailure::Wait {
+            error,
+            stdout,
+            stderr,
+        }) => {
+            cleanup();
+            return Err(format!("{error}\n{}", render_output(&stdout, &stderr)));
+        }
+        Err(ExecFailure::Timeout { stdout, stderr }) => {
+            // cmd.exe 已被终止；按唯一映像名清理仍在运行的 Windows 子进程。
+            let _ = Command::new("taskkill")
+                .args(["/IM", &format!("{stem}.exe"), "/T", "/F"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            cleanup();
+            return Err(format!(
+                "超过 {} 秒未结束，已强制终止\n{}",
+                timeout.as_secs(),
+                render_output(&stdout, &stderr)
+            ));
+        }
+    };
+
+    let stdout = fs::read(&out_path).unwrap_or_default();
+    let stderr = fs::read(&err_path).unwrap_or_default();
+    cleanup();
+    Ok(Output {
+        status: output.status,
+        stdout,
+        stderr,
+    })
+}
+
 /// 运行一个已构建的测试二进制，超过 `timeout` 则强制终止并返回 `Err`。
 ///
-/// 在非 Windows 宿主上遇到 `.exe` 时自动通过 Wine 运行；
+/// 在非 Windows 宿主上遇到 `.exe` 时默认通过 Wine 运行；
+/// 设置 `OLLVM_TEST_WINDOWS_RUNNER=interop` 时改由 WSL2 interop 交给真实 Windows；
 /// stdout / stderr 分别由独立线程排空，避免输出填满管道导致子进程阻塞。
 fn run_binary_with_timeout(bin: &Path, args: &[&str], timeout: Duration) -> Result<Output, String> {
-    let mut command = if !cfg!(windows) && is_windows_exe(bin) {
+    let windows_exe = !cfg!(windows) && is_windows_exe(bin);
+    if windows_exe && windows_runner() == WindowsRunner::Interop {
+        return run_windows_interop(bin, args, timeout);
+    }
+
+    let mut command = if windows_exe {
         let mut cmd = Command::new(wine_program());
         cmd.arg(bin);
         cmd.env("WINEDEBUG", "-all");

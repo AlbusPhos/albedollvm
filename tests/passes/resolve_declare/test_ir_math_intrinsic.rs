@@ -13,7 +13,7 @@
 //
 // IR 样本与 rs2ir 目标固定为 x86_64-unknown-linux-gnu，仅在 Linux 上运行。
 
-#![cfg(target_os = "linux")]
+#![cfg(all(target_os = "linux", not(albedollvm_wsl2)))]
 
 #[path = "../../common/mod.rs"]
 mod common;

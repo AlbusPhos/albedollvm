@@ -12,7 +12,7 @@
 // 场景：Linux 交叉编译到 Windows（x86_64-pc-windows-gnu）并通过 Wine 运行——
 // 直块/循环/match/递归的语义自检全部通过；不透明谓词桩按 Windows 目标编译。
 
-#![cfg(target_os = "linux")]
+#![cfg(all(target_os = "linux", not(albedollvm_wsl2)))]
 
 #[path = "../../common/mod.rs"]
 mod common;

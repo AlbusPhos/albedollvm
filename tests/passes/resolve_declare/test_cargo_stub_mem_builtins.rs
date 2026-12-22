@@ -14,7 +14,7 @@
 // 直接转发工具链 `compiler_builtins::mem` 实现，不依赖
 // `-Z build-std-features`。
 
-#![cfg(unix)]
+#![cfg(all(unix, not(albedollvm_wsl2)))]
 
 #[path = "../../common/mod.rs"]
 mod common;

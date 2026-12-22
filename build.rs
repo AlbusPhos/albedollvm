@@ -68,6 +68,13 @@ const LLVM_PREFIX_ENVS: &[(&str, &str)] = &[
 ];
 
 fn main() {
+    // WSL2 CI 用显式 cfg 区分“普通 Linux”与“WSL2”，便于平台门控测试。
+    println!("cargo:rustc-check-cfg=cfg(albedollvm_wsl2)");
+    println!("cargo:rerun-if-env-changed=OLLVM_TEST_WSL2");
+    if env::var_os("OLLVM_TEST_WSL2").is_some() {
+        println!("cargo:rustc-cfg=albedollvm_wsl2");
+    }
+
     add_llvm_rpath();
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR 未设置"));
 

@@ -18,7 +18,7 @@
 //! 因此「除 CRT 外的导入全部消除」才能严格成立；真实大型工程的运行期正确性见
 //! `test_cargo_stress.rs`，动态符号差分见 `test_cargo_e2e.rs`（均基于公共压测样例）。
 
-#![cfg(target_os = "linux")]
+#![cfg(all(target_os = "linux", not(albedollvm_wsl2)))]
 
 #[path = "../../common/mod.rs"]
 mod common;

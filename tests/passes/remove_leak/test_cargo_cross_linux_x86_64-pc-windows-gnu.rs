@@ -12,7 +12,7 @@
 // 场景：Linux 交叉编译到 Windows（x86_64-pc-windows-gnu）并通过 Wine 运行——
 // 敏感字符串与源码路径必须从 PE 可执行文件中擦除，且运行期自检通过。
 
-#![cfg(target_os = "linux")]
+#![cfg(all(target_os = "linux", not(albedollvm_wsl2)))]
 
 #[path = "../../common/mod.rs"]
 mod common;

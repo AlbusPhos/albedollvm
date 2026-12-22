@@ -12,7 +12,7 @@
 // 场景：Linux 交叉编译到 Windows（x86_64-pc-windows-gnu）并通过 Wine 运行——
 // 触发越界 panic，进程必须按配置退出码 101 终止且不输出 panic 格式化文本。
 
-#![cfg(target_os = "linux")]
+#![cfg(all(target_os = "linux", not(albedollvm_wsl2)))]
 
 #[path = "../../common/mod.rs"]
 mod common;

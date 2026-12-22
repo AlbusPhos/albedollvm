@@ -12,7 +12,7 @@
 // 场景：Linux 交叉编译到 Windows（x86_64-pc-windows-gnu）并通过 Wine 运行——
 // 递归/循环/match/多线程语义自检全部通过；PRNG helper 按 Windows 目标编译与链接。
 
-#![cfg(target_os = "linux")]
+#![cfg(all(target_os = "linux", not(albedollvm_wsl2)))]
 
 #[path = "../../common/mod.rs"]
 mod common;

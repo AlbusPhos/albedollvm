@@ -100,6 +100,10 @@ path = "tests/passes/remove_leak/test_cargo_cross_linux_x86_64-pc-windows-gnu.rs
 name = "remove_leak_cargo_cross_macos_x86_64_pc_windows_gnu"
 path = "tests/passes/remove_leak/test_cargo_cross_macos_x86_64-pc-windows-gnu.rs"
 
+[[test]]
+name = "remove_leak_cargo_cross_windows_wsl2_x86_64_pc_windows_gnu_e2e"
+path = "tests/passes/remove_leak/test_cargo_cross_windows_wsl2_x86_64-pc-windows-gnu_e2e.rs"
+
 # ---- resolve_declare ----
 
 [[test]]

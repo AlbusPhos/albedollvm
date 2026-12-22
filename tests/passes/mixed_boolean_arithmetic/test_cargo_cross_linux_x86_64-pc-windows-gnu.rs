@@ -8,7 +8,7 @@
 
 // tests/passes/mixed_boolean_arithmetic/test_cargo_cross_linux_x86_64-pc-windows-gnu.rs
 
-#![cfg(target_os = "linux")]
+#![cfg(all(target_os = "linux", not(albedollvm_wsl2)))]
 
 #[path = "../../common/mod.rs"]
 mod common;

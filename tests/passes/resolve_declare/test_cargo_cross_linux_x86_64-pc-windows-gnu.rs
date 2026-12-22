@@ -13,7 +13,7 @@
 // 1. 运行期正确性：Windows 解析桩 / 跳板 ABI 必须保证程序正常运行；
 // 2. 差分对比 PE 导入表：Pass 只能移除导入，不能新增导入。
 
-#![cfg(target_os = "linux")]
+#![cfg(all(target_os = "linux", not(albedollvm_wsl2)))]
 
 #[path = "../../common/mod.rs"]
 mod common;
