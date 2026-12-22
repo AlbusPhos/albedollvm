@@ -891,11 +891,13 @@ fn run_windows_interop(bin: &Path, args: &[&str], timeout: Duration) -> Result<O
     fs::write(&script_path, script)
         .unwrap_or_else(|err| panic!("写入 {} 失败: {err}", script_path.display()));
 
+    let win_script = windows_path(&script_path);
+    assert!(
+        !win_script.chars().any(char::is_whitespace),
+        "interop stage 路径不能包含空白字符（cmd /C 的引号会被 WSL 重新转义）: {win_script:?}"
+    );
     let mut command = Command::new("cmd.exe");
-    command
-        .arg("/C")
-        .arg(format!("call \"{}\"", windows_path(&script_path)))
-        .current_dir(&stage);
+    command.arg("/C").arg(&win_script).current_dir(&stage);
     let result = execute_with_timeout(&mut command, timeout);
 
     let cleanup = || {
