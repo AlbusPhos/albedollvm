@@ -10,6 +10,7 @@ export DEBIAN_FRONTEND=noninteractive
 
 apt-get update
 apt-get install -y --no-install-recommends \
+  build-essential \
   ca-certificates \
   curl \
   wget \
@@ -23,6 +24,7 @@ apt-get install -y --no-install-recommends \
 wget -qO- https://apt.llvm.org/llvm.sh | bash -s -- 21
 apt-get install -y --no-install-recommends llvm-21-dev clang-21
 
+export PATH="/root/.cargo/bin:$PATH"
 if ! command -v rustup >/dev/null 2>&1; then
   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs |
     sh -s -- -y --profile minimal --default-toolchain 1.92.0 --component rust-src
