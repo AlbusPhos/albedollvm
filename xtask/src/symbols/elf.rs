@@ -19,7 +19,8 @@ use walkdir::WalkDir;
 
 use super::util::{CollectedSymbols, ScanStats, finish_collected, is_c_abi_name};
 
-/// 与 `lib-unknown-sys` 的 `sys-auto-open` 扫描目录一致，只扫顶层 `.so`。
+/// 与 `lib-unknown-sys` 的 `sys-auto-open` 扫描目录一致，只扫顶层 `.so` / `.so.*`
+/// 文件名条目（不排除 libc / ld；已加载 libc 符号仍需白名单）。
 const RESOLVER_DIRS: &[&str] = &[
     "/lib",
     "/lib32",
@@ -145,7 +146,8 @@ fn collect_so_paths(dir: &Path, paths: &mut Vec<PathBuf>) -> Result<()> {
     Ok(())
 }
 
-/// 与 `lib-unknown-sys` 的 `is_candidate` 对齐。
+/// 仅按文件名筛选 `.so` / `.so.*`（不排除 libc / ld），与 `lib-unknown-sys`
+/// 的扩展名判定一致；实际可解析性由符号级 `resolver_can_resolve` 过滤。
 #[inline]
 fn is_so_name(name: &str) -> bool {
     !name.is_empty() && !name.starts_with('.') && (name.ends_with(".so") || name.contains(".so."))
@@ -258,7 +260,7 @@ mod tests {
     }
 
     #[test]
-    fn candidate_names_match_resolver_auto_open() {
+    fn so_names_match_resolver_extension_filter() {
         assert!(is_so_name("libc.so.6"));
         assert!(is_so_name("libfoo.so"));
         assert!(is_so_name("libfoo.so.1"));

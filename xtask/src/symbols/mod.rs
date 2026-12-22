@@ -23,8 +23,7 @@ use clap::{Args, Subcommand, ValueEnum};
 
 use check::{COFF_FILE, DENY_EXACT_FILE, DENY_PREFIX_FILE, ELF_FILE, MACHO_FILE};
 use util::{
-    ScanStats, add_coff_name, default_symbols_dir, is_c_abi_name, is_coff_symbol, normalize_macho,
-    read_list, write_symbols,
+    ScanStats, add_coff_name, default_symbols_dir, is_c_abi_name, read_list, write_symbols,
 };
 
 #[derive(Debug, Subcommand)]
@@ -33,8 +32,6 @@ pub(crate) enum SymbolsCommand {
     Fetch(FetchArgs),
     /// Validate the committed symbol assets without touching the network.
     Check(CheckArgs),
-    /// One-shot migration helper: extract symbols from the old generated Rust file.
-    ImportLegacy(ImportLegacyArgs),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -88,7 +85,8 @@ pub(crate) struct FetchArgs {
     /// macOS 根目录（直接读取 dylib / framework 导出）。
     #[arg(long)]
     macos_root: Option<PathBuf>,
-    /// 额外扫描 macOS Frameworks（默认只扫 resolver auto-open 的 usr/lib 目录）。
+    /// 额外扫描 macOS Frameworks（默认只扫 resolver auto-open 的 usr/lib、usr/lib/system、
+    /// System/Cryptexes/OS/usr/lib 与 Library/Apple/usr/lib）。
     #[arg(long)]
     macos_frameworks: bool,
     /// 额外符号文件（每行一个，加入所有平台）。
@@ -116,25 +114,10 @@ pub(crate) struct CheckArgs {
     deny_prefixes: Option<PathBuf>,
 }
 
-#[derive(Debug, Args)]
-pub(crate) struct ImportLegacyArgs {
-    /// 旧的 resolve_declare_whitelist.rs。
-    #[arg(long)]
-    from: PathBuf,
-    /// 输出目录，默认 assets/symbols。
-    #[arg(long)]
-    out_dir: Option<PathBuf>,
-    #[arg(long)]
-    deny_exact: Option<PathBuf>,
-    #[arg(long)]
-    deny_prefixes: Option<PathBuf>,
-}
-
 pub(crate) fn run(command: SymbolsCommand) -> Result<()> {
     match command {
         SymbolsCommand::Fetch(args) => fetch(args),
         SymbolsCommand::Check(args) => check(args),
-        SymbolsCommand::ImportLegacy(args) => import_legacy(args),
     }
 }
 
@@ -201,40 +184,6 @@ fn check(args: CheckArgs) -> Result<()> {
     let (exact_path, prefix_path) =
         deny_paths(args.deny_exact.as_ref(), args.deny_prefixes.as_ref());
     check::check(&dir, &exact_path, &prefix_path)
-}
-
-fn import_legacy(args: ImportLegacyArgs) -> Result<()> {
-    let out_dir = args.out_dir.unwrap_or_else(default_symbols_dir);
-    let (exact, prefixes) = load_deny(args.deny_exact.as_ref(), args.deny_prefixes.as_ref())?;
-    let text = fs::read_to_string(&args.from)
-        .with_context(|| format!("无法读取 {}", args.from.display()))?;
-
-    let mut results = Vec::with_capacity(3);
-    for (static_name, file, label) in [
-        ("ELF_WHITELIST", ELF_FILE, "ELF"),
-        ("MACHO_WHITELIST", MACHO_FILE, "Mach-O"),
-        ("COFF_WHITELIST", COFF_FILE, "COFF"),
-    ] {
-        let mut symbols = extract_legacy(&text, static_name)?;
-        apply_deny(&mut symbols, &exact, &prefixes);
-        let mut symbols = normalize_legacy_symbols(file, symbols)?;
-        apply_deny(&mut symbols, &exact, &prefixes);
-        results.push((label, file, symbols));
-    }
-    for (label, file, symbols) in results {
-        let path = out_dir.join(file);
-        let changed = write_symbols(&path, &symbols)?;
-        println!(
-            "{label}: {} 条{}",
-            symbols.len(),
-            if changed {
-                "（已写入）"
-            } else {
-                "（无变化）"
-            }
-        );
-    }
-    Ok(())
 }
 
 fn fetch_elf(args: &FetchArgs) -> Result<(BTreeSet<String>, ScanStats)> {
@@ -419,106 +368,4 @@ fn load_deny(
     let exact = read_list(&exact_path)?.into_iter().collect();
     let prefixes = read_list(&prefix_path)?;
     Ok((exact, prefixes))
-}
-
-fn normalize_legacy_symbols(file: &str, symbols: BTreeSet<String>) -> Result<BTreeSet<String>> {
-    let mut normalized = BTreeSet::new();
-    match file {
-        COFF_FILE => {
-            for name in symbols {
-                ensure!(is_coff_symbol(&name), "{file} 包含非法 COFF 符号: {name:?}");
-                add_coff_name(&mut normalized, &name);
-            }
-        }
-        MACHO_FILE => {
-            for name in symbols {
-                let logical = normalize_macho(&name)
-                    .with_context(|| format!("{file} 包含非法 Mach-O 符号: {name:?}"))?;
-                normalized.insert(logical.to_owned());
-            }
-        }
-        _ => {
-            for name in symbols {
-                ensure!(is_c_abi_name(&name), "{file} 包含非法 C ABI 符号: {name:?}");
-                normalized.insert(name);
-            }
-        }
-    }
-    Ok(normalized)
-}
-
-fn extract_legacy(text: &str, static_name: &str) -> Result<BTreeSet<String>> {
-    let marker = format!("pub static {static_name}");
-    let start = text
-        .find(&marker)
-        .with_context(|| format!("找不到 {static_name}"))?;
-    let rest = &text[start..];
-    let assignment = rest
-        .find("= &[")
-        .with_context(|| format!("{static_name} 缺少 `= &[`"))?
-        + 4;
-    let rest = &rest[assignment..];
-    let end = rest
-        .find("];")
-        .with_context(|| format!("{static_name} 缺少结尾 `];`"))?;
-    let body = &rest[..end];
-
-    let mut symbols = BTreeSet::new();
-    for (index, part) in body.split('"').enumerate() {
-        if index % 2 == 1 && !part.is_empty() {
-            symbols.insert(part.to_owned());
-        }
-    }
-    Ok(symbols)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn extracts_legacy_symbol_arrays() {
-        let text = r#"
-pub static ELF_WHITELIST: &[&str] = &[
-    "malloc",
-    "free",
-];
-pub static MACHO_WHITELIST: &[&str] = &[];
-"#;
-
-        let elf = extract_legacy(text, "ELF_WHITELIST").unwrap();
-        assert_eq!(
-            elf.into_iter().collect::<Vec<_>>(),
-            vec!["free".to_owned(), "malloc".to_owned()]
-        );
-        assert!(extract_legacy(text, "MACHO_WHITELIST").unwrap().is_empty());
-    }
-
-    #[test]
-    fn normalizes_and_validates_legacy_symbols() {
-        let mut elf_raw = BTreeSet::new();
-        elf_raw.insert("malloc".to_owned());
-        let elf = normalize_legacy_symbols(ELF_FILE, elf_raw).unwrap();
-        assert!(elf.contains("malloc"));
-
-        let mut bad_elf = BTreeSet::new();
-        bad_elf.insert("_Z3foov".to_owned());
-        assert!(normalize_legacy_symbols(ELF_FILE, bad_elf).is_err());
-
-        let mut coff_raw = BTreeSet::new();
-        coff_raw.insert("_foo@12".to_owned());
-        let coff = normalize_legacy_symbols(COFF_FILE, coff_raw).unwrap();
-        assert!(coff.contains("foo"));
-        assert!(coff.contains("_foo@12"));
-
-        let mut bad_coff = BTreeSet::new();
-        bad_coff.insert("?foo@@YAXH@Z".to_owned());
-        assert!(normalize_legacy_symbols(COFF_FILE, bad_coff).is_err());
-
-        let mut macho_raw = BTreeSet::new();
-        macho_raw.insert("_malloc".to_owned());
-        let macho = normalize_legacy_symbols(MACHO_FILE, macho_raw).unwrap();
-        assert!(macho.contains("malloc"));
-        assert!(!macho.contains("_malloc"));
-    }
 }

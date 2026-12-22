@@ -33,7 +33,8 @@
 - 语义压测样例 `stress_cargo` 新增内嵌字节码 VM / 解释器负载，覆盖 CRC32 差分、宿主 FFI 回调、VM 符号导出嵌套调用、寄存器视图与错误语义检查。
 - rs2ir：临时 Cargo 工程清单加入空 `[workspace]` 表；锁定缓存按 `extra_deps` 哈希隔离；恢复锁缓存后以 `--locked` 构建，失败时清理失效缓存并去 `--locked` 重试重建；`OLLVM_TEST_TARGET` 非法值告警并忽略；cargo/rustc 命令增加 600 秒超时；`mem_builtins` 编译失败不再永久缓存；构建根目录、`target_cache` 与单元目录增加 canonicalize / 独占创建 / 符号链接防护。
 - 根 `build.rs` 按启用 LLVM 特性选择对应 `LLVM_SYS_*_PREFIX` 并输出 `rerun-if-env-changed`；符号资产构建期校验与 `cargo xtask symbols check` 对齐，并补充 deny 清单检查。
-- `xtask symbols fetch` 统计并报告跳过文件/解析失败，解析失败或跳过超阈值时拒绝产出白名单；`write_symbols` 改为原子替换；`import_legacy` 复用现有符号格式校验。
+- `xtask symbols fetch` 统计并报告跳过文件 / 解析失败，解析失败或跳过超阈值时拒绝产出白名单；`write_symbols` 改为原子替换（写盘失败不再丢失旧资产）。
+- **BREAKING**：移除 `xtask symbols import-legacy` 子命令，仅保留 `symbols fetch` 与 `symbols check`。
 
 ### Fixed
 
@@ -72,7 +73,6 @@
 - 修复 `logger` 在宿主已安装 logger 时仍覆盖宿主全局日志级别的问题。
 - 修复 `ir_utils::for_each_user` 预取 `Use*` 在回调删除当前 User 时可能访问悬垂指针的问题；现先快照 User 再回调。
 - 修复 ThinLTO GUID 与 LLVM `GlobalValue::getGUID()`（MD5 前 8 字节小端 u64）不一致及链接后按名称补 GUID 可能漏补/命中错误对象的问题，现于链接前直接为源模块定义写入 `!guid`。
-- 修复 `xtask symbols` 静默吞解析错误、非原子写盘可能丢失旧资产及 legacy 导入未校验符号格式的问题。
 - 修复根 `ollvm.toml` 中 `[basic_block_split]` 的 `max_added_blocks` / `split_pct` / `skip_total_blocks` 示例值与源码及文档默认值不同步的问题（同步为 `96` / `75` / `4096`）。
 
 ### Security
@@ -305,7 +305,7 @@
   `llvm.exp.*` / `llvm.log.*` / `llvm.sin.*` / `llvm.cos.*` / `llvm.tan.*` 提升为
   普通 libm 声明并生成动态解析跳板，消除后端合法化阶段产生的 `pow` 等未定义符号。
   解析桩默认启用 `sys-auto-open`，普通构建无需额外保留 `-lm`；仅 `-nostartfiles`
-  极限场景需要通过 `-lm` 建立 libm → libc 依赖链（见 `docs/zero-import.md`）。
+  极限场景需要通过 `-lc` 建立 libm → libc 依赖链（见 `docs/zero-import.md`）。
 - 零导入 Linux PoC 文档：`compiler-builtins-mem` + `resolve_math_intrinsics` +
   `-nostartfiles` + 自定义 `_start` 可让 std/Tokio 二进制达到 `nm -D` 空输出。
 - 新增 `tests/passes/resolve_declare/test_no_import_allow_crt.rs` 与

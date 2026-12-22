@@ -80,10 +80,7 @@ pub(crate) fn check(dir: &Path, deny_exact: &Path, deny_prefixes: &Path) -> Resu
         let lines: Vec<&str> = text.lines().collect();
         if lines.is_empty() {
             if asset.allow_empty {
-                eprintln!(
-                    "warning: {} 当前为空；首次 CI 更新后应补全 Mach-O 符号",
-                    path.display()
-                );
+                eprintln!("warning: {} 当前为空（allow_empty=true）", path.display());
             } else {
                 bail!("{} 不能为空", path.display());
             }
