@@ -98,7 +98,7 @@ pub fn cargo_demo(pass: &str) -> PathBuf {
     pass_dir(pass).join("demo_cargo")
 }
 
-/// Linux 交叉编译 Windows 测试使用的目标三元组。
+/// Linux / macOS 交叉编译 Windows 测试使用的目标三元组。
 pub const WINDOWS_GNU_TARGET: &str = "x86_64-pc-windows-gnu";
 
 /// 各 Pass 共用的独立压测样例工程（`tests/samples/stress_cargo`）。
@@ -470,7 +470,7 @@ pub struct CargoBuildOptions<'a> {
     /// 目标三元组；`None` 时回退到 `OLLVM_TEST_TARGET` 环境变量或 `default_target()`。
     /// 交叉编译时传入例如 `Some("aarch64-unknown-linux-gnu")`。
     pub target: Option<&'a str>,
-    /// 追加到 RUSTFLAGS 末尾的链接参数 / 编译参数（需自带前导空格）
+    /// 按空白拆分后追加的 rustflags / 编译参数
     pub extra_rustflags: &'a str,
     /// 传给 `cargo build --features` 的 feature 列表
     pub cargo_features: &'a [&'a str],
@@ -487,7 +487,7 @@ pub struct StressOptions<'a> {
     pub passes: &'a str,
     /// `None` 时使用仓库根目录的 `ollvm.toml`
     pub custom_toml: Option<&'a str>,
-    /// 追加到 RUSTFLAGS 末尾的链接参数 / 编译参数（需自带前导空格）
+    /// 按空白拆分后追加的 rustflags / 编译参数
     pub extra_rustflags: &'a str,
     /// 传给 `cargo build --features` 的 feature 列表
     pub cargo_features: &'a [&'a str],

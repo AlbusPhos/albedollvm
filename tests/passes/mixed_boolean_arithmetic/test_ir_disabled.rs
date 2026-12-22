@@ -31,10 +31,6 @@ fn run() {
         logs.contains("Pass 已在配置中禁用，跳过。"),
         "logs:\n{logs}"
     );
-    assert!(
-        !ir.contains("__is_noise_pool"),
-        "禁用时不应创建噪音池:\n{ir}"
-    );
     assert!(!ir.contains("mba."), "禁用时不应替换指令:\n{ir}");
     assert!(ir.contains("@arith"), "原函数应保留:\n{ir}");
 }

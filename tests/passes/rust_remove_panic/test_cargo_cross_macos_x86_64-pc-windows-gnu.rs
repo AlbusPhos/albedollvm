@@ -10,7 +10,7 @@
 
 //
 // 场景：macOS 交叉编译到 Windows（x86_64-pc-windows-gnu）并通过 Wine 运行——
-// 触发越界 panic，进程必须异常终止且不输出 panic 格式化文本。
+// 触发越界 panic，进程必须按配置退出码 101 终止且不输出 panic 格式化文本。
 //
 // Homebrew 的 wine-stable cask 自 2026-09-01 起因 Gatekeeper 校验失败被禁用；
 // 本用例依赖 Gcenx Wine 构建（见 docs/testing.md）。
@@ -49,7 +49,7 @@ fn run() {
 
     assert!(
         !output.status.success(),
-        "Process should terminate abnormally on bounds check panic"
+        "Process should exit non-zero on bounds check panic"
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);

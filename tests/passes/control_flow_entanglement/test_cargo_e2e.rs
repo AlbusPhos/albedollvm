@@ -9,7 +9,8 @@
 // tests/passes/control_flow_entanglement/test_cargo_e2e.rs
 
 //
-// 场景：效果验证——真实 Cargo 工程在推荐流水线 `bbs,cfe` 下编译并运行，
+// 场景：效果验证——真实 Cargo 工程在重复两轮 `bbs,cfe` 流水线下编译并运行
+// （覆盖 bbs 切分后由 cfe 守卫，以及重复执行两 Pass 时的语义保持），
 // 直块/循环/match/递归的语义自检全部通过。
 
 #[path = "../../common/mod.rs"]

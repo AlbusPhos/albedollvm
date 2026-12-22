@@ -9,7 +9,9 @@
 // tests/passes/slice_obfuscation/test_ir_full_sampling.rs
 
 //
-// 场景：`other_pct = 100` 全量抽样时，所有候选常量数组都必须被混淆。
+// 场景：`other_pct = 100` 仅对 8-bit 字节串生效；本样本中所有候选 8-bit 常量数组
+// 都必须被混淆（其它位宽由 `test_cargo_stress.rs` 的全位宽规则与 `test_ir_i128.rs`
+// 等 IR 用例覆盖）。
 
 #[path = "../../common/mod.rs"]
 mod common;

@@ -10,7 +10,8 @@
 
 //
 // 场景：启用且概率 100% 时，函数内无条件 br 被改写为不透明谓词守卫的条件 br；
-// 按块门控下含 invoke/landingpad 的函数不产生守卫边；全程 verify 通过。
+// landingpad 块按块门控跳过（不当守卫站点或目标）；cfe.ll 的 eh_func 只含
+// invoke/landingpad 且无无条件 br，因此不产生守卫边；全程 verify 通过。
 
 #[path = "../../common/mod.rs"]
 mod common;
@@ -109,9 +110,9 @@ fn run() {
         &eh_func[lp_pos..]
     );
 
-    let small = func_region(&ir, "long_straight");
+    let long_straight = func_region(&ir, "long_straight");
     assert!(
-        !small.contains("cfe.pred"),
-        "没有无条件 br 的函数不应生成守卫:\n{small}"
+        !long_straight.contains("cfe.pred"),
+        "没有无条件 br 的函数不应生成守卫:\n{long_straight}"
     );
 }

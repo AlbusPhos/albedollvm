@@ -51,7 +51,8 @@ fn run() {
         "未命中规则且 other_pct = 0 的函数仍应跳过:\n{ir_raise}"
     );
 
-    // 全局上限足够；规则为 target_fn 收紧为 0 后应跳过该函数，显式规则函数继续处理。
+    // 全局上限足够；规则为 target_fn 收紧为 0 后应跳过该函数。
+    // `excluded_fn` 复用 `target.ll` 的命名；本用例中它不在排除规则内，而是显式规则函数并被断言编码。
     let lower_rule = r#"
         [affine_encoding]
         enabled = true
@@ -78,6 +79,6 @@ fn run() {
     );
     assert!(
         func_region(&ir_lower, "excluded_fn").contains("ae."),
-        "显式规则函数应继续被编码:\n{ir_lower}"
+        "显式规则函数（复用 target.ll 命名的 excluded_fn）应继续被编码:\n{ir_lower}"
     );
 }

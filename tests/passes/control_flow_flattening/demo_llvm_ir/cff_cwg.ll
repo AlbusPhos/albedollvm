@@ -1,5 +1,5 @@
 ; ModuleID = 'cff_cwg_demo'
-; many_blocks 含 15 个基本块（达到 Cwg64 可用门槛），用于验证 Cwg helper 路径。
+; many_blocks 含 15 个基本块，用于验证 dispatch/规则选择 Cwg64 helper 路径。
 
 define i32 @many_blocks(i32 %x) {
 entry:

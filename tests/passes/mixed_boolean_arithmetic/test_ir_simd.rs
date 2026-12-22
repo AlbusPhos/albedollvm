@@ -26,7 +26,7 @@ fn func_region<'a>(ir: &'a str, name: &str) -> &'a str {
 
 #[test]
 fn run() {
-    // 不显式设置 simd_enabled，验证新字段默认启用。
+    // 不显式设置 simd_enabled，验证 `simd_enabled` 默认启用。
     let toml = r#"
         [mixed_boolean_arithmetic]
         enabled = true

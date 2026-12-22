@@ -1,7 +1,7 @@
 ; tests/passes/affine_encoding/demo_llvm_ir/flags.ll
 ;
 ; AffineEncoding 语义标志样本：
-; - trunc nuw/nsw 必须保持原样，不能在编码操作数上保留旧标志；
+; - trunc nuw/nsw 保持原指令并在边界解码操作数；若把原标志保留/作用在编码操作数上会引入 poison；
 ; - icmp samesign eq/ne 必须保持明文比较（边界解码操作数）；
 ; - 无标志的 add 仍应正常进入编码域。
 

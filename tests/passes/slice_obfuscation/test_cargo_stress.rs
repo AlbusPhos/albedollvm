@@ -11,9 +11,10 @@
 //
 // 场景：压测——挂载 `so` 编译并运行公共压测样例，全部检查项必须通过。
 //
-// 用 `module` 规则把样例自身的全部常量数组（8 ~ 128 位宽）都纳入 level 2 混淆。
-// 不使用 `other_pct = 100` 全量抽样：它同样作用于全部依赖，常量表较大的 crate
-// （如 `gimli`）单次 IR 合成就需要数分钟和数 GB 内存。
+// 用 5 条 `module = "stress_cargo"` 规则分别按 width = 8 / 16 / 32 / 64 / 128 匹配，
+// 把样例自身的全部常量数组（8 ~ 128 位宽）纳入 level 2 混淆。
+// 不使用 `other_pct = 100` 全量抽样：它仅作用于 8-bit 字节串且同样作用于全部依赖，
+// 常量表较大的 crate（如 `gimli`）单次 IR 合成就需要数分钟和数 GB 内存。
 
 #[path = "../../common/mod.rs"]
 mod common;
@@ -30,7 +31,32 @@ fn run() {
         other_pct = 0
 
         [[slice_obfuscation.rules]]
-        name = "StressSampleConstArrays"
+        name = "StressSampleConstArrays8"
+        width = 8
+        module = "stress_cargo"
+        level = 2
+
+        [[slice_obfuscation.rules]]
+        name = "StressSampleConstArrays16"
+        width = 16
+        module = "stress_cargo"
+        level = 2
+
+        [[slice_obfuscation.rules]]
+        name = "StressSampleConstArrays32"
+        width = 32
+        module = "stress_cargo"
+        level = 2
+
+        [[slice_obfuscation.rules]]
+        name = "StressSampleConstArrays64"
+        width = 64
+        module = "stress_cargo"
+        level = 2
+
+        [[slice_obfuscation.rules]]
+        name = "StressSampleConstArrays128"
+        width = 128
         module = "stress_cargo"
         level = 2
     "#;

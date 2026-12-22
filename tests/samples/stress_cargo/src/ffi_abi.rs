@@ -236,7 +236,7 @@ pub async fn test_cxx_opaque_and_shared_struct() -> Result<()> {
         "CxxCipherEngine digest mismatch: {digest:#x} != {expected_acc:#x}"
     );
 
-    // 2. 测试共享结构体跨语言传值布局
+    // 测试共享结构体跨语言传值布局
     let pkt = cxx_ffi::SharedPacket {
         tag: 0x1111_2222_3333_4444,
         payload_a: 0x5555_6666_7777_8888,

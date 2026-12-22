@@ -15,7 +15,7 @@
 use std::hint::black_box;
 
 fn main() {
-    // 越界访问触发 bounds check panic；Pass 生效时进程应异常终止且不输出 panic 文本
+    // 越界访问触发 bounds check panic；Pass 生效时进程应按配置退出码终止且不输出 panic 文本
     let arr = black_box([10u32, 20, 30]);
     println!("Unreachable: {}", arr[black_box(99)]);
 }

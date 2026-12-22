@@ -9,8 +9,9 @@
 // tests/passes/control_flow_flattening/test_ir_gating.rs
 
 //
-// 场景：原生 switch case 数超过 max_native_switch_cases 时整函数跳过；
-// target_func 排除规则命中时跳过并输出日志；其余函数正常平坦化。
+// 场景：`choose` 的原生 switch case 数超过 max_native_switch_cases 整函数跳过；
+// `loopy` 命中 target_func 排除规则跳过；`small`/`eh_func` 因单块/含 invoke 形态跳过；
+// 最终无函数被平坦化且不链接 `_llvm_cff_` helper。
 
 #[path = "../../common/mod.rs"]
 mod common;

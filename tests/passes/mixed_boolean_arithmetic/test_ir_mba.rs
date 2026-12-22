@@ -51,12 +51,11 @@ fn run() {
     assert!(logs.contains("完成 MBA 指令替换"), "logs:\n{logs}");
     assert!(logs.contains("MBA 指令替换完成"), "logs:\n{logs}");
 
-    // 纯 MBA 不得再引入常量分裂与噪音池。
+    // 纯 MBA 不应新增全局量。
     assert!(
-        !ir.contains("__is_noise_pool"),
-        "纯 MBA 不应创建噪音池:\n{ir}"
+        !ir.lines().any(|line| line.trim_start().starts_with('@')),
+        "纯 MBA 不应新增全局量:\n{ir}"
     );
-    assert!(!ir.contains("is.c."), "纯 MBA 不应生成常量分裂指令:\n{ir}");
 
     let arith = func_region(&ir, "arith");
     for prefix in [
@@ -79,8 +78,8 @@ fn run() {
         "常量操作数应正常参与 MBA 替换:\n{const_user}"
     );
     assert!(
-        !const_user.contains("noise"),
-        "常量操作数不应触发噪音池加载:\n{const_user}"
+        !const_user.contains("load "),
+        "常量操作数不应触发额外内存加载:\n{const_user}"
     );
 
     let gated = func_region(&ir, "gated_ops");

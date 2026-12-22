@@ -51,10 +51,6 @@ fn run() {
         target.contains("mba.add."),
         "显式包含函数应执行 MBA 替换:\n{target}"
     );
-    assert!(
-        !ir.contains("__is_noise_pool"),
-        "纯 MBA 不应创建噪音池:\n{ir}"
-    );
 
     let excluded = func_region(&ir, "excluded_fn");
     assert!(

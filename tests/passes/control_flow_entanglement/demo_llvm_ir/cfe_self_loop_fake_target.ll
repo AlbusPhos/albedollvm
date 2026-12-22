@@ -1,5 +1,5 @@
-; ModuleID = 'cfe_self_loop_and_fake_target.ll'
-source_filename = "cfe_self_loop_and_fake_target.ll"
+; ModuleID = 'cfe_self_loop_fake_target.ll'
+source_filename = "cfe_self_loop_fake_target.ll"
 
 define void @self_loop(i1 %c) {
 entry:

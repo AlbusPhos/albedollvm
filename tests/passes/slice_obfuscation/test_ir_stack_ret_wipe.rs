@@ -10,7 +10,7 @@
 
 //
 // 场景：栈模式在父函数每个 `ret` 前插入 volatile memset 擦除栈缓冲区，
-// 覆盖多条返回路径与 GEP 派生读取（GEP 用户不在指令后立即擦除）。
+// 覆盖多条返回路径与 GEP 派生读取（GEP 用户延迟到父函数 `ret` 前统一擦除）。
 
 #[path = "../../common/mod.rs"]
 mod common;

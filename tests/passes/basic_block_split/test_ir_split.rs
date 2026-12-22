@@ -41,14 +41,17 @@ fn run() {
 
     // 纯切分不得引入任何不透明谓词 / ghost 状态 / 克隆垃圾块。
     assert!(
-        !ir.contains("load volatile i32"),
-        "纯切分不应创建 state 全局量:\n{ir}"
+        !ir.contains("load atomic volatile i32"),
+        "纯切分不应创建 ghost state 加载:\n{ir}"
     );
     assert!(
         !ir.lines().any(|line| line.contains("call i1 @")),
         "纯切分不应链接不透明谓词桩:\n{ir}"
     );
-    assert!(!ir.contains("bbs.bogus"), "纯切分不应生成垃圾块:\n{ir}");
+    assert!(
+        !ir.contains("__llvm_cfe_blk"),
+        "纯切分不应生成克隆垃圾块:\n{ir}"
+    );
 
     let long_straight = func_region(&ir, "long_straight");
     assert!(

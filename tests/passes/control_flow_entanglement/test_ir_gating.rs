@@ -36,8 +36,8 @@ fn run() {
         "不应链接谓词桩:\n{ir}"
     );
     assert!(
-        !ir.contains("load volatile i32"),
-        "不应创建 state 全局量:\n{ir}"
+        !ir.contains("load atomic volatile i32"),
+        "不应创建 ghost state 加载:\n{ir}"
     );
     assert!(!ir.contains("blk_"), "不应生成假块:\n{ir}");
 }

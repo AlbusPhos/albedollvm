@@ -64,7 +64,7 @@ fn run() {
         logs.contains("彻底移除 6 个外部声明，保留 0 个声明"),
         "解析统计不匹配，日志:\n{logs}"
     );
-    // 白名单闸门在抽样 / target_func 之后拦截：2 个 Mangled + 2 个非系统 C 符号
+    // 白名单闸门在 target_func / 抽样之前拦截：2 个 Mangled + 2 个非系统 C 符号
     assert!(
         logs.contains("白名单闸门拦截 4 个符号"),
         "白名单闸门统计不匹配，日志:\n{logs}"

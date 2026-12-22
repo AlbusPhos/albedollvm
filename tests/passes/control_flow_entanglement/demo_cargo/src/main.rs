@@ -13,7 +13,7 @@
 
 use std::hint::black_box;
 
-/// 长直线块：刻意写成多阶段中间变量，极易被切分。
+/// 长直线块：多阶段中间变量在组合流水线中形成多条无条件边，供 CFE 谓词守卫改写。
 #[inline(never)]
 fn straight(x: u32) -> u32 {
     let a = x.wrapping_add(1);
@@ -36,7 +36,7 @@ fn straight_ref(x: u32) -> u32 {
     (if i > 100 { i } else { x }).wrapping_add(i)
 }
 
-/// 循环累加：切分边落在循环体内时 PHI 前驱必须正确更新。
+/// 循环累加：循环体内无条件边被谓词守卫或 twin 改写后，PHI 前驱必须正确更新。
 #[inline(never)]
 fn loopy(n: u32) -> u32 {
     let mut acc = 0u32;
@@ -53,7 +53,7 @@ fn loopy(n: u32) -> u32 {
 
 #[inline(never)]
 fn classify(x: u32) -> u32 {
-    // 多臂 match 产生 switch/condbr 网络，切分不得破坏分发
+    // 多臂 match 产生 switch/condbr 网络，CFE 的 trampoline/守卫改写不得破坏分发
     match x % 7 {
         0 => x.wrapping_mul(2).wrapping_add(1),
         1 => x.wrapping_mul(3).wrapping_sub(2),
@@ -70,7 +70,7 @@ fn fib(n: u32) -> u32 {
     if n < 2 {
         return n;
     }
-    // 展开的中间变量链，给切分提供直块素材
+    // 展开的中间变量链，为组合流水线提供多个无条件边站点
     let a = fib(n - 1);
     let b = fib(n - 2);
     let c = a.wrapping_add(b);

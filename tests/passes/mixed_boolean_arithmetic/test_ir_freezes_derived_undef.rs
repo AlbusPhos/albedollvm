@@ -10,7 +10,8 @@
 
 //
 // 场景：PHI 等指令产生的派生 undef 无法被 LLVMIsUndef 识别，MBA 展开会多次使用
-// 操作数；必须对所有非常量操作数无条件 freeze，避免重复求值导致误编译。
+// 操作数；除整数/浮点/全局地址/空指针等叶子常量外，其余操作数（含向量/聚合常量、
+// ConstantExpr、派生 undef/poison）均无条件 freeze，避免重复求值导致误编译。
 
 #[path = "../../common/mod.rs"]
 mod common;

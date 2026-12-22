@@ -47,7 +47,7 @@ fn run() {
     );
     assert!(
         !logs.contains("已跳过整函数"),
-        "invoke 入口不应再触发整函数跳过:\n{logs}"
+        "invoke 入口不应触发整函数跳过:\n{logs}"
     );
 
     // 入口块以 invoke 终结：入口注入位于 invoke 之前。

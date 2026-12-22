@@ -3,14 +3,13 @@
 // Copyright (c) 2026 AlbusPhos <owo.zzz@proton.me>
 //
 // This Source Code Form is subject to the terms of the Mozilla Public
-// License, v. 2.0. If a copy of the Mozilla Public
-// License, v. 2.0. If a copy of the Mozilla Public
-// along with this program.  If not, see <https://www.gnu.org/licenses/>.
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 // tests/passes/basic_block_split/test_ir_edge_forms.rs
 //
 // 场景：边界 IR 形态在切分下保持合法（全程 verify）：
-// - switch_phi：多前驱 PHI 的 switch 分发块被切分，PHI 保持完整；
+// - switch_phi：switch 分发块被切分，merge 的多前驱 PHI 保持完整；
 // - constexpr_fn：操作数含 ConstantExpr（GEP 常量表达式）的块被切分；
 // - varargs_fn：变参函数（含 va_arg）被切分；
 // - comdat_fn：comdat 函数被切分且组归属保留；

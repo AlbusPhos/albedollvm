@@ -28,7 +28,10 @@ fn run() {
         "logs:\n{logs}"
     );
     assert!(!ir.contains("cfe.pred"), "禁用时不应有守卫桩:\n{ir}");
-    assert!(!ir.contains("load volatile i32"));
+    assert!(
+        !ir.contains("load atomic volatile i32"),
+        "禁用时不应创建 ghost state 加载:\n{ir}"
+    );
     assert!(!ir.contains("blk_"), "禁用时不应有假块:\n{ir}");
     assert!(
         !ir.lines().any(|line| line.contains("call i1 @")),

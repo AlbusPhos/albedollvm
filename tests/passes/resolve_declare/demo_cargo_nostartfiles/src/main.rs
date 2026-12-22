@@ -10,7 +10,7 @@
 
 //! `ResolveDeclare` 严格零导入 demo：配合 `-nostartfiles` 提供自定义 `_start`。
 //!
-//! 该 crate 不定义 `zero-import-start` feature，入口始终存在；
+//! 测试 harness 传入 `-nostartfiles` 构建，入口 `_start` 始终存在；
 //! 仅应在 Linux + `-nostartfiles` 下构建，否则会与 crt1.o 的 `_start` 冲突。
 
 #[path = "../../demo_cargo/src/runtime.rs"]

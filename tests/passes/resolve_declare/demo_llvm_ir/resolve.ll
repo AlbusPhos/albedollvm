@@ -2,7 +2,7 @@
 ; ResolveDeclare pass 的端到端 IR 样例（混合架构）：
 ; - 白名单内的普通非变参强符号函数（malloc / free / getenv / atoi）原地改写为
 ;   `define internal` 跳板（直接 tail call 解析结果，失败由 PrintAndTrap 解析桩处理），
-;   调用点、PHI、全局函数指针表与 ConstantExpr 均无需改动；
+;   调用点、PHI 与全局函数指针表均无需改动；
 ; - 变参函数（printf）、弱符号（pthread_atfork）、returns_twice（setjmp）、
 ;   自定义 section（strdup）、外部全局数据（environ / stdout）走指令级操作数替换兜底；
 ; - dso_local（calloc）与 hidden（realloc）声明固定跳过；
@@ -31,7 +31,7 @@ declare void @_RNvNtCs1234_4core3ptr13drop_in_place(ptr noundef)
 ; 转换为跳板定义后这些属性必须被剥离，nounwind / uwtable 等安全属性应保留。
 declare ptr @atoi(ptr noundef) #0
 
-; returns_twice（如 setjmp）禁止走跳板路径，必须保留 declare 走指令级兜底。
+; returns_twice（如 setjmp）禁止走跳板路径，改走指令级替换兜底（改写引用后移除声明）。
 declare ptr @setjmp(ptr noundef) #1
 
 ; 名字中包含 `dso_local` 子串的 Mangled 符号不应被误判为 dso_local。

@@ -2,8 +2,8 @@
 ; 场景覆盖：
 ; - long_straight: 长直块，应被切分
 ; - loopy: 循环块 + PHI，应被切分且 PHI 前驱正确更新
-; - eh_func: 含 invoke/landingpad，整函数门控跳过
-; - small: 指令数低于 min_block_insts，不应被切分
+; - eh_func: 含 invoke/landingpad，按块门控仅跳过 invoke/landingpad 块，ok 块正常切分
+; - small: 指令数低于内部常量 MIN_BLOCK_INSTS，不应被切分
 
 declare i32 @sink(i32)
 declare i32 @__gxx_personality_v0(...)

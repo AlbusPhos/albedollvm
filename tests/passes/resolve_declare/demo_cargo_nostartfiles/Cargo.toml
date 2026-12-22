@@ -12,7 +12,6 @@ publish = false
 tokio = { version = "1.37", features = ["macros", "rt-multi-thread", "time"] }
 
 [profile.release]
-#strip = "symbols"
 debug = 0
 lto = true
 opt-level = "z"

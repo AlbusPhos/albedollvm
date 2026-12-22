@@ -10,7 +10,8 @@
 
 //
 // 场景：守卫边在后续 instcombine/simplifycfg/adce 后不得被折叠删除——
-// 谓词桩的 black_box + 原子 nonce + noinline 三重屏障应保住 bogus 边与调用。
+// 谓词桩以 inline(always) 展开 `lib_unknown_opaque::verify`（black_box 与原子 nonce）
+// 及 ghost state 的原子 volatile 加载抵御常量折叠。
 
 #[path = "../../common/mod.rs"]
 mod common;

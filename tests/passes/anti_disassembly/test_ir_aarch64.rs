@@ -40,7 +40,7 @@ fn run() {
     let (ir, logs) = common::run_opt("anti_disassembly", "anti_aarch64.ll", "ad,verify", toml);
     assert!(
         !logs.contains("不支持 anti-disassembly 注入"),
-        "AArch64 目标不应再被跳过:\n{logs}"
+        "AArch64 目标应被支持并注入:\n{logs}"
     );
     assert!(
         logs.contains("已向 1 个函数注入 1 处 anti-disassembly 模板"),

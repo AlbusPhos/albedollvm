@@ -10,7 +10,6 @@
 
 use super::Result;
 
-/// 紧凑变长指令编码：[Opcode:8][ArgFlag:8] + [Dst?:8][Src1?:8][Src2?:8][Imm?:1/2/4/8B]
 pub mod arg_flag {
     pub const NONE: u8 = 0b0000_0000;
     pub const DST: u8 = 0b0000_0001;
@@ -124,6 +123,7 @@ impl Opcode {
     }
 }
 
+/// 紧凑变长指令编码：[Opcode:8][ArgFlag:8] + [Dst?:8][Src1?:8][Src2?:8][Imm?:1/2/4/8B]
 #[derive(Debug, Clone, Copy)]
 pub struct DecodedInst {
     pub op: Opcode,

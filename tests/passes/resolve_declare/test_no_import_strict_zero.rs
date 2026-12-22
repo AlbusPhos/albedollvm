@@ -11,9 +11,9 @@
 //! Linux 零导入能力验证（极限受限环境）。
 //!
 //! `-nostartfiles` + `demo_cargo_nostartfiles` 的自定义 `_start`，
-//! 要求 `nm -D` 的未定义动态符号表严格为空，用于评估 shellcode /
-//! 无运行时依赖场景。运行期正确性与导入表差分见 `test_cargo_e2e.rs`
-//! （公共压测样例）。
+//! 要求未定义动态符号为空，用于评估 shellcode /
+//! 无运行时依赖场景。大型工程的运行期正确性见 `test_cargo_stress.rs`，
+//! 动态符号差分见 `test_cargo_e2e.rs`（均基于公共压测样例）。
 
 #![cfg(target_os = "linux")]
 
@@ -65,5 +65,5 @@ fn run() {
         "构建产物不是 ELF"
     );
 
-    println!("[OK] rd-no-import-strict: nm -D 未定义动态符号为空（严格零导入）");
+    println!("[OK] rd-no-import-strict: 未定义动态符号为空（严格零导入）");
 }

@@ -9,7 +9,7 @@
 // tests/passes/rust_remove_panic/test_cargo_e2e.rs
 
 //
-// 场景：效果验证——触发数组越界 panic，进程必须异常终止且不输出任何
+// 场景：效果验证——触发数组越界 panic，进程必须按配置退出码 101 终止且不输出
 // panic 格式化文本。
 
 #[path = "../../common/mod.rs"]
@@ -36,7 +36,7 @@ fn run() {
 
     assert!(
         !output.status.success(),
-        "Process should terminate abnormally on bounds check panic"
+        "Process should exit non-zero on bounds check panic"
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);

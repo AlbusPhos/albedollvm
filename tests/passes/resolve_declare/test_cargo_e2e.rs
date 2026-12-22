@@ -9,9 +9,8 @@
 // tests/passes/resolve_declare/test_cargo_e2e.rs
 
 //
-// 场景：端到端校验——
-// 1. 运行期正确性：解析桩 / 跳板 ABI 必须保证程序正常运行；
-// 2. 差分对比动态符号表：Pass 只能移除导入，不能新增导入。
+// 场景：构建与动态符号差分校验——Pass 只能移除导入，不能新增导入；
+// 运行期正确性见 `test_cargo_stress.rs` 与相应 no_import 用例。
 
 #[path = "../../common/mod.rs"]
 mod common;

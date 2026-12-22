@@ -15,8 +15,8 @@
 //! 其余导入必须全部被消除。
 //!
 //! 该用例在 `resolve_declare` 自己的最小 demo（纯 Rust + Tokio）上验证，
-//! 因此「除 CRT 外的导入全部消除」才能严格成立；真实大型工程的运行期正确性
-//! 与导入表差分见 `test_cargo_e2e.rs`（公共压测样例）。
+//! 因此「除 CRT 外的导入全部消除」才能严格成立；真实大型工程的运行期正确性见
+//! `test_cargo_stress.rs`，动态符号差分见 `test_cargo_e2e.rs`（均基于公共压测样例）。
 
 #![cfg(target_os = "linux")]
 

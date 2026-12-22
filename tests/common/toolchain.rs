@@ -9,7 +9,8 @@
 // tests/common/toolchain.rs
 
 //! 测试工具链自动探测：[`LLVM_RUST_RULES`] 负责过滤与排序，
-//! 运行时通过 `rustup` 与 `rustc -vV` 实测 LLVM 主版本与 `rust-src` 作为最终裁决。
+//! 运行时通过 `rustup` 枚举、`rustc -vV` 实测 LLVM 主版本、`rustc --print sysroot`
+//! 检查 `rust-src` 作为最终裁决。
 
 use llvm_pass::LLVM_VERSION_MAJOR;
 use std::collections::{HashMap, HashSet};

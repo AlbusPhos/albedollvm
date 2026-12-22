@@ -28,10 +28,6 @@ fn run() {
         toml,
     );
     assert!(logs.contains("超过上限"), "logs:\n{logs}");
-    assert!(
-        !ir.contains("__is_noise_pool"),
-        "超限函数不应创建噪音池:\n{ir}"
-    );
     assert!(!ir.contains("mba."), "超限函数不应被替换:\n{ir}");
     assert!(ir.contains("@arith"), "原函数应保留:\n{ir}");
     assert!(

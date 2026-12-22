@@ -8,8 +8,8 @@
 
 // tests/passes/mixed_boolean_arithmetic/test_ir_flag_refinement_disabled.rs
 //
-// 场景：poison_refinement_enabled = false 时恢复旧过滤，nsw/nuw/disjoint 指令保持原样；
-// 无标志指令与 icmp samesign 的既有行为不变。
+// 场景：poison_refinement_enabled = false 时回退无标志过滤：nsw/nuw/disjoint
+// 保持原样；samesign 始终跳过。
 
 #[path = "../../common/mod.rs"]
 mod common;

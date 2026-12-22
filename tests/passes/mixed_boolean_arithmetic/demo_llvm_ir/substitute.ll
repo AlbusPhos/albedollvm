@@ -2,7 +2,7 @@
 ;
 ; MixedBooleanArithmetic 纯 MBA 最小 IR 样本：
 ; - arith: 覆盖 add/sub/xor/and/or 与 icmp eq/ne 的 MBA 替换；
-; - const_user: 常量操作数正常参与 MBA 替换，但不得生成常量分裂或噪音池；
+; - const_user: 常量操作数正常参与 MBA 替换，不新增全局量、仅生成 mba.* 中间指令；
 ; - gated_ops: 窄位宽与非 eq/ne 比较保持原样；向量见 simd.ll；
 ; - naked_fn: naked 函数必须整函数跳过；
 ; - declaration_only_wrapper: 声明函数必须跳过。

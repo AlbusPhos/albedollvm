@@ -11,8 +11,8 @@
 //
 // 场景：压测——挂载 `rp` 编译并运行公共压测样例，全部检查项必须通过。
 //
-// `rp` 会把 panic 改写为 trap，依赖 `catch_unwind` 的探测项按设计无法通过，
-// 因此用 `--no-default-features` 关闭样例的 `panic-probes` feature。
+// `rp` 在 exit 模式下把 panic 改写为直接 `exit(101)`，不经过 unwind；
+// 依赖 `catch_unwind` 的 `panic-probes` 探测项按设计无法通过，因此关闭该 feature。
 
 #[path = "../../common/mod.rs"]
 mod common;

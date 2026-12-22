@@ -25,7 +25,7 @@ pub const NONE: u8 = 0x00;
 pub const IP: u8 = 0x01;
 pub const SP: u8 = 0x02;
 pub const RF: u8 = 0x03;
-pub const FP: u8 = 0x04; // 新增：栈帧指针寄存器
+pub const FP: u8 = 0x04; // 栈帧指针寄存器
 
 pub const fn ub(idx: u8) -> u8 {
     TAG_B | (idx & 0x0F)

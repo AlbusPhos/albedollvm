@@ -28,10 +28,9 @@ fn run() {
         "logs:\n{logs}"
     );
     assert!(!ir.contains("bbs.split"), "禁用时不应有切分子块:\n{ir}");
-    assert!(!ir.contains("load volatile i32"));
     assert!(
         !ir.lines().any(|line| line.contains("call i1 @")),
-        "纯切分不应链接谓词桩:\n{ir}"
+        "禁用时不应链接谓词桩:\n{ir}"
     );
     assert!(ir.contains("@long_straight"), "原函数应保留:\n{ir}");
 }

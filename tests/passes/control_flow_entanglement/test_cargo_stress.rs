@@ -35,6 +35,9 @@ fn run() {
         passes = { control_flow_entanglement = {} }
         exclude = true
 
+        # 逐模块列举可降级规则：统一使用 fast 谓词与 30% 边概率并限制块数，
+        # 控制 CFE 运行时开销；未列举的辅助模块（如 `stress_cargo::check`）
+        # 与其余代码留给 other_pct 抽样覆盖。
         [[target_func.rules]]
         path = ["stress_cargo", "cfg_switch"]
         exclude = false

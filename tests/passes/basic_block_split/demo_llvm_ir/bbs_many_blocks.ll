@@ -1,4 +1,4 @@
-; 场景：内部块数安全阈值（MAX_TOTAL_BLOCKS = 512）验证样本。
+; 场景：内部块数安全阈值（skip_total_blocks = 512）验证样本。
 ; - giant：共 513 个基本块（entry + b1..b512），应整函数跳过；
 ; - normal：单个长基本块，应正常切分。
 
