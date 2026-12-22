@@ -28,6 +28,8 @@
   `symbols` / `weak-def-symbols`，跳过 `thread-local-symbols`。
 - COFF 同时收录 `_foo@12` 等 32 位修饰名，供 `alt_name()` 回退匹配。
 - 生成时按 `deny-exact.txt` / `deny-prefixes.txt` 剔除条目。
+- 每个数据源输出扫描统计（扫描 / 解析成功 / 跳过 / 解析失败 / 跳过符号）；任一文件解析失败，或跳过文件数超过阈值（64）即报错并拒绝产出白名单，避免写入残缺资产。
+- `cargo xtask symbols fetch` 在所有平台抓取成功后才落盘；`write_symbols` 通过同目录临时文件 + rename 原子替换（内容未变化时不改写），写盘失败不会丢失旧资产。
 
 ## 格式
 

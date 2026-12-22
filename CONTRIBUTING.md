@@ -29,12 +29,12 @@ LLVM 主版本通过互斥 Cargo 特性选择（必须且只能启用一个）�
 
 | 层级 | 命令 | 依赖 |
 |---|---|---|
-| L0 | `cargo fmt --all -- --check`；`cargo xtask symbols check`；`cargo test -p xtask --locked`；`cargo clippy -p xtask --all-targets --locked -- -D warnings` | stable |
+| L0 | `cargo fmt --all -- --check`；`cargo xtask symbols check`；`cargo test -p xtask --locked`；`cargo clippy -p xtask --all-targets --locked -- -D warnings`；依赖或 `deny.toml` 变更时执行 `cargo deny check` | stable |
 | L1 | `cargo check --all-targets --no-default-features --features llvm<XX> --locked`；`cargo clippy --all-targets --no-default-features --features llvm<XX> --locked -- -D warnings`；`RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --no-default-features --features llvm23 --locked` | LLVM `<XX>` |
 | L2 | `cargo test --test <pass>_<layer>_<scenario>` | 按用例层 |
 | L3 | `OLLVM_TEST_TOOLCHAIN=<钉版> cargo test --no-default-features --features llvm<XX> --locked` | 匹配工具链 + `rust-src` |
 
-- CI 在 push / PR 到 `main` 时执行 `fmt`、`symbols`、LLVM 21~23 的 `check` + `clippy`、完整测试矩阵、MSRV（`1.92.0` + `llvm23`）与 `docs`。
+- CI 在 push / PR 到 `main` 时执行 `fmt`、`symbols`、`cargo deny check`（`deny.toml`：advisories / bans / licenses / sources）、LLVM 21~23 的 `check` + `clippy`、完整测试矩阵、MSRV（`1.92.0` + `llvm23`）与 `docs`。
 - 所有 push（含 `main`）与 PR 的提交信息包含 `[TEST_PASSES pass1,pass2]` 时，`test` 矩阵只运行对应 Pass 的集成测试（目录名或短名 `rl`/`rp`/`so`/`rd`/`bbs`/`cfe`/`cff`/`ad`/`mba`/`ae`）；无标记或手动触发仍运行全量测试，定向模式不运行 `--lib` 与 `tests/toolchain_rules.rs`。本地预览：`cargo xtask ci-test-plan --message "[TEST_PASSES <pass>]"`。
 - 测试调试：`cargo test --test <name> -- --nocapture`；`OLLVM_TEST_TARGET=<triple>` 覆盖目标三元组。
 
@@ -126,7 +126,7 @@ path = "tests/passes/slice_obfuscation/test_cargo_e2e.rs"
 | IR 级 | `demo_llvm_ir/` + `test_ir_*.rs` | 验证 IR 变换形态、跳过条件、配置开关 |
 | Cargo 效果 | `demo_cargo/` + `test_cargo_e2e.rs` | 验证编译期与运行期可见效果（擦除/解密、panic 终止、导入表收敛等） |
 | 交叉编译 | `demo_cargo/` + `test_cargo_cross_{linux,macos}_x86_64-pc-windows-gnu.rs` | 验证 Linux / macOS → Windows（`x86_64-pc-windows-gnu`）交叉编译，通过 Wine 运行；部分用例另做 PE 静态断言 |
-| 语义压测 | `tests/samples/stress_cargo` + `test_cargo_stress.rs` | 验证不破坏程序语义（控制流与 PHI、并发与 TLS、原子操作、FFI、内联汇编、SIMD、unwind、正则与压缩、本地 HTTP 服务） |
+| 语义压测 | `tests/samples/stress_cargo` + `test_cargo_stress.rs` | 验证不破坏程序语义（控制流与 PHI、并发与 TLS、原子操作、FFI、C++ FFI 桥接、内联汇编、SIMD、unwind、正则与压缩、本地 HTTP 服务、内嵌字节码 VM/解释器） |
 
 - `stress_cargo` 使用 `gate` profile（`opt-level = 3` + fat LTO + 单 CGU + `panic = "unwind"`）；默认开启 `panic-probes`，剥离 panic 机制的 Pass（如 `rust_remove_panic`）压测时须通过 `--no-default-features` 关闭。
 - 共享能力统一通过 `tests/common/mod.rs` 调用（路径解析、插件构建、`run_opt`、e2e / stress 构建与运行、符号解析、工具链探测），禁止在单个测试文件中重复实现。
@@ -137,7 +137,7 @@ path = "tests/passes/slice_obfuscation/test_cargo_e2e.rs"
 
 ### 4.1 配置项
 
-- 顶层 Pass 配置结构体统一使用 `#[derive(Debug, Clone, Deserialize)]` + `#[serde(default)]`（需要严格字段校验时加 `deny_unknown_fields`），默认值写在手写 `impl Default` 中；仅含 `Option` 字段的规则覆盖配置可 `#[derive(Default)]`；列表项规则配置（如 `SliceRuleConfig` / `LeakRuleConfig`）同样应使用结构级 `#[serde(default)]` + 手写 `Default`，禁止新增 serde 字段级缺省函数。
+- 顶层 Pass 配置结构体统一使用 `#[derive(Debug, Clone, Deserialize)]` + `#[serde(default)]` + `deny_unknown_fields` 拒绝未知字段，默认值写在手写 `impl Default` 中；仅含 `Option` 字段的规则覆盖配置可 `#[derive(Default)]`；列表项规则配置（如 `SliceRuleConfig` / `LeakRuleConfig`）同样应使用结构级 `#[serde(default)]` + `deny_unknown_fields` + 手写 `Default`，禁止新增 serde 字段级缺省函数。
 - 参数校验与归一统一放在 `finalize(&mut self)`：**只 `pwarn!` 并就地修正**（截断或回退默认值），禁止 panic；当 `enabled == false` 时应提前返回。凡实现 `finalize()` 的配置模块，必须在 `OllvmConfig::load()` 的初始化链中显式调用。
 - 接入 `target_func` 规则引擎时：`exclude = true` 的排除规则优先于启用规则；未命中任何规则时返回 `Abstain`，交由 Pass 自身的 `other_pct` 概率参数决定；`scope` 支持 `any`（默认）/ `import` / `definition`；Pass 专有规则配置通过 `PassRule` 枚举包装并在 `TargetFuncConfig::finalize()` 中校验（例如 `resolve_declare.level` 有效范围 `0..=3`，越界值截断为 `3`）。
 - 概率类字段统一使用 `u8` 百分比并在 `finalize()` 中截断至 `100`；预算类字段需明确上限与作用域语义（单函数 / 单基本块 / 单控制流边）。

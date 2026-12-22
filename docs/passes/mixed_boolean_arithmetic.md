@@ -61,9 +61,9 @@ exclude = false
 - 替换后的指令保留原指令名；中间指令使用 `mba.*` 命名，便于日志与测试定位。
 - 替换生成的 `freeze`、MBA 中间指令与最终结果继承原指令的 debug location（原指令无 `!dbg` 时不设置）。
 - 候选在阶段开始时一次性收集，逐条在原指令之前构建等价表达式，随后 `RAUW` 并删除原指令；同一函数内后续候选重新读取操作数，正确处理前序替换带来的更新。
-- 若原始操作数为 `undef` 或 `poison`，替换前对 `a`、`b` 各插入一次 `freeze`（`LLVMBuildFreeze` 支持标量、固定向量与可扩展向量），整个 MBA 展开图共享冻结后的 SSA 值，避免展开表达式对 `undef` 进行多次独立求值。
+- 替换前仅跳过确定无 `undef`/`poison` 的叶子常量（`ConstantInt` / `ConstantFP` / `GlobalValue` / `ConstantPointerNull`）；其余所有操作数（运行期 SSA 值、`ConstantExpr`、派生 `undef`/`poison`、常量向量与聚合常量等，含字面 `undef`/`poison`）均对 `a`、`b` 各插入一次 `freeze`（`LLVMBuildFreeze` 支持标量、固定向量与可扩展向量），整个 MBA 展开图共享冻结后的 SSA 值，避免展开表达式对 `undef` 或其派生值进行多次独立求值。
 - 默认 `poison_refinement_enabled = true` 时，带 `nsw` / `nuw` 的 `add` / `sub` 与带 `disjoint` 的 `or` 也会参与替换；新表达式使用无 flag 的包裹算术，属于合法的 LLVM 语义精化（将可能产生的 poison 精化为确定值）。关闭该开关时这些带标志指令保持原指令与标志。
-- 纯 MBA 不引入额外全局量、噪音池或常量分裂逻辑；`ConstantInt` / 常量向量操作数直接作为 MBA 表达式的普通操作数参与替换。
+- 纯 MBA 不引入额外全局量、噪音池或常量分裂逻辑；`ConstantInt` 等无 `undef`/`poison` 的叶子常量直接作为 MBA 表达式的普通操作数参与替换，常量向量 / 聚合常量等其余操作数在 `freeze` 后参与替换。
 
 ## 跳过的形态
 
@@ -79,7 +79,7 @@ exclude = false
 
 ## 管线与保留分析
 
-在 `-C passes=mixed_boolean_arithmetic` / `-C passes=mba` 回调中挂载为 `ModulePass`，不追加额外原生清理 Pass。任意函数发生替换时返回 `PreservedAnalyses::None`，否则返回 `PreservedAnalyses::All`。
+在 `-C passes=mixed_boolean_arithmetic` / `-C passes=mba` 回调中挂载为 `ModulePass`，不追加额外原生清理 Pass。只要任一候选进入改写尝试（`touched` 标记，含最终替换数为 0、仅插入 `freeze` 或临时 MBA 指令的路径）或发生替换，就返回 `PreservedAnalyses::None`，否则返回 `PreservedAnalyses::All`。
 
 ## 日志与统计契约
 

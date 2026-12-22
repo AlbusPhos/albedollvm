@@ -1,7 +1,7 @@
 [rust_toolchain]
 toolchain = "stable"                # 必须与所启用的 llvm* 特性匹配；stub_mem_builtins 需含 rust-src 的 nightly
 target = "x86_64-unknown-linux-gnu" # 可选，目标三元组：如 x86_64-unknown-linux-gnu / aarch64-apple-darwin
-target_dir = "/tmp/albedollvm" # 必须是 POSIX、Windows 盘符或 UNC 绝对路径（别名 build_dir）
+target_dir = "/tmp/albedollvm" # 必须是当前平台支持的绝对路径（非 Windows 仅 POSIX；Windows 额外支持盘符 / UNC）；非法值回退默认临时目录（别名 build_dir）
 
 [rust_remove_panic]
 enabled = true

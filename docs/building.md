@@ -56,6 +56,7 @@ LLVM 安装前缀环境变量由启用的 Cargo 特性决定：`llvm21` / `llvm2
 
 `.github/workflows/ci.yml` 在 push / pull request 到 `main` 时执行以下验证（不含发布）：
 
+- `cargo deny check` 供应链门禁（`deny.toml`：advisories / bans / licenses / sources）；
 - `rustfmt` 格式检查与 `symbols` 资产校验；
 - LLVM 21 ~ 23 的矩阵化 `cargo check --all-targets` 与 `clippy -D warnings`（Linux 覆盖 LLVM 21/22/23；Windows 仅 LLVM 21-link；macOS 仅 LLVM 21）；
 - 平台测试矩阵：Linux 覆盖 LLVM 21/22/23，Windows 仅 LLVM 21 且只运行 `cargo test --lib`（加载型 IR / Cargo e2e 测试因双 LLVM 实例限制跳过），macOS 覆盖 LLVM 23；安装与 LLVM 主版本匹配的 Rust 工具链及 `rust-src`，Linux / macOS 另运行 Cargo 端到端测试与 Linux / macOS → Windows 交叉编译测试（Linux 任务安装 `wine` / `wine64` 与 `gcc-mingw-w64-x86-64`，macOS 任务安装 Homebrew `mingw-w64`、Rosetta 2 与 Gcenx Wine）；

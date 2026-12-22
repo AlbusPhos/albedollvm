@@ -36,7 +36,7 @@ Cargo 目标名统一为 `<pass>_<layer>_<scenario>`；场景配置就近内联�
 `tests/passes/resolve_declare/test_no_import_allow_crt.rs` 与 `test_no_import_strict_zero.rs`：
 
 - `allow_crt`：允许 Pass 触及不到的 CRT 符号，验证其余导入全部消除；
-- `strict_zero`：`-nostartfiles` + `demo_cargo_nostartfiles` 的自定义 naked `_start`，验证 `nm -D` 未定义动态符号严格为空，用于评估 shellcode / 极限受限环境。
+- `strict_zero`：`-nostartfiles` + `demo_cargo_nostartfiles` 的自定义 naked `_start`，验证未定义动态符号严格为空（由 harness 通过 `object` crate 解析导入表，不依赖外部 `nm`），用于评估 shellcode / 极限受限环境。
 
 这两个用例必须跑在纯 Rust 的最小 demo 上：压测样例链接了 C/C++ 目标文件（`zstd-sys`、cxx 桥接），其中的 libc 调用不经过 rustc，Pass 无法触及。
 

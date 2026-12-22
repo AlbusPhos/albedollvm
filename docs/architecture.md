@@ -122,160 +122,17 @@ rustc -Z llvm-plugins=... -C passes=<pass>
 │   │       ├── Cargo.toml
 │   │       └── src
 │   ├── toolchain_rules.rs            # 规则表 / rustup 解析的纯逻辑测试
-│   └── passes
-│       ├── anti_disassembly
-│       │   ├── demo_cargo            # 反反汇编模板注入语义验证
-│       │   ├── demo_llvm_ir
-│       │   ├── test_ir_disabled.rs
-│       │   ├── test_ir_inject.rs
-│       │   ├── test_ir_aarch64.rs
-│       │   ├── test_ir_extra_sites.rs
-│       │   ├── test_ir_invoke_gate.rs
-│       │   ├── test_ir_target_skip.rs
-│       │   ├── test_ir_unsupported_arch.rs
-│       │   ├── test_cargo_e2e.rs
-│       │   ├── test_cargo_cross_linux_x86_64-pc-windows-gnu.rs
-│       │   ├── test_cargo_cross_macos_x86_64-pc-windows-gnu.rs
-│       │   └── test_cargo_stress.rs
-│       ├── basic_block_split
-│       │   ├── demo_cargo            # 基本块切分效果验证
-│       │   ├── demo_llvm_ir
-│       │   ├── test_ir_disabled.rs
-│       │   ├── test_ir_split.rs
-│       │   ├── test_ir_edge_forms.rs
-│       │   ├── test_ir_target_skip.rs
-│       │   ├── test_ir_max_blocks_skip.rs
-│       │   ├── test_ir_budget_split_pct.rs
-│       │   ├── test_ir_target_func_budget_split_pct.rs
-│       │   ├── test_ir_target_func_max_blocks_skip.rs
-│       │   ├── test_cargo_e2e.rs
-│       │   ├── test_cargo_cross_linux_x86_64-pc-windows-gnu.rs
-│       │   ├── test_cargo_cross_macos_x86_64-pc-windows-gnu.rs
-│       │   └── test_cargo_stress.rs
-│       ├── control_flow_flattening
-│       │   ├── demo_cargo            # 递归/并发语义验证
-│       │   ├── demo_llvm_ir
-│       │   ├── test_ir_disabled.rs
-│       │   ├── test_ir_flatten.rs
-│       │   ├── test_ir_splitmix64.rs
-│       │   ├── test_ir_cwg.rs
-│       │   ├── test_ir_gating.rs
-│       │   ├── test_ir_unsupported.rs
-│       │   ├── test_ir_fix_stack_iters.rs
-│       │   ├── test_ir_helper_decls.rs
-│       │   ├── test_ir_helper_partial.rs
-│       │   ├── test_ir_switch_zero.rs
-│       │   ├── test_ir_post_opt.rs
-│       │   ├── test_cargo_e2e.rs
-│       │   ├── test_cargo_cross_linux_x86_64-pc-windows-gnu.rs
-│       │   ├── test_cargo_cross_macos_x86_64-pc-windows-gnu.rs
-│       │   └── test_cargo_stress.rs
-│       ├── affine_encoding
-│       │   ├── demo_cargo            # 仿射编码语义验证
-│       │   ├── demo_llvm_ir
-│       │   ├── test_ir_affine.rs
-│       │   ├── test_ir_disabled.rs
-│       │   ├── test_ir_target_skip.rs
-│       │   ├── test_ir_max_insts.rs
-│       │   ├── test_ir_flags.rs
-│       │   ├── test_ir_rewrite_budget.rs
-│       │   ├── test_ir_target_func_max_insts.rs
-│       │   ├── test_cargo_e2e.rs
-│       │   ├── test_cargo_stress.rs
-│       │   ├── test_cargo_cross_linux_x86_64-pc-windows-gnu.rs
-│       │   └── test_cargo_cross_macos_x86_64-pc-windows-gnu.rs
-│       ├── mixed_boolean_arithmetic
-│       │   ├── demo_cargo            # 纯 MBA 语义验证
-│       │   ├── demo_llvm_ir
-│       │   ├── test_ir_mba.rs
-│       │   ├── test_ir_disabled.rs
-│       │   ├── test_ir_target_skip.rs
-│       │   ├── test_ir_max_insts.rs
-│       │   ├── test_ir_max_replaced_insts.rs
-│       │   ├── test_ir_freezes_undef.rs
-│       │   ├── test_ir_flag_refinement.rs
-│       │   ├── test_ir_flag_refinement_disabled.rs
-│       │   ├── test_ir_simd.rs
-│       │   ├── test_ir_simd_disabled.rs
-│       │   ├── test_ir_simd_gated.rs
-│       │   ├── test_ir_target_func_max_insts.rs
-│       │   ├── test_ir_target_func_min_bitwidth.rs
-│       │   ├── test_cargo_e2e.rs
-│       │   ├── test_cargo_stress.rs
-│       │   ├── test_cargo_cross_linux_x86_64-pc-windows-gnu.rs
-│       │   └── test_cargo_cross_macos_x86_64-pc-windows-gnu.rs
-│       ├── remove_leak
-│       │   ├── demo_cargo            # 敏感字符串擦除效果验证
-│       │   ├── demo_llvm_ir
-│       │   ├── test_ir_scrub.rs
-│       │   ├── test_ir_disabled.rs
-│       │   ├── test_cargo_e2e.rs
-│       │   ├── test_cargo_cross_linux_x86_64-pc-windows-gnu.rs
-│       │   ├── test_cargo_cross_macos_x86_64-pc-windows-gnu.rs
-│       │   └── test_cargo_stress.rs
-│       ├── control_flow_entanglement
-│       │   ├── demo_cargo            # 边纠缠语义验证
-│       │   ├── demo_llvm_ir
-│       │   ├── test_ir_disabled.rs
-│       │   ├── test_ir_entangle.rs
-│       │   ├── test_ir_phi_target.rs
-│       │   ├── test_ir_side_effects.rs
-│       │   ├── test_ir_real_block_pct.rs
-│       │   ├── test_ir_predicates_survive_optimize.rs
-│       │   ├── test_ir_target_skip.rs
-│       │   ├── test_ir_max_blocks_skip.rs
-│       │   ├── test_ir_topology.rs
-│       │   ├── test_ir_real_target_phi.rs
-│       │   ├── test_ir_gating.rs
-│       │   ├── test_ir_cond_br_pct_independent.rs
-│       │   ├── test_ir_cond_br.rs
-│       │   ├── test_ir_switch.rs
-│       │   ├── test_ir_invoke.rs
-│       │   ├── test_ir_twin.rs
-│       │   ├── test_ir_self_loop_fake_target.rs
-│       │   ├── test_ir_landingpad_phi.rs
-│       │   ├── test_ir_invoke_result_dominance.rs
-│       │   ├── test_cargo_e2e.rs
-│       │   ├── test_cargo_stress.rs
-│       │   ├── test_cargo_cross_linux_x86_64-pc-windows-gnu.rs
-│       │   └── test_cargo_cross_macos_x86_64-pc-windows-gnu.rs
-│       ├── resolve_declare
-│       │   ├── demo_cargo            # 导入表收敛效果验证（纯 Rust + Tokio）
-│       │   ├── demo_cargo_nostartfiles # 严格零导入 _start
-│       │   ├── demo_llvm_ir
-│       │   ├── support.rs            # 零导入用例共享配置
-│       │   ├── test_ir_failure_policy.rs
-│       │   ├── test_ir_thunk_fallback.rs
-│       │   ├── test_ir_weak_constexpr.rs
-│       │   ├── test_ir_math_intrinsic.rs
-│       │   ├── test_ir_disabled.rs
-│       │   ├── test_cargo_e2e.rs
-│       │   ├── test_cargo_cross_linux_x86_64-pc-windows-gnu.rs
-│       │   ├── test_cargo_cross_macos_x86_64-pc-windows-gnu.rs
-│       │   ├── test_cargo_stress.rs
-│       │   ├── test_cargo_stub_mem_builtins.rs
-│       │   ├── test_no_import_allow_crt.rs
-│       │   └── test_no_import_strict_zero.rs
-│       ├── rust_remove_panic
-│       │   ├── demo_cargo            # panic 终止效果验证
-│       │   ├── demo_llvm_ir
-│       │   ├── test_ir_trap.rs
-│       │   ├── test_ir_exit.rs
-│       │   ├── test_ir_indirect_only.rs
-│       │   ├── test_cargo_e2e.rs
-│       │   ├── test_cargo_cross_linux_x86_64-pc-windows-gnu.rs
-│       │   ├── test_cargo_cross_macos_x86_64-pc-windows-gnu.rs
-│       │   └── test_cargo_stress.rs
-│       └── slice_obfuscation
-│           ├── demo_cargo            # 运行期解密效果验证
-│           ├── demo_llvm_ir
-│           ├── test_ir_rules_phi.rs
-│           ├── test_ir_full_sampling.rs
-│           ├── test_ir_disabled.rs
-│           ├── test_cargo_e2e.rs
-│           ├── test_cargo_cross_linux_x86_64-pc-windows-gnu.rs
-│           ├── test_cargo_cross_macos_x86_64-pc-windows-gnu.rs
-│           └── test_cargo_stress.rs
+│   └── passes                        # 各 Pass 独立测试目录：demo_llvm_ir / demo_cargo 夹具与 IR / Cargo e2e / stress / 交叉编译用例
+│       ├── affine_encoding           # 仿射编码：IR 形态 / 标志 / 预算、Cargo e2e、压测、交叉编译
+│       ├── anti_disassembly          # 反反汇编模板注入：IR 门控 / 多架构、Cargo e2e、压测、交叉编译
+│       ├── basic_block_split         # 基本块切分：IR 切分 / 预算 / 跳过门控、Cargo e2e、压测、交叉编译
+│       ├── control_flow_entanglement # 边纠缠：IR 守卫 / 真实块 / 双胞胎 / EH 门控、Cargo e2e、压测、交叉编译
+│       ├── control_flow_flattening   # 平坦化：IR 状态机 / PRNG helper / 门控、Cargo e2e、压测、交叉编译
+│       ├── mixed_boolean_arithmetic  # 纯 MBA：IR 标量 / 向量 / 标志 / freeze / 预算、Cargo e2e、压测、交叉编译
+│       ├── remove_leak               # 字符串擦除：IR 规则 / 非 i8 / NUL / 长度语义、Cargo e2e、压测、交叉编译
+│       ├── resolve_declare           # 零导入：IR 解析桩 / 失败策略 / 数学内建、Cargo e2e、零导入（allow_crt / strict_zero）、stub_mem_builtins、压测、交叉编译、support.rs
+│       ├── rust_remove_panic         # panic 移除：IR trap / exit / 调用约定 / 仅间接引用、Cargo e2e、压测、交叉编译
+│       └── slice_obfuscation         # 常量数组混淆：IR 规则 / PHI / i128 / ConstantExpr / 栈安全、Cargo e2e、压测、交叉编译
 └── xtask
     ├── Cargo.toml
     └── src

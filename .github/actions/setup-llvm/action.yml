@@ -39,8 +39,8 @@ runs:
         echo "LLVM_CONFIG_PATH=$prefix/bin/llvm-config" >> "$GITHUB_ENV"
         echo "LLVM_SYS_${{ inputs.llvm_env }}_PREFIX=$prefix" >> "$GITHUB_ENV"
         echo "$prefix/bin" >> "$GITHUB_PATH"
-        # 不要把 LLVM 21 塞进 DYLD_LIBRARY_PATH：stable rustc 自带 LLVM 23，
-        # 会被 21 的 libLLVM.dylib 覆盖。插件通过 build.rs 写入 rpath。
+        # 不要把矩阵安装的 LLVM 塞进 DYLD_LIBRARY_PATH：宿主 rustc 自带固定主版本
+        # LLVM，会被所装版本的 libLLVM.dylib 覆盖。插件通过 build.rs 写入 rpath。
         mkdir -p "$RUNNER_TEMP/llvm-bin"
         ln -sf "$prefix/bin/opt" "$RUNNER_TEMP/llvm-bin/opt-${{ inputs.llvm }}"
         echo "$RUNNER_TEMP/llvm-bin" >> "$GITHUB_PATH"
@@ -136,18 +136,15 @@ runs:
         "$root\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
         Copy-Item $opt (Join-Path $root "bin\opt-${{ inputs.llvm }}.exe") -Force
 
-        # llvm-pass 0.4 起 MSVC 目标经 builder.include() 输出 /I，
-        # 不再需要 INCLUDE 注入或编译器包装器；仅校验头文件目录存在。
+        # MSVC 目标由 llvm-pass 0.4 的 builder.include() 输出 /I，仅校验 include 目录存在。
         $includeDir = Join-Path $root "include"
         if (!(Test-Path $includeDir)) {
           throw "LLVM include directory not found at $includeDir"
         }
 
-
-        # llvm-pass 0.4 的 llvm21-link 模式经 llvm-sys 自行链接 LLVM 组件库，
-        # 不再需要 RUSTFLAGS 静态列表与 target-all 空桩。仅处理 --system-libs
-        # 里的 libxml2s：优先 vcpkg 的真实库，否则生成空存根 .lib 满足链接器
-        # 输入存在性（XMLPrinter 组件不会被拉入）。
+        # llvm*-link 由 llvm-sys 链接 LLVM 组件库，处理 --system-libs 里的 libxml2s：
+        # 优先 vcpkg 的真实库，否则生成空存根 .lib 满足链接器输入存在性
+        # （XMLPrinter 组件不会被拉入）。
         $vcpkgLibxml = "C:\vcpkg\installed\x64-windows\lib\libxml2s.lib"
         if (Test-Path $vcpkgLibxml) {
           "RUSTFLAGS=-L native=C:\vcpkg\installed\x64-windows\lib" | Out-File -FilePath $env:GITHUB_ENV -Append
@@ -171,7 +168,7 @@ runs:
         # 官方归档的静态库是 /MT 构建的，而 llvm-config --cxxflags 带 -MD；
         # 用 CXXFLAGS/CFLAGS（cc 追加在最后，/MT 覆盖 -MD）以及 target 专属
         # 变量（llvm-sys 会在进程内覆盖通用 CFLAGS，专属变量优先级更高）
-        # 双重确保 shim/bridge/wrapper 对象都按 /MT 编译。
+        # 双重确保构建期编译的 C/C++ 对象都按 /MT 编译。
         "CFLAGS=/MT" | Out-File -FilePath $env:GITHUB_ENV -Append
         "CXXFLAGS=/MT" | Out-File -FilePath $env:GITHUB_ENV -Append
         "CFLAGS_x86_64_pc_windows_msvc=/MT" | Out-File -FilePath $env:GITHUB_ENV -Append

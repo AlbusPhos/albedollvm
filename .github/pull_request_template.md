@@ -12,12 +12,13 @@ PR 自检清单。勾选即可，未覆盖项请写明原因。
 <!-- 勾选实际执行过的层级，并保留执行过的命令 -->
 
 - [ ] `cargo fmt --all -- --check`
+- [ ] `cargo deny check`（依赖或 `deny.toml` 变更时）
 - [ ] `cargo xtask symbols check`（涉及 `assets/symbols/` 时）
 - [ ] `cargo check --all-targets --no-default-features --features llvm<XX> --locked`
-- [ ] `cargo clippy --all-targets --no-default-features --features llvm<XX> -- -D warnings`
+- [ ] `cargo clippy --all-targets --no-default-features --features llvm<XX> --locked -- -D warnings`
 - [ ] `cargo test --test <pass>_<layer>_<scenario>`（列出跑过的目标）
 - [ ] 全量 `cargo test`（LLVM 版本 / 工具链：______）
-- [ ] `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps`（改动公开文档注释时）
+- [ ] `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --no-default-features --features llvm23 --locked`（改动公开文档注释时）
 
 ## 测试覆盖
 
