@@ -48,12 +48,14 @@ talc_heap_size = 4194304            # 4096..=1 GiB，别名 heap_size
 | 字段 | 默认值 | 说明 |
 |---|---|---|
 | `toolchain` | `"stable"` | 合法形式：`stable`、`beta`、`nightly`（三者均可带 `-YYYY-MM-DD` 日期后缀）或版本号 `X.Y[.Z]`；可带前导 `+`；无效值告警并回退 `stable` |
-| `target` | 无 | 可选目标三元组（2~4 段）；空值视为未设置 |
+| `target` | 无 | 可选目标三元组（2~4 段）；空值视为未设置；交叉编译时必须与 Cargo `--target` 一致 |
 | `target_dir` | 临时目录下 `albedollvm/target_YYYY_MM_DD` | 必须是当前宿主平台支持的绝对路径（非 Windows 宿主仅接受 POSIX 绝对路径；Windows 宿主额外接受盘符与 UNC 路径），不能包含 `.` / `..` 段；非 Windows 宿主上的 Windows 盘符 / UNC 路径会被拒绝并回退默认目录；别名 `build_dir` |
 | `allocator` | `"talc"` | `"talc"` / `"libc"` / `"std"`；用于运行期桩生成的临时工程（`talc` / `libc` 为 no_std 工程） |
 | `talc_heap_size` | `4194304`（4 MiB） | `talc` 静态堆大小，合法范围 `4096` ~ `1073741824` 字节；别名 `heap_size` |
 
 `target_dir` 下的 `target_cache` 会被复用于 rs2ir 生成的临时工程；分配器变化会切换 `Cargo.lock` 缓存标签（`Cargo.lock.<allocator>.cache`），`mem_builtins` 缓存按工具链 + 目标隔离，其余临时工程共享同一 target 缓存目录（由 Cargo 自身指纹处理工具链变化）。默认临时目录的回退值同样通过 `is_valid_target_dir` 校验，避免产生相对路径或含非法字符的目录。
+
+交叉编译到 Windows 时：`target` 必须显式写为目标三元组（如 `x86_64-pc-windows-gnu`）并与 `cargo --target` 一致；`toolchain` 的 LLVM 主版本必须与插件特性一致；在 Unix / WSL 上 `target_dir` 必须是 POSIX 绝对路径，不能使用 Windows 盘符或 UNC 路径。完整步骤见 [Windows 交叉编译指南](cross-compile-windows.md)。
 
 ### `[[target_func.rules]]`
 

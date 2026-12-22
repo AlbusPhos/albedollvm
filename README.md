@@ -77,12 +77,17 @@ OLLVM_CONFIG=/path/to/ollvm.toml \
 
 配置查找顺序为 `OLLVM_CONFIG` → 当前目录 `ollvm.toml` → 内置默认值。完整字段说明见 [配置参考](docs/configuration.md) 与 [`ollvm.toml`](ollvm.toml)。
 
+### 交叉编译到 Windows
+
+支持从 Linux、macOS 或 WSL2 交叉编译到 `x86_64-pc-windows-gnu`。原生 Windows 宿主不能可靠加载插件；WSL2 属于 Linux 宿主环境。完整步骤、配置与已知限制见 [Windows 交叉编译指南](docs/cross-compile-windows.md)。
+
 ## 文档
 
 - [路线图](docs/roadmap.md)
 - [各 Pass 行为与配置](docs/passes/README.md)
 - [配置参考](docs/configuration.md)
 - [构建与 LLVM 版本](docs/building.md)
+- [Windows 交叉编译（Linux / macOS / WSL2）](docs/cross-compile-windows.md)
 - [零导入构建（Linux PoC）](docs/zero-import.md)
 - [测试体系](docs/testing.md)
 - [项目结构](docs/architecture.md)

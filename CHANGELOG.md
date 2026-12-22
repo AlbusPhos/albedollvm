@@ -20,6 +20,7 @@
 
 ### Added
 
+- 新增 [Windows 交叉编译指南](docs/cross-compile-windows.md)：说明从 Linux / macOS / WSL2 交叉编译到 `x86_64-pc-windows-gnu` 的插件构建、配置、运行方式与已知限制，并同步 README、构建、配置、测试与零导入文档中的平台说明。
 - CI 增加 `cargo deny check` 供应链门禁（advisories / bans / licenses / sources）。
 - `cargo xtask ci-test-plan` 在无 `[TEST_PASSES]` 的全量计划路径动态校验 `tests/passes/*` 与 `Cargo.toml` 测试注册的一致性。
 

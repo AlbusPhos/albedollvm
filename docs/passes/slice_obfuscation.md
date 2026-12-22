@@ -61,5 +61,5 @@ level = 2
 - 栈模式改写后会在每个非 GEP 用户指令后以及父函数的每个 `ret` 前插入 volatile `llvm.memset` 清零栈缓冲区，覆盖经 GEP 派生读取等延迟到函数返回前才回收的路径，避免明文长期留在栈上。
 - 经 `ConstantExpr` 间接引用的常量在改写时会以运行期解密结果为叶子物化为普通指令（`getelementptr` / `ptrtoint` 等，含 PHI 入边）；因存在非直接指令引用，这类常量固定使用 Lazy 模式。
 - Lazy 模式的堆缓冲区仅保证元素自然对齐；沿 GEP / PHI / select 等指针派生链可达的 Load/Store 对齐会被降级到自然对齐，调用参数（调用点与被调函数）上高于自然对齐的 `align` 属性会被移除。
-- 链接 rs2ir 生成模块前会校验其 target triple / DataLayout 与宿主模块一致；不一致（例如交叉编译未配置 `[rust_toolchain] target`）时记录错误并跳过链接，不修改宿主模块。改写指令引用后，若内部/私有全局常量已无任何引用则删除明文符号，外部可见符号保留声明以保证链接合法。
+- 链接 rs2ir 生成模块前会校验其 target triple / DataLayout 与宿主模块一致；不一致（例如交叉编译未配置 `[rust_toolchain] target`）时记录错误并跳过链接，不修改宿主模块。改写指令引用后，若内部/私有全局常量已无任何引用则删除明文符号，外部可见符号保留声明以保证链接合法。交叉编译配置见 [Windows 交叉编译指南](../cross-compile-windows.md)。
 - 插件生成运行期解密代码依赖 `src/utils/ir_utils/stubs/`、`src/utils/ir_utils/rs2ir/` 与 `[rust_toolchain]` 配置，需要匹配的 Rust 工具链；触发 `-Z build-std` 回退时还需 `rust-src`。

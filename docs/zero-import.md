@@ -2,6 +2,8 @@
 
 `resolve_declare` 只能改写 Rust CGU 的 LLVM IR，因此实现零导入（未定义动态符号严格为空）还需要构建期配合：
 
+> 本文描述 Linux ELF 上的严格零导入 PoC。交叉编译到 Windows GNU 目标时 `stub_mem_builtins` 不启用，PE 导入收敛不等同于严格零导入；Windows 交叉编译步骤见 [Windows 交叉编译指南](cross-compile-windows.md)。
+
 ## 1. `mem*` libcall 本地化
 
 LLVM 后端会把 `llvm.memcpy` / `llvm.memset` / `llvm.memmove` 和 `core` 的 `bcmp` / `strlen` 展开成 libc 调用。有两种处理方式：

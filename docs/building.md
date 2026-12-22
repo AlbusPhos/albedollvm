@@ -11,6 +11,9 @@ Albedollvm 通过 Cargo 特性选择 LLVM 主版本，支持 LLVM 21 ~ 23，默�
 | `llvm23`（默认） | 23 | `LLVM_SYS_231_PREFIX` | `nightly-2026-12-05` | macOS 全量测试使用此版本 |
 
 - 每次构建**必须且只能启用一个** `llvm*` 特性；同时启用多个或全部不启用都会在编译期得到明确错误。
+- `llvm21` / `llvm22` / `llvm23` 是宿主模式：插件不链接 LLVM，由加载它的 `rustc` / `opt` 提供符号，适用于 Linux、macOS、WSL2 等 Unix 系宿主。
+- `llvm21-link` / `llvm22-link` / `llvm23-link` 是链接模式：把 LLVM 静态链接进插件，主要用于 Windows 原生构建检查；它不是 Linux / macOS / WSL2 的插件构建选项。
+- 交叉编译用户工程到 Windows 的步骤与限制见 [Windows 交叉编译指南](cross-compile-windows.md)。
 - `inkwell` 及与版本匹配的 `llvm-sys` 互操作层始终启用。
 - 当前绑定的 LLVM 主版本可通过 `llvm_pass::LLVM_VERSION_MAJOR` 获取。
 - 插件、宿主 `opt` / `rustc` 与 `[rust_toolchain] toolchain` 三者的 LLVM 主版本必须一致（该约束实际用于启用 rs2ir 的 Pass 及其运行期桩）。
@@ -33,7 +36,7 @@ LLVM_SYS_221_PREFIX=/opt/llvm-22 \
 
 - `llvm-config-{version}` 不存在时可通过 `LLVM_CONFIG_PATH` 显式指定；
 - `LLVM_SYS_*_PREFIX` 映射为 `211` / `221` / `231`；
-- Windows 使用 `llvm21-link` 等 `llvm*-link` 特性，将 LLVM 静态链接进插件（Windows 无未解析符号机制）；原生 Windows 任务仅运行 `cargo test --lib`，加载型测试由 Linux / macOS 交叉测试覆盖。
+- Windows 使用 `llvm21-link` 等 `llvm*-link` 特性，将 LLVM 静态链接进插件（Windows 无未解析符号机制）；原生 Windows 任务仅运行 `cargo test --lib`，加载型测试由 Linux / macOS 交叉测试与 WSL2 任务覆盖。用户工程从 Linux / macOS / WSL2 交叉编译到 Windows 见 [交叉编译指南](cross-compile-windows.md)。
 
 ## rs2ir 构建与缓存
 
@@ -63,4 +66,4 @@ LLVM 安装前缀环境变量由启用的 Cargo 特性决定：`llvm21` / `llvm2
 - 所有 push（含 `main`）与 PR 的提交信息包含 `[TEST_PASSES pass1,pass2]` 时，各平台仅运行对应 Pass 的集成测试（定向模式不运行 `--lib` 与 `tests/toolchain_rules.rs`）；无标记或手动触发执行全量测试；
 - MSRV `1.92` + LLVM 23 的 `cargo check`，以及 LLVM 23 下的 `cargo doc -D warnings`。
 
-本地分级验证命令、工具链探测规则与测试体系见 [CONTRIBUTING.md](../CONTRIBUTING.md) 与 [testing.md](testing.md)。
+本地分级验证命令、工具链探测规则与测试体系见 [CONTRIBUTING.md](../CONTRIBUTING.md) 与 [testing.md](testing.md)；用户工程的 Windows 交叉编译见 [cross-compile-windows.md](cross-compile-windows.md)。

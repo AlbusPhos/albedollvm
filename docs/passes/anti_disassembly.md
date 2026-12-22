@@ -96,7 +96,8 @@ asm_garbage = 16
 - 跳过以 `catchswitch` / `cleanupret` / `catchret` / `resume` / `indirectbr` / `callbr` 终结的块；
 - 每个注入点对应一次独立的 `anti_disassembly!` 宏展开模板，避免所有位置复用同一份随机汇编；模板编译按目标三元组传入 `arch = "x86" | "x86_64" | "aarch64"`，`arm64-*` 三元组归一为 `aarch64`；
 - 注入前校验模块目标架构与 rs2ir 实际编译目标（`OLLVM_TEST_TARGET` 优先于 `[rust_toolchain].target`，缺省为宿主）一致，且生成的模板 IR 必须包含内联汇编；不一致或模板为空时报错并跳过注入，不修改 IR；
-- 模板函数链接后设为 `internal`，清除 `noinline` 并显式设置 `alwaysinline` 与 `nounwind`，同时移除临时函数自带的 `target-cpu` / `target-features` / `tune-cpu` 字符串属性，避免与宿主函数的属性不兼容导致 `AlwaysInliner` 拒绝内联。
+- 模板函数链接后设为 `internal`，清除 `noinline` 并显式设置 `alwaysinline` 与 `nounwind`，同时移除临时函数自带的 `target-cpu` / `target-features` / `tune-cpu` 字符串属性，避免与宿主函数的属性不兼容导致 `AlwaysInliner` 拒绝内联；
+- 当前验证范围为 x86 / x86_64 / AArch64；Windows GNU x86_64 交叉编译可用，Windows MSVC 与 Windows ARM64 未验证。交叉编译步骤见 [Windows 交叉编译指南](../cross-compile-windows.md)。
 
 ## 原生管线
 
