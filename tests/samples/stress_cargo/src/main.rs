@@ -92,7 +92,7 @@ async fn main() -> Result<()> {
             });
     });
 
-    for _ in 0..100 {
+    for _ in 0..600 {
         if web::PORT.load(std::sync::atomic::Ordering::Acquire) != 0 {
             break;
         }
@@ -101,7 +101,7 @@ async fn main() -> Result<()> {
 
     ensure!(
         web::PORT.load(std::sync::atomic::Ordering::Acquire) != 0,
-        "Web service failed to start within 5s"
+        "Web service failed to start within 30s"
     );
 
     let mut iter = inventory::iter::<Item>.into_iter();

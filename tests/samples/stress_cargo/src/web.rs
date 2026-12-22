@@ -52,7 +52,7 @@ pub async fn service() {
         .route("/redirect", get(|| async { Redirect::temporary("/hello") }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap().port();
-    PORT.store(addr, Ordering::Relaxed);
+    PORT.store(addr, Ordering::Release);
     axum::serve(listener, app).await.unwrap();
 }
 
