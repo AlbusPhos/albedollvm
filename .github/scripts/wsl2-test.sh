@@ -25,5 +25,25 @@ mkdir -p "$work_dir"
 tar -C "$repo_src" --exclude=target --exclude=.git -cf - . | tar -C "$work_dir" -xf -
 cd "$work_dir"
 
-# 参数为 cargo test 的目标选择（例如 --test <name>）。
+# 参数为空时自动发现全部 WSL2 交叉测试目标，避免在 workflow 中重复维护列表；
+# 也可显式传入 --test <name> 只跑子集。
+if [ "$#" -eq 0 ]; then
+  mapfile -t wsl2_tests < <(
+    cargo metadata --no-deps --format-version 1 --locked |
+      python3 -c '
+import json
+import sys
+
+metadata = json.load(sys.stdin)
+for package in metadata["packages"]:
+    for target in package["targets"]:
+        if "test" in target["kind"] and "_cargo_cross_windows_wsl2_" in target["name"]:
+            print(target["name"])
+'
+  )
+  for test_name in "${wsl2_tests[@]}"; do
+    set -- "$@" --test "$test_name"
+  done
+fi
+
 cargo test --no-default-features --features llvm21 --locked "$@"

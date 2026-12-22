@@ -13,6 +13,7 @@ apt-get install -y --no-install-recommends \
   build-essential \
   ca-certificates \
   curl \
+  python3 \
   wget \
   gnupg \
   lsb-release \

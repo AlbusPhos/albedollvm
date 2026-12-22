@@ -101,6 +101,10 @@ name = "remove_leak_cargo_cross_macos_x86_64_pc_windows_gnu"
 path = "tests/passes/remove_leak/test_cargo_cross_macos_x86_64-pc-windows-gnu.rs"
 
 [[test]]
+name = "remove_leak_cargo_cross_windows_wsl2_x86_64_pc_windows_gnu_stress"
+path = "tests/passes/remove_leak/test_cargo_cross_windows_wsl2_x86_64-pc-windows-gnu_stress.rs"
+
+[[test]]
 name = "remove_leak_cargo_cross_windows_wsl2_x86_64_pc_windows_gnu_e2e"
 path = "tests/passes/remove_leak/test_cargo_cross_windows_wsl2_x86_64-pc-windows-gnu_e2e.rs"
 
@@ -151,6 +155,14 @@ name = "resolve_declare_cargo_cross_macos_x86_64_pc_windows_gnu"
 path = "tests/passes/resolve_declare/test_cargo_cross_macos_x86_64-pc-windows-gnu.rs"
 
 [[test]]
+name = "resolve_declare_cargo_cross_windows_wsl2_x86_64_pc_windows_gnu_e2e"
+path = "tests/passes/resolve_declare/test_cargo_cross_windows_wsl2_x86_64-pc-windows-gnu_e2e.rs"
+
+[[test]]
+name = "resolve_declare_cargo_cross_windows_wsl2_x86_64_pc_windows_gnu_stress"
+path = "tests/passes/resolve_declare/test_cargo_cross_windows_wsl2_x86_64-pc-windows-gnu_stress.rs"
+
+[[test]]
 name = "resolve_declare_no_import_allow_crt"
 path = "tests/passes/resolve_declare/test_no_import_allow_crt.rs"
 
@@ -191,6 +203,14 @@ path = "tests/passes/rust_remove_panic/test_cargo_cross_linux_x86_64-pc-windows-
 [[test]]
 name = "rust_remove_panic_cargo_cross_macos_x86_64_pc_windows_gnu"
 path = "tests/passes/rust_remove_panic/test_cargo_cross_macos_x86_64-pc-windows-gnu.rs"
+
+[[test]]
+name = "rust_remove_panic_cargo_cross_windows_wsl2_x86_64_pc_windows_gnu_e2e"
+path = "tests/passes/rust_remove_panic/test_cargo_cross_windows_wsl2_x86_64-pc-windows-gnu_e2e.rs"
+
+[[test]]
+name = "rust_remove_panic_cargo_cross_windows_wsl2_x86_64_pc_windows_gnu_stress"
+path = "tests/passes/rust_remove_panic/test_cargo_cross_windows_wsl2_x86_64-pc-windows-gnu_stress.rs"
 
 # ---- slice_obfuscation ----
 
@@ -246,6 +266,14 @@ path = "tests/passes/slice_obfuscation/test_cargo_cross_linux_x86_64-pc-windows-
 name = "slice_obfuscation_cargo_cross_macos_x86_64_pc_windows_gnu"
 path = "tests/passes/slice_obfuscation/test_cargo_cross_macos_x86_64-pc-windows-gnu.rs"
 
+[[test]]
+name = "slice_obfuscation_cargo_cross_windows_wsl2_x86_64_pc_windows_gnu_e2e"
+path = "tests/passes/slice_obfuscation/test_cargo_cross_windows_wsl2_x86_64-pc-windows-gnu_e2e.rs"
+
+[[test]]
+name = "slice_obfuscation_cargo_cross_windows_wsl2_x86_64_pc_windows_gnu_stress"
+path = "tests/passes/slice_obfuscation/test_cargo_cross_windows_wsl2_x86_64-pc-windows-gnu_stress.rs"
+
 # ---- basic_block_split ----
 
 [[test]]
@@ -299,6 +327,14 @@ path = "tests/passes/basic_block_split/test_cargo_cross_linux_x86_64-pc-windows-
 [[test]]
 name = "basic_block_split_cargo_cross_macos_x86_64_pc_windows_gnu"
 path = "tests/passes/basic_block_split/test_cargo_cross_macos_x86_64-pc-windows-gnu.rs"
+
+[[test]]
+name = "basic_block_split_cargo_cross_windows_wsl2_x86_64_pc_windows_gnu_e2e"
+path = "tests/passes/basic_block_split/test_cargo_cross_windows_wsl2_x86_64-pc-windows-gnu_e2e.rs"
+
+[[test]]
+name = "basic_block_split_cargo_cross_windows_wsl2_x86_64_pc_windows_gnu_stress"
+path = "tests/passes/basic_block_split/test_cargo_cross_windows_wsl2_x86_64-pc-windows-gnu_stress.rs"
 
 # ---- control_flow_entanglement ----
 
@@ -414,6 +450,14 @@ path = "tests/passes/control_flow_entanglement/test_cargo_cross_linux_x86_64-pc-
 name = "control_flow_entanglement_cargo_cross_macos_x86_64_pc_windows_gnu"
 path = "tests/passes/control_flow_entanglement/test_cargo_cross_macos_x86_64-pc-windows-gnu.rs"
 
+[[test]]
+name = "control_flow_entanglement_cargo_cross_windows_wsl2_x86_64_pc_windows_gnu_e2e"
+path = "tests/passes/control_flow_entanglement/test_cargo_cross_windows_wsl2_x86_64-pc-windows-gnu_e2e.rs"
+
+[[test]]
+name = "control_flow_entanglement_cargo_cross_windows_wsl2_x86_64_pc_windows_gnu_stress"
+path = "tests/passes/control_flow_entanglement/test_cargo_cross_windows_wsl2_x86_64-pc-windows-gnu_stress.rs"
+
 # ---- anti_disassembly ----
 [[test]]
 name = "anti_disassembly_ir_non_utf8_name"
@@ -470,6 +514,14 @@ path = "tests/passes/anti_disassembly/test_cargo_cross_linux_x86_64-pc-windows-g
 [[test]]
 name = "anti_disassembly_cargo_cross_macos_x86_64_pc_windows_gnu"
 path = "tests/passes/anti_disassembly/test_cargo_cross_macos_x86_64-pc-windows-gnu.rs"
+
+[[test]]
+name = "anti_disassembly_cargo_cross_windows_wsl2_x86_64_pc_windows_gnu_e2e"
+path = "tests/passes/anti_disassembly/test_cargo_cross_windows_wsl2_x86_64-pc-windows-gnu_e2e.rs"
+
+[[test]]
+name = "anti_disassembly_cargo_cross_windows_wsl2_x86_64_pc_windows_gnu_stress"
+path = "tests/passes/anti_disassembly/test_cargo_cross_windows_wsl2_x86_64-pc-windows-gnu_stress.rs"
 
 # ---- control_flow_flattening ----
 
@@ -545,6 +597,14 @@ path = "tests/passes/control_flow_flattening/test_cargo_cross_linux_x86_64-pc-wi
 name = "control_flow_flattening_cargo_cross_macos_x86_64_pc_windows_gnu"
 path = "tests/passes/control_flow_flattening/test_cargo_cross_macos_x86_64-pc-windows-gnu.rs"
 
+[[test]]
+name = "control_flow_flattening_cargo_cross_windows_wsl2_x86_64_pc_windows_gnu_e2e"
+path = "tests/passes/control_flow_flattening/test_cargo_cross_windows_wsl2_x86_64-pc-windows-gnu_e2e.rs"
+
+[[test]]
+name = "control_flow_flattening_cargo_cross_windows_wsl2_x86_64_pc_windows_gnu_stress"
+path = "tests/passes/control_flow_flattening/test_cargo_cross_windows_wsl2_x86_64-pc-windows-gnu_stress.rs"
+
 # ---- affine_encoding ----
 [[test]]
 name = "affine_encoding_ir_shl_large_shift"
@@ -597,6 +657,14 @@ path = "tests/passes/affine_encoding/test_cargo_cross_linux_x86_64-pc-windows-gn
 [[test]]
 name = "affine_encoding_cargo_cross_macos_x86_64_pc_windows_gnu"
 path = "tests/passes/affine_encoding/test_cargo_cross_macos_x86_64-pc-windows-gnu.rs"
+
+[[test]]
+name = "affine_encoding_cargo_cross_windows_wsl2_x86_64_pc_windows_gnu_e2e"
+path = "tests/passes/affine_encoding/test_cargo_cross_windows_wsl2_x86_64-pc-windows-gnu_e2e.rs"
+
+[[test]]
+name = "affine_encoding_cargo_cross_windows_wsl2_x86_64_pc_windows_gnu_stress"
+path = "tests/passes/affine_encoding/test_cargo_cross_windows_wsl2_x86_64-pc-windows-gnu_stress.rs"
 
 # ---- mixed_boolean_arithmetic ----
 
@@ -671,6 +739,14 @@ path = "tests/passes/mixed_boolean_arithmetic/test_cargo_cross_linux_x86_64-pc-w
 [[test]]
 name = "mixed_boolean_arithmetic_cargo_cross_macos_x86_64_pc_windows_gnu"
 path = "tests/passes/mixed_boolean_arithmetic/test_cargo_cross_macos_x86_64-pc-windows-gnu.rs"
+
+[[test]]
+name = "mixed_boolean_arithmetic_cargo_cross_windows_wsl2_x86_64_pc_windows_gnu_e2e"
+path = "tests/passes/mixed_boolean_arithmetic/test_cargo_cross_windows_wsl2_x86_64-pc-windows-gnu_e2e.rs"
+
+[[test]]
+name = "mixed_boolean_arithmetic_cargo_cross_windows_wsl2_x86_64_pc_windows_gnu_stress"
+path = "tests/passes/mixed_boolean_arithmetic/test_cargo_cross_windows_wsl2_x86_64-pc-windows-gnu_stress.rs"
 
 # ---- test harness ----
 

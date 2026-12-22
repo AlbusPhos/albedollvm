@@ -10,7 +10,7 @@ jobs:
   wsl2-test:
     name: WSL2 test windows-2025
     runs-on: windows-2025
-    timeout-minutes: 120
+    timeout-minutes: 240
     steps:
       - uses: actions/checkout@v7
 
@@ -76,5 +76,4 @@ jobs:
           New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
           $wslStageDir = "/mnt/" + $stageDir.Substring(0, 1).ToLower() + ($stageDir.Substring(2) -replace '\\', '/')
           wsl -d $distro -u root -- bash "$wslWorkspace/.github/scripts/wsl2-test.sh" `
-            "$wslWorkspace" "$wslStageDir" `
-            --test remove_leak_cargo_cross_windows_wsl2_x86_64_pc_windows_gnu_e2e
+            "$wslWorkspace" "$wslStageDir"
