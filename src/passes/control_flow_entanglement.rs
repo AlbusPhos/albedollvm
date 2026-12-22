@@ -9,9 +9,10 @@
 // src/passes/control_flow_entanglement.rs
 
 //! 控制流纠缠：将函数内的无条件 `br`、条件分支、`switch` 目标与 `invoke`
-//! 正常后继改写为不透明谓词守卫的边，假边指向同函数真实块或克隆假块子图。
-//! 谓词桩与假块基础设施位于 [`crate::utils::ir_utils::entangle`]；与
-//! `basic_block_split` 组合时按 `-C passes=bbs,cfe` 顺序运行。
+//! 正常后继改写为不透明谓词守卫的边，假边指向同函数真实块或克隆假块子图；
+//! 无条件边命中 `twin_pct` 时改写为运行期可变、两侧均通向真实后继的语义
+//! 双胞胎分支（无需谓词桩）。基础设施位于 [`crate::utils::ir_utils::entangle`]；
+//! 与 `basic_block_split` 组合时按 `-C passes=bbs,cfe` 顺序运行。
 
 use std::cell::Cell;
 
@@ -225,7 +226,8 @@ fn collect_sites<'ctx>(
             let Some(succ) = term.get_successor(0) else {
                 continue;
             };
-            // 自环边在双胞胎改写中会被直接拒绝，不纳入候选，避免统计与实际改写不一致。
+            // 自环无条件边不纳入 twin / 普通守卫候选（双胞胎会退化为自循环分支），
+            // 避免统计与实际改写不一致。
             if succ.as_mut_ptr() == bb.as_mut_ptr() || !target_eligible_for_trampoline(succ) {
                 continue;
             }
@@ -613,7 +615,7 @@ impl ModulePass for ControlFlowEntanglementPass {
             }
         }
 
-        // 已链接谓词桩并可能改写函数，不能声明 All。
+        // 已改写函数或已链接谓词桩，不能声明 All（纯 twin 无需谓词桩）。
         PreservedAnalyses::None
     }
 }

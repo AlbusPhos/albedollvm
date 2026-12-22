@@ -148,7 +148,8 @@ impl<'ctx> Terminator<'ctx> {
             }
             call
         } else {
-            // SAFETY: 显式指定函数类型以兼容签名不一致的已有声明与 CallBr。
+            // SAFETY: `original` 是当前块内存活的调用类指令，`self.callee_fn` /
+            // `self.callee_ty` 与模块同属当前 LLVMContext。
             unsafe { self.build_call_with_explicit_type(original) }
         }
     }

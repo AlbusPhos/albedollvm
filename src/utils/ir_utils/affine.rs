@@ -68,7 +68,7 @@ pub(crate) struct AffineKey {
 }
 
 impl AffineKey {
-    /// 由显式参数构造密钥；测试与常量折叠使用。
+    /// 显式参数构造密钥；测试与固定密钥场景使用。
     pub(crate) fn new(a: u64, b: u64, width: u32) -> Self {
         let mask = width_mask(width);
         let a = a & mask;

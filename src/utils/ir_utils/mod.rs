@@ -8,8 +8,9 @@
 
 // src/utils/ir_utils/mod.rs
 
-//! LLVM IR 基础设施：`link`（模块链接与 GUID）、`rewrite`（IR 改写原语）、
-//! `rs2ir`（Rust → LLVM IR 编译）、`stubs`（Pass 专用运行期桩源码生成）。
+//! LLVM IR 基础设施：`affine`（仿射编码原语）、`cfg`（函数 / 基本块门控）、
+//! `entangle`（受守卫边与假块基础设施）、`link`（模块链接与 GUID）、`llvm_raw`（raw LLVM 封装）、
+//! `rewrite`（IR 改写原语）、`rs2ir`（Rust → LLVM IR 编译）、`stubs`（Pass 专用运行期桩源码生成）。
 //! 子模块私有，跨 Pass API 从本模块根导出。
 
 mod affine;

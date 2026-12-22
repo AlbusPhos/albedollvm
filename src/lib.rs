@@ -30,7 +30,6 @@ export_llvm_plugin! {
             }
             "rust_remove_panic" | "rp" => {
                 mpm.add_pass(rust_remove_panic::RustRemovePanicPass);
-                // mpm.add_simplify_cfg();
                 mpm.add_adce();
                 mpm.add_global_dce();
                 true

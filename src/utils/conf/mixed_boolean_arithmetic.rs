@@ -112,7 +112,7 @@ pub struct MixedBooleanArithmeticConfig {
     /// 候选二元/比较指令被替换的概率 (0..=100)。
     #[serde(deserialize_with = "crate::utils::conf::clamped_de::u8")]
     pub inst_pct: u8,
-    /// 参与替换的最小整数位宽（下限 2）；向量按元素位宽判断。
+    /// 参与替换的最小整数位宽（`2..=64`，越界截断）；向量按元素位宽判断。
     #[serde(deserialize_with = "crate::utils::conf::clamped_de::usize")]
     pub min_bitwidth: usize,
     /// 是否启用整数向量（SIMD）指令的 MBA 替换。

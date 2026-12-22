@@ -8,8 +8,8 @@
 
 // src/utils/conf/default_rules/resolve_declare_whitelist.rs
 
-// 数据来自 `assets/symbols/*.symbols`（勿手改），构建期 LZ4 压缩后嵌入，
-// 首次查询时由 LazyLock 懒解压。
+//! 数据来自 `assets/symbols/*.symbols`（勿手改），构建期 LZ4 压缩后嵌入，
+//! 首次查询时由 LazyLock 懒解压。
 
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -31,7 +31,7 @@ fn decompress(name: &str, bytes: &[u8]) -> Box<[u8]> {
             if !DECOMPRESS_FAILED_WARNED.swap(true, Ordering::Relaxed) {
                 pwarn!(
                     TAG,
-                    "{} 白名单 LZ4 解压失败，已降级为空白名单（所有符号均不进入动态解析）: {:?}",
+                    "{} 白名单 LZ4 解压失败，已降级为空白名单（当前目标分区为空，对应符号保持原导入）: {:?}",
                     name,
                     err
                 );

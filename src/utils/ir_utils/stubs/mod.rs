@@ -8,7 +8,8 @@
 
 // src/utils/ir_utils/stubs/mod.rs
 
-//! Pass 专用运行期桩源码生成器（纯字符串模板，不直接访问文件系统或工具链）。
+//! Pass 专用运行期桩源码生成器：模板渲染为纯字符串；`*_ir` 接口经
+//! `rs2ir::compile_ir_unit` 编译，需要工具链与临时目录。
 
 mod anti_disassembly;
 mod cff;

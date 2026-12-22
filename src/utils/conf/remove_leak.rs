@@ -23,7 +23,7 @@ pub struct RemoveLeakConfig {
     pub enabled: bool,
     /// 是否启用内置规则（HomeDir / RustcLibrary / SrcPath / RustPanicAndBacktrace / TokioRuntimeFingerprint）。
     pub enable_builtins: bool,
-    /// 生效规则列表（finalize 后为内置规则 + 自定义规则）。
+    /// 默认启用内置规则时，finalize 后为内置规则与自定义规则的合并结果。
     #[serde(alias = "rule")]
     pub rules: Vec<LeakRuleConfig>,
 
@@ -161,7 +161,7 @@ impl RemoveLeakConfig {
 
         builtins.push(LeakRuleConfig::new(
             "TokioRuntimeFingerprint",
-            6, // 最短匹配 "Tokio " / "tokio-" / "TOKIO_"
+            6, // 为子串预筛生成的最短子串（6 字节）；正则最短匹配为 "Tokio "
             None,
             vec![
                 "tokio-".to_owned(),

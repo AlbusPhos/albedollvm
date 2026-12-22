@@ -105,9 +105,8 @@ unsafe fn build_const_expr_inst(
     }
 }
 
-/// 统一的 ConstantExpr 物化实现：
-/// - `leaf == None`：保留目标本身，依赖目标的操作数递归物化；
-/// - `leaf == Some(v)`：遇到目标叶子时替换为运行期值 `v` 并重建表达式树。
+/// ConstantExpr 物化实现（当前唯一入口 `materialize_const_expr_with_leaf` 固定传入 `Some(leaf)`）：
+/// 遇到目标叶子时替换为运行期值 `leaf`，其余叶子保留并递归物化引用目标的操作数。
 unsafe fn materialize_const_expr_impl(
     raw_builder: LLVMBuilderRef,
     expr: LLVMValueRef,

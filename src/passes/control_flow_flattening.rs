@@ -9,7 +9,7 @@
 // src/passes/control_flow_flattening.rs
 
 //! PRNG 控制流平坦化：把函数切分为状态机分发器，switch 条件由函数外
-//! `lib-unknown-rand` helper 推进栈上 PRNG 状态生成；不迁移 XorDelta 编码器。
+//! `lib-unknown-rand` helper 推进栈上 PRNG 状态生成。
 
 use std::collections::BTreeSet;
 
@@ -25,7 +25,7 @@ use llvm_pass::inkwell::values::{
     AsValueRef, BasicValue, BasicValueEnum, CallSiteValue, FunctionValue, InstructionValue,
     IntValue, Operand, PointerValue,
 };
-#[allow(deprecated)] // LLVM 23 将旧分支判定 C API 标记为 deprecated，但 21/22 仍需使用。
+#[allow(deprecated)]
 use llvm_pass::llvm_sys::core::LLVMIsABranchInst;
 use llvm_pass::llvm_sys::core::{
     LLVMAliasGetAliasee, LLVMCountStructElementTypes, LLVMGetCalledValue, LLVMGetElementType,
@@ -66,7 +66,7 @@ struct PlannedFunction {
     blocks: usize,
 }
 
-/// 按配置直接选择 PRNG 调度器（不再按权重随机抽取）。
+/// 按配置选择 PRNG 调度器。
 fn select_family(cfg: &ControlFlowFlatteningConfig) -> CffRngFamily {
     match cfg.dispatch {
         CffDispatch::SplitMix64 => CffRngFamily::SplitMix64,
@@ -105,11 +105,8 @@ fn value_escapes(inst: InstructionValue<'_>, bb: BasicBlock<'_>) -> bool {
 
 /// 将 entry 块内的静态 alloca 归位到入口块头部。
 ///
-/// 注意：LLVM `AllocaInst::isStaticAlloca()` 本身只对 entry 块内的常量大小
-/// alloca 返回 true，因此这里不会（也无法）把其他基本块中的 alloca 提升进
-/// entry；含非 entry 块 alloca 的函数已在 `should_skip_shape` 阶段整函数跳过，
-/// 避免后续 `fix_stack` 把 alloca 结果降级为栈槽时破坏 `llvm.lifetime` /
-/// `gcroot` / `stackprotector` 等要求直接操作 alloca 的结构约束。
+/// `isStaticAlloca()` 仅对 entry 块内的常量大小 alloca 为真；含其他块 alloca
+/// 的函数已由 `should_skip_shape` 整函数跳过，避免 `fix_stack` 破坏其结构约束。
 fn hoist_static_allocas(func: FunctionValue<'_>) {
     let Some(entry) = func.get_first_basic_block() else {
         return;
@@ -616,7 +613,7 @@ fn should_skip_shape(
     false
 }
 
-/// 跨 LLVM 21~23 判定分支指令；LLVM 23 仅将旧 C API 标为 deprecated，函数仍可用。
+/// 跨 LLVM 21~23 判定分支指令：`LLVMIsABranchInst` 均可用，LLVM 23 仅产生 deprecated 警告。
 #[allow(deprecated)]
 fn is_branch_inst(term: InstructionValue<'_>) -> bool {
     !unsafe { LLVMIsABranchInst(term.as_value_ref()) }.is_null()
@@ -738,7 +735,7 @@ fn flatten_function<'ctx>(
 
     hoist_static_allocas(func);
     // 跨块使用的 PHI 结果经 DemotePHIToStack 后会产生新 reload，需要第二轮降级；
-    // 配置已归一为 >= 2，这里再兜底防止绕过 finalize 的规则覆盖低于有效下限。
+    // 配置已归一为 >= 2，这里兜底防止未经 `finalize()` 的配置或直接构造的规则覆盖低于有效下限。
     let max_fix_stack_iters = cfg.max_fix_stack_iters.max(2);
     if !fix_stack(func, max_fix_stack_iters) {
         pdebug!(
@@ -796,7 +793,6 @@ fn flatten_function<'ctx>(
     let loop_entry = ctx.append_basic_block(func, &format!("cff.loopEntry{suffix}"));
     let _ = loop_entry.move_after(entry);
 
-    // 入口块初始化：栈上 opaque PRNG 状态槽 + switch 密文槽 + helper init + 初始 cipher。
     position_at_first_insertion(&builder, entry);
     let state_ty = ctx.i8_type().array_type(STATE_SLOT_SIZE);
     let state_ptr = builder
@@ -820,7 +816,6 @@ fn flatten_function<'ctx>(
         .expect("build cff init cipher");
     store_switch_state(&builder, sw_ptr, init_cipher);
 
-    // 循环入口解码与 switch 分发器。
     builder.position_at_end(loop_entry);
     let cipher_at_entry =
         load_switch_state(&builder, i32_ty, sw_ptr, &format!("cff.cipher{suffix}"));
@@ -848,7 +843,7 @@ fn flatten_function<'ctx>(
         let _ = bb.move_before(loop_end);
     }
 
-    // 诱饵 case：所有诱饵值指向同一个 trap 块，trap 用 peek 预置 entryCase 的密文。
+    // 所有诱饵值共用一个 trap 块：trap 用 peek 预置 entryCase 密文，使下一轮分发回到入口。
     let decoy_count = decoy_case_count(blocks, cfg.decoy_cases_pct);
     if decoy_count > 0 {
         let trap = ctx.append_basic_block(func, &format!("cff.decoyTrap{suffix}"));
@@ -866,14 +861,12 @@ fn flatten_function<'ctx>(
         }
     }
 
-    // 入口块末尾改为无条件跳入分发循环。
     if let Some(term) = entry.get_terminator() {
         term.erase_from_basic_block();
     }
     builder.position_at_end(entry);
     let _ = builder.build_unconditional_branch(loop_entry);
 
-    // 改写每个原基本块的终结指令为“写入下一状态密文 + 跳回 loopEnd”。
     for &bb in &orig_bb {
         let Some(term) = bb.get_terminator() else {
             pwarn!(

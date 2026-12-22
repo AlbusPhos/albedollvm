@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// 合法工具链名：`stable`/`beta`/`nightly[-YYYY-MM-DD]` 或 `1.98[.0]`。
+/// 合法工具链名：`(stable|beta|nightly)[-YYYY-MM-DD]` 或 `1.98[.0]`。
 static TOOLCHAIN_REGEX: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(?:(?:stable|beta|nightly)(?:-\d{4}-\d{2}-\d{2})?|\d+\.\d+(?:\.\d+)?)$")
         .expect("内置 TOOLCHAIN_REGEX 正则编译失败")
@@ -40,11 +40,13 @@ static TARGET_DIR_SEGMENT_REGEX: LazyLock<Regex> = LazyLock::new(|| {
 #[serde(default, deny_unknown_fields)]
 pub struct RustToolchainConfig {
     /// 用于 `rs2ir` 动态生成 LLVM IR 的 Rust 工具链版本（LLVM 主版本必须与
-    /// 当前启用的 `llvm*` 特性 / `llvm-pass::LLVM_VERSION_MAJOR` 一致）
+    /// 当前启用的 `llvm*` 特性 / `llvm_pass::LLVM_VERSION_MAJOR` 一致）
     pub toolchain: String,
     /// 可选：目标平台三元组（`--target`）
     pub target: Option<String>,
-    /// 必须是当前平台支持的绝对路径（POSIX；Windows 宿主额外支持盘符与 UNC），
+    /// 必须是当前宿主平台支持的绝对路径（非 Windows 仅 POSIX；Windows 额外支持盘符 / UNC）；
+    /// 路径段仅允许 ASCII 字母数字与 `_.-~`（`-` 不可作首字符），禁止 `.` / `..`；
+    /// 非法时回退默认临时目录（`/tmp/albedollvm/...` 或 `C:\albedollvm\...`），
     /// 默认是临时目录下的 `albedollvm/target_YYYY_MM_DD`
     #[serde(alias = "build_dir")]
     pub target_dir: String,
@@ -130,7 +132,7 @@ impl RustToolchainConfig {
             if !trimmed_dir.is_empty() {
                 pwarn!(
                     TAG,
-                    "[rust_toolchain] target_dir（长度 {} 字节）未通过构建目录安全校验（必须是不含 `.` / `..` 的当前平台绝对路径），已回退为默认临时目录。",
+                    "[rust_toolchain] target_dir（长度 {} 字节）未通过构建目录安全校验（须为当前宿主平台支持的绝对路径，路径段仅允许 ASCII 字母数字与 `_.-~` 且不得为 `.` / `..`），已回退为默认临时目录。",
                     self.target_dir.len()
                 );
             }
@@ -206,7 +208,8 @@ impl RustToolchainConfig {
             && TARGET_REGEX.is_match(s)
     }
 
-    /// 校验是否为不含 `.` / `..` 的 POSIX、Windows 盘符或 UNC 绝对路径
+    /// 校验是否为当前宿主平台支持的绝对路径（非 Windows 仅 POSIX；Windows 额外支持盘符 / UNC），
+    /// 路径段仅允许 ASCII 字母数字与 `_.-~`（`-` 不可作首字符）且禁止 `.` / `..`。
     #[inline]
     pub fn is_valid_target_dir(s: &str) -> bool {
         let Some(segments) = absolute_target_dir_segments(s) else {

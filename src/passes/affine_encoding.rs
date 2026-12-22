@@ -1163,8 +1163,8 @@ fn rewrite_function<'ctx>(
             }
         }
     }
-    // 收集函数全部块的 PHI（含不可达块），避免 RAUW 后将编码值遗漏在未处理的
-    // 不可达 PHI incoming 中。
+    // 收集全部块的 PHI，确保 incoming 经 fix_phi_incoming 同步解码/替换；
+    // original_insts 只收非 PHI 指令。
     for bb in func.get_basic_blocks() {
         for inst in bb.get_instructions() {
             let raw = inst.as_value_ref();

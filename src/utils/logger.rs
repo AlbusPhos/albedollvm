@@ -114,9 +114,7 @@ pub fn init_logger() {
             log::set_max_level(level);
         } else {
             // 宿主进程已安装其它 logger 时不得改写宿主全局级别，保留宿主日志行为。
-            eprintln!(
-                "[!] [Logger] log backend already initialized; keeping host logger and level"
-            );
+            eprintln!("[!] [Logger] 日志后端已初始化；继续使用宿主日志后端与级别");
         }
     });
 }
@@ -149,7 +147,7 @@ impl fmt::Display for Short<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         const MAX_LEN: usize = 40;
         const HEAD_LEN: usize = 24;
-        const TAIL_LEN: usize = MAX_LEN - HEAD_LEN - 2; // 14
+        const TAIL_LEN: usize = MAX_LEN - HEAD_LEN - 2;
 
         let clean = self.0.trim_start_matches('[').trim_end_matches(']');
         let base = clean.rsplit(['/', '\\']).next().unwrap_or(clean);

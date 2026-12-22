@@ -108,7 +108,7 @@ fn should_skip_function<'ctx>(tag: &str, func: FunctionValue<'ctx>, func_name: &
         pdebug!(tag, "函数 {} 跳过: 只有声明, 没有函数体", func_name);
         return true;
     }
-    // 展开器在异常路径直接调用 personality；注入调用可能破坏展开期行为。
+    // EH personality 由展开器直接调用，保守跳过切分。
     if func_name == "rust_eh_personality" {
         pdebug!(tag, "函数 {} 跳过: EH personality 例程不可切分", func_name);
         return true;

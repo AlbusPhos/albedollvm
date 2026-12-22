@@ -603,8 +603,8 @@ unsafe fn rewrite_decl_uses_instruction_level(
     let mut rewritten = 0usize;
 
     unsafe {
-        // 先处理 ConstantExpr 间接引用，再遍历直接 Use；导入指针槽只允许
-        // 直接 `load ptr` 形态替换，不能被 ConstantExpr 重写为槽地址。
+        // 先处理 ConstantExpr 间接引用，再遍历直接 Use；指针槽跳过该路径，
+        // 避免把 `__imp_foo` 槽地址经 ConstantExpr 重写。
         if !matches!(form, ImportForm::ImportPointer | ImportForm::DelayLoad) {
             rewritten += rewrite_const_expr_uses_with_resolver(
                 ctx_ref,
@@ -628,7 +628,7 @@ unsafe fn rewrite_decl_uses_instruction_level(
 
             // `__imp_foo` 指针槽仅 `load ptr` 可整体替换为解析桩返回值；
             // 先校验操作数形态，非 load 使用（含 PHI / ConstantExpr / 其他指令）
-            // 不得创建或复用块顶解析调用后仍保留声明。
+            // 不创建或复用块顶解析调用，避免留下死解析调用并保留原声明。
             if matches!(form, ImportForm::ImportPointer | ImportForm::DelayLoad) {
                 let is_ptr_load = opcode == LLVMOpcode::LLVMLoad
                     && LLVMGetOperand(inst, 0) == decl_ref
@@ -1126,7 +1126,7 @@ impl ModulePass for ResolveDeclarePass {
                     }
                     Err(err) => {
                         pwarn!(tag, module, "注入 compiler_builtins::mem IR 失败: {}", err);
-                        // 链接失败可能已部分改写模块，保守标记为非未修改。
+                        // 链接失败可能已部分改写模块，保守标记为已修改（`module_modified = true`）。
                         module_modified = true;
                     }
                 },

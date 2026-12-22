@@ -560,7 +560,8 @@ unsafe fn is_call_safe_for_stack_decryption(
     ptr_val: LLVMValueRef,
 ) -> bool {
     unsafe {
-        // `musttail` 调用会复用调用者栈帧，栈缓冲区无法在调用前安全回收明文。
+        // `musttail` 必须紧邻 `ret`，无法在调用返回后、`ret` 前插入擦除指令，
+        // 故不能安全回收栈缓冲区明文。
         if LLVMGetTailCallKind(call_inst) == LLVMTailCallKind::LLVMTailCallKindMustTail {
             return false;
         }

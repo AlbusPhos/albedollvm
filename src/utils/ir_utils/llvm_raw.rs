@@ -28,9 +28,8 @@ pub(crate) struct RawBuilder {
 impl RawBuilder {
     /// 在指定上下文创建 builder；失败返回 `None`。
     ///
-    /// # Safety
-    /// `ctx_ref` 必须是当前线程存活的 `LLVMContext`；`as_raw()` 返回的指针只能在
-    /// `self` 存活期间、与该上下文一致地使用，不得跨线程或在 `Drop` 后继续持有。
+    /// 调用前提：`ctx_ref` 必须是当前线程存活的 `LLVMContext`；`as_raw()` 返回的
+    /// 指针只能在 `self` 存活期间、与该上下文一致地使用，不得跨线程或在 `Drop` 后继续持有。
     pub(crate) fn new(ctx_ref: LLVMContextRef) -> Option<Self> {
         let raw = unsafe { LLVMCreateBuilderInContext(ctx_ref) };
         (!raw.is_null()).then_some(Self { raw })
@@ -38,8 +37,7 @@ impl RawBuilder {
 
     /// 将 builder 定位到指令之前；调用方需保证该指令存活且属于同一上下文。
     ///
-    /// # Safety
-    /// `inst` 必须非空且是与构建器同一 LLVMContext 中的存活指令；定位后到下次
+    /// 调用前提：`inst` 必须非空且是与构建器同一 LLVMContext 中的存活指令；定位后到下次
     /// 定位之间不得删除该指令。
     pub(crate) fn position_before(&self, inst: LLVMValueRef) {
         unsafe {
@@ -69,8 +67,7 @@ pub(crate) struct RawOperandBundle {
 impl RawOperandBundle {
     /// 使用 tag 与参数创建 operand bundle；失败返回 `None`。
     ///
-    /// # Safety
-    /// `args` 中的值必须与后续挂载该 bundle 的调用处于同一 `LLVMContext` 且在
+    /// 调用前提：`args` 中的值必须与后续挂载该 bundle 的调用处于同一 `LLVMContext` 且在
     /// bundle 使用期间存活；`tag` 为 ASCII 字节串，长度由 `tag.len()` 指定，
     /// 不要求 NUL 终止。
     pub(crate) fn new(tag: &[u8], args: &mut [LLVMValueRef]) -> Option<Self> {

@@ -8,10 +8,10 @@
 
 // src/passes/mixed_boolean_arithmetic.rs
 
-//! 纯 MBA 指令替换：把整数标量/向量二元运算与 eq/ne 比较按 `inst_pct` 抽样，替换为
-//! 同一 opcode 变体等概率随机选中的混合布尔算术（MBA）等价表达式。
-//! 函数选择复用 `target_func`（规则键 `mixed_boolean_arithmetic`），配置见
-//! `[mixed_boolean_arithmetic]`。
+//! 纯 MBA 指令替换：按 `inst_pct` 抽样整数标量/向量二元运算与 eq/ne 比较；
+//! 二元运算在同一 opcode 的 MBA 变体中随机选择，`icmp eq/ne` 归一为
+//! `(a ^ b) == 0/!= 0`。函数选择复用 `target_func`（规则键
+//! `mixed_boolean_arithmetic`），配置见 `[mixed_boolean_arithmetic]`。
 
 use lib_unknown::rand::core::random_range;
 use llvm_pass::inkwell::IntPredicate;

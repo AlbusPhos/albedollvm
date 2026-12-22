@@ -21,9 +21,9 @@ use std::sync::LazyLock;
 pub(crate) enum CffRngFamily {
     /// `SplitMix64`：64 位状态，最轻量，恒可用。
     SplitMix64,
-    /// `Xoshiro256PlusPlus`：256 位状态，对应旧 Xorshift 编码器。
+    /// `Xoshiro256PlusPlus`：256 位状态，非线性的 xoshiro 混洗。
     Xoshiro,
-    /// `Cwg64`：非线性 Weyl 步进，对应旧 PCG32 编码器（保留块数门槛）。
+    /// `Cwg64`：非线性 Weyl 步进。
     Cwg,
 }
 

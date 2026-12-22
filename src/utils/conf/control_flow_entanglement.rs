@@ -8,9 +8,9 @@
 
 // src/utils/conf/control_flow_entanglement.rs
 
-//! `[control_flow_entanglement]` 配置段：将无条件 `br` 改写为不透明谓词守卫的
-//! 条件分支；选函数复用 [`super::target_func::TargetFuncConfig`]，未命中规则时
-//! 由 `other_pct` 决定。
+//! `[control_flow_entanglement]` 配置段：为无条件 `br`、条件分支、`switch` 目标与
+//! `invoke` 正常后继生成不透明谓词守卫，并支持无条件 `br` 的运行期语义双胞胎分支；
+//! 选函数复用 [`super::target_func::TargetFuncConfig`]，未命中规则时由 `other_pct` 决定。
 
 use serde::Deserialize;
 
@@ -131,10 +131,11 @@ pub struct ControlFlowEntanglementConfig {
     /// 未命中 target_func 规则的函数参与纠缠的概率 (0..=100)。
     #[serde(deserialize_with = "crate::utils::conf::clamped_de::u8")]
     pub other_pct: u8,
-    /// 函数原始基本块数超过该值时整函数跳过（安全阀）。
+    /// 函数原始基本块数超过该值时整函数跳过（安全阀；`0` 跳过所有非空函数）；
+    /// 改写后总块数超过 `2 × skip_total_blocks` 时停止后续站点。
     #[serde(deserialize_with = "crate::utils::conf::clamped_de::usize")]
     pub skip_total_blocks: usize,
-    /// 无条件 `br` 参与纠缠的概率 (0..=100)。
+    /// 无条件 `br` 未被 `twin_pct` 命中时参与普通谓词守卫的概率 (0..=100)。
     #[serde(deserialize_with = "crate::utils::conf::clamped_de::u8")]
     pub uncond_pct: u8,
     pub pred_level: PredLevel,

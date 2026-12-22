@@ -30,7 +30,7 @@ use std::sync::LazyLock;
 use crate::{pdebug, pinfo, pwarn};
 use serde::Deserialize;
 
-/// 宽容数值反序列化：接受越界/负数并饱和到目标类型范围，避免单个字段越界导致整份配置回退默认。
+/// 宽容数值反序列化：以有符号整数读取，负值与 `u8` 越界值饱和到 `u8` 范围；`usize` 超出当前平台范围时返回反序列化错误。
 pub(crate) mod clamped_de {
     use serde::de::Error as _;
     use serde::{Deserialize, Deserializer};
@@ -41,7 +41,7 @@ pub(crate) mod clamped_de {
         Ok(value.clamp(0, i64::from(u8::MAX)) as u8)
     }
 
-    /// 有符号整数饱和到 `usize` 范围（负数截为 0）。
+    /// 有符号整数转为 `usize`（负数截为 0；超过当前平台 `usize::MAX` 时返回反序列化错误）。
     pub fn usize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<usize, D::Error> {
         let value = i64::deserialize(deserializer)?;
         if value <= 0 {
@@ -56,7 +56,7 @@ pub(crate) mod clamped_de {
         Ok(value.map(|v| v.clamp(0, i64::from(u8::MAX)) as u8))
     }
 
-    /// `Option<usize>` 版本：缺失保持 `None`，负值截为 0。
+    /// `Option<usize>` 版本：缺失保持 `None`，负值截为 0，超过当前平台 `usize::MAX` 时返回反序列化错误。
     pub fn opt_usize<'de, D: Deserializer<'de>>(
         deserializer: D,
     ) -> Result<Option<usize>, D::Error> {
@@ -73,7 +73,7 @@ const TAG: &str = "OLLVM_CONFIG";
 const CONFIG_PATH_ENV: &str = "OLLVM_CONFIG";
 const DEFAULT_CONFIG_FILE: &str = "ollvm.toml";
 
-/// 全局唯一配置实例，编译期仅加载一次。
+/// 全局唯一配置实例，进程内首次访问时通过 `LazyLock` 加载一次。
 pub static CONFIG: LazyLock<OllvmConfig> = LazyLock::new(OllvmConfig::load);
 
 /// 配置路径日志只展示文件名（超长截断），避免泄露用户目录结构。

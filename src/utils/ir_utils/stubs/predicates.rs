@@ -132,7 +132,7 @@ pub(crate) const PREDICATES: &[OpaquePredicateSpec] = &[
 const PREDICATE_DEP: &str =
     r#"lib-unknown-opaque = { version = "0.8.1", default-features = false }"#;
 
-/// 生成 `control_flow_entanglement` 的不透明谓词桩 LLVM IR（进程内缓存）。
+/// `compile_predicates_ir` 的进程内缓存，成功结果与失败错误均缓存。
 static PREDICATES_IR: LazyLock<Result<String, String>> = LazyLock::new(compile_predicates_ir);
 
 /// 生成 `control_flow_entanglement` 的不透明谓词桩 LLVM IR（进程内缓存）。

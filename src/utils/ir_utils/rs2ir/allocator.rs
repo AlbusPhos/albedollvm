@@ -8,7 +8,7 @@
 
 // src/utils/ir_utils/rs2ir/allocator.rs
 
-//! 临时 IR 工程的分配器依赖与 no_std 头部模板。
+//! 临时 IR 工程的分配器依赖与 `lib.rs` 头部模板（`talc` / `libc` 为 `no_std`，`std` 为常规头部）。
 
 use crate::utils::conf::rust_toolchain::{Allocator, RustToolchainConfig};
 

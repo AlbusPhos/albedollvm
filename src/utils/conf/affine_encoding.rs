@@ -108,7 +108,7 @@ pub struct AffineEncodingConfig {
     /// 单函数最多替换（进入编码域）的原始指令数（非 `icmp eq/ne`）。
     #[serde(deserialize_with = "crate::utils::conf::clamped_de::usize")]
     pub max_replaced_insts: usize,
-    /// 参与编码的最小整数位宽（下限 2）。
+    /// 参与编码的最小整数位宽（`2..=64`，越界截断）。
     #[serde(deserialize_with = "crate::utils::conf::clamped_de::usize")]
     pub min_bitwidth: usize,
     /// 候选指令进入编码域的概率 (0..=100)。

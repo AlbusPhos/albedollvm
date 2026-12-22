@@ -68,14 +68,16 @@ impl Drop for DiscardValueNamesGuard {
     }
 }
 
-/// 解析 LLVM IR 文本为独立模块，并同步 triple / data layout / debug info。
+/// 解析 LLVM IR 文本为独立模块，调用 `strip_debug_info()` 剥离调试信息，
+/// 并在校验 triple / data layout 一致后同步为宿主模块的值。
 fn parse_ir_module<'ctx>(
     context: ContextRef<'ctx>,
     target_module: &Module<'ctx>,
     ir_str: impl Into<String>,
 ) -> Result<Module<'ctx>, String> {
-    let mut ir_buf = ir_str.into();
-    // MemoryBuffer::create_from_memory_range 要求底层缓冲区以 '\0' 结尾。
+    let mut ir_buf: String = ir_str.into();
+    // MemoryBuffer 不要求 len 内含 NUL，但 LLVM 解析边界读取需要底层分配末尾存在 '\0'；
+    // 切回原始字节长度，避免 NUL 进入 IR 文本。
     ir_buf.push('\0');
     let ir_bytes = &ir_buf.as_bytes()[..ir_buf.len() - 1];
     let mem_buf = MemoryBuffer::create_from_memory_range(ir_bytes, "obf_ir");

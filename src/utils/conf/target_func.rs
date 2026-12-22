@@ -218,7 +218,7 @@ impl DeclScope {
         match self {
             Self::Any => true,
             Self::Import => is_import,
-            // `Unspecified` 按定义侧处理以兼容旧调用点。
+            // `FuncSymbol::new` 产生的 `Unspecified` 在 `scope` 匹配中按定义侧处理（`!is_import`）。
             Self::Definition => !is_import,
         }
     }
@@ -261,7 +261,7 @@ impl<'a> ImportSymbol<'a> {
         }
     }
 
-    /// 无平台上下文的函数名匹配入口：沿用兼容历史的导入前缀 / `@` 修饰剥离。
+    /// 无平台上下文的函数名匹配入口：剥离导入前缀与 `@` 修饰。
     fn new_for_matching(raw_name: &'a str) -> Self {
         let target = SymbolTarget::Unknown;
         let info = Self::parse_affixes(raw_name, target, true);
@@ -768,7 +768,7 @@ impl TargetFuncConfig {
         )
     }
 
-    /// 针对普通符号（不区分导入 / 定义）的决策入口
+    /// 未携带导入 / 定义上下文的普通符号决策入口；`Unspecified` 按定义侧处理。
     #[inline]
     pub fn decide<'a>(&'a self, raw_name: &str, pass_name: &str) -> TargetDecision<'a> {
         if raw_name.is_empty() || pass_name.is_empty() {
@@ -808,7 +808,8 @@ impl TargetFuncConfig {
         })
     }
 
-    /// 排除规则优先，否则取首个命中的启用规则；未命中返回 [`TargetDecision::Abstain`]。
+    /// 排除规则优先，否则取首个命中的启用规则；命中仅指定给其他 Pass 的启用规则时
+    /// 返回 [`TargetDecision::Skip`]，未命中任何规则返回 [`TargetDecision::Abstain`]。
     pub fn decide_symbol<'a>(
         &'a self,
         sym: &FuncSymbol<'_>,

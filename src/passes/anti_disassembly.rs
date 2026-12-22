@@ -174,9 +174,9 @@ fn function_has_enum_attribute(func: FunctionValue<'_>, name: &str) -> bool {
 
 /// 将模板名解析为可调用的规范函数。
 ///
-/// 模板不再用独立 link_section 区分后，两个完全相同的模板可能被 rustc 的
-/// O3+LTO 管线经 LLVM MergeFunctions 合并为一个函数 + `GlobalAlias`；此时
-/// 其中一个名字不再是 Function，需要跟随 alias 取回规范函数。
+/// 完全相同的模板可能被 rustc 的 O3+LTO 管线经 LLVM MergeFunctions 合并为一个
+/// 函数 + `GlobalAlias`；此时其中一个名字不再是 Function，需要跟随 alias
+/// 取回规范函数。
 fn resolve_marker_function<'ctx>(module: &Module<'ctx>, name: &str) -> Option<FunctionValue<'ctx>> {
     if let Some(func) = module.get_function(name) {
         return Some(func);
@@ -418,8 +418,8 @@ impl ModulePass for AntiDisassemblyPass {
                 }
             }
             for func in resolved_funcs {
-                // 临时工程函数自带的 target-cpu / target-features 可能与宿主函数属性
-                // 不一致，导致 AlwaysInliner 因目标属性不兼容而拒绝内联。
+                // 临时工程函数自带的 target-cpu / tune-cpu / target-features 可能与宿主
+                // 函数属性不一致，导致 AlwaysInliner 因目标属性不兼容而拒绝内联。
                 func.remove_string_attribute(AttributeLoc::Function, "target-cpu");
                 func.remove_string_attribute(AttributeLoc::Function, "target-features");
                 func.remove_string_attribute(AttributeLoc::Function, "tune-cpu");

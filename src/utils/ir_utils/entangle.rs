@@ -69,7 +69,7 @@ const MAX_SIMULATED_BLOCKS: usize = 512;
 /// CFE 生成的假块名前缀；再次运行 CFE 时据此跳过自生成块。
 pub(crate) const BOGUS_BLOCK_PREFIX: &str = "__llvm_cfe_blk";
 
-/// 判断基本块是否为 CFE 生成的克隆垃圾块。
+/// 判断基本块是否为 CFE 生成的前缀假块（克隆垃圾块、守卫 / `switch` trampoline 或 twin 块）。
 pub(crate) fn is_generated_bogus_block(bb: BasicBlock<'_>) -> bool {
     bb.get_name()
         .to_string_lossy()
@@ -1024,7 +1024,7 @@ fn synth_scalar_operand<'ctx>(
 ///
 /// 指针统一指向模块内 scratch 缓冲区；整数使用已生成的局部值或随机常量；浮点使用有限常量；
 /// 定长向量按标量逻辑逐 lane 合成 splat，避免对向量除/取模等角色生成零除数；
-/// 可扩展向量与聚合类型仅在无安全角色要求时使用零常量。
+/// 可扩展向量不支持克隆（返回 `None`）；聚合类型仅在 `OperandRole::Any` 时使用零常量。
 fn synth_operand<'ctx>(
     type_ref: LLVMTypeRef,
     role: OperandRole,
@@ -1100,7 +1100,7 @@ fn sanitize_cloned_flags(cloned: InstructionValue<'_>, opcode: LLVMOpcode) {
     }
 }
 
-/// 克隆一条垃圾块指令并替换为安全操作数；不支持的形态返回 `None`。
+/// 克隆一条假块或 twin 指令并替换为安全操作数；不支持的形态返回 `None`。
 fn clone_bogus_instruction<'ctx>(
     orig: InstructionValue<'ctx>,
     locals: &mut BTreeMap<usize, Vec<BasicValueEnum<'ctx>>>,
@@ -1255,7 +1255,7 @@ fn pick_predicate_fn<'ctx>(
     (pred_fns[idx], PREDICATES[idx].polarity)
 }
 
-/// 为新增的垃圾块前驱补 PHI incoming（值取 `undef`，该路径运行期不可达）。
+/// 为新增前驱（真实块假边或克隆假块）补 PHI incoming（值取 `undef`，该路径运行期不可达）。
 fn add_phi_incoming_for_new_predecessors<'ctx>(
     target: BasicBlock<'ctx>,
     predecessors: &[BasicBlock<'ctx>],
