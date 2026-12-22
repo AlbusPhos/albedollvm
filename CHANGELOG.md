@@ -25,7 +25,7 @@
 
 ### Changed
 
-- CI 的 Windows 测试任务与其他平台一致运行完整 `cargo test`（不再仅执行 `--lib`），测试 harness 在 Windows 上以 `llvm*-link` 特性构建加载型测试插件。
+- CI 的 Windows runner 升级至 `windows-2025`；原生 Windows 任务保持 `cargo test --lib`（静态链接 LLVM 的插件与宿主 LLVM 双实例，加载型测试仍由 Linux / macOS 交叉测试覆盖）。
 - 文档明确项目不追求也不保证可复现构建：各 Pass 允许使用运行期随机源进行多态随机化，相同源码、配置与工具链的多次构建可能生成不同 IR 与二进制产物，且当前不提供 `seed` 配置；同时保留「集合遍历顺序不得依赖 `HashMap`/`HashSet` 随机迭代顺序」的实现约定。
 - **BREAKING**：所有配置结构统一启用 `deny_unknown_fields`，未知字段现在会导致整份配置解析失败并回退内置默认配置（此前部分配置段静默忽略未知字段）；请清理拼写错误或失效字段。
 - 测试 harness：嵌套 Cargo 构建统一启用 `--locked`；rustflags 改用 `CARGO_ENCODED_RUSTFLAGS` 传递并保留宿主 flags；`opt` / 插件构建 / 端到端构建 / `cargo clean` 增加超时与输出尾部诊断；target 缓存加入覆盖构建参数与配置文件内容哈希的 `.config_stamp` 失效机制；`default_target()` 按宿主架构推导（Windows 默认 MSVC）；`remove_leak` 与 `rust_remove_panic` 的 Cargo e2e / stress / 交叉测试改用自包含内联 TOML 配置。

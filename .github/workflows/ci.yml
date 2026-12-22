@@ -92,7 +92,7 @@ jobs:
             llvm_version: "23.1.8"
             llvm_env: "231"
             cargo_feature: "llvm23"
-          - os: windows-2022
+          - os: windows-2025
             llvm: "21"
             llvm_version: "21.1.8"
             llvm_env: "211"
@@ -201,7 +201,7 @@ jobs:
             llvm_env: "231"
             cargo_feature: "llvm23"
             test_toolchain: "nightly-2026-12-05"
-          - os: windows-2022
+          - os: windows-2025
             llvm: "21"
             llvm_version: "21.1.8"
             llvm_env: "211"
@@ -320,6 +320,7 @@ jobs:
           grep -F "LLVM version: ${{ matrix.llvm }}." /tmp/rustc-vv
 
       - name: cargo test
+        if: runner.os != 'Windows'
         shell: bash
         env:
           SCOPED: ${{ needs.prepare.outputs.scoped }}
@@ -340,6 +341,13 @@ jobs:
             args+=("${extra[@]}")
           fi
           cargo test "${args[@]}"
+
+      # 原生 Windows 上插件静态链接的 LLVM 与宿主 rustc/opt 的 LLVM 是双实例，
+      # 加载型测试会堆损坏；这里只跑 lib 单测（含 rs2ir），
+      # Windows 目标的交叉构建与真机运行由 WSL2 任务覆盖。
+      - name: cargo test (Windows lib only)
+        if: runner.os == 'Windows' && needs.prepare.outputs.scoped != 'true'
+        run: cargo test --lib --no-default-features --features "${{ matrix.cargo_feature }}" --locked
 
   msrv:
     name: MSRV 1.92 + LLVM 23
