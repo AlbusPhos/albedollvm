@@ -868,28 +868,39 @@ fn run_windows_interop(bin: &Path, args: &[&str], timeout: Duration) -> Result<O
         std::process::id()
     );
     let exe = stage.join(format!("{stem}.exe"));
+    let script_path = stage.join(format!("{stem}.cmd"));
     let out_path = stage.join(format!("{stem}.stdout"));
     let err_path = stage.join(format!("{stem}.stderr"));
     fs::copy(bin, &exe)
         .unwrap_or_else(|err| panic!("复制 {} 到 {} 失败: {err}", bin.display(), exe.display()));
 
-    let mut command_line = format!("\"{}\"", windows_path(&exe));
+    // 通过批处理文件执行，避免 `cmd /C` 对“以引号开头”的命令行做引号剥离，
+    // 也避免 WSL interop 重新拼接 argv 时破坏内部引号。
+    let mut script = String::from("@echo off\r\n");
+    script.push_str(&format!("\"{}\"", windows_path(&exe)));
     for arg in args {
-        command_line.push(' ');
-        command_line.push_str(&quote_cmd_arg(arg));
+        script.push(' ');
+        script.push_str(&quote_cmd_arg(arg));
     }
-    command_line.push_str(&format!(
-        " > \"{}\" 2> \"{}\"",
+    script.push_str(&format!(
+        " > \"{}\" 2> \"{}\"\r\n",
         windows_path(&out_path),
         windows_path(&err_path)
     ));
+    script.push_str("exit /b %ERRORLEVEL%\r\n");
+    fs::write(&script_path, script)
+        .unwrap_or_else(|err| panic!("写入 {} 失败: {err}", script_path.display()));
 
     let mut command = Command::new("cmd.exe");
-    command.arg("/C").arg(&command_line).current_dir(&stage);
+    command
+        .arg("/C")
+        .arg(format!("call \"{}\"", windows_path(&script_path)))
+        .current_dir(&stage);
     let result = execute_with_timeout(&mut command, timeout);
 
     let cleanup = || {
         let _ = fs::remove_file(&exe);
+        let _ = fs::remove_file(&script_path);
         let _ = fs::remove_file(&out_path);
         let _ = fs::remove_file(&err_path);
     };
@@ -924,8 +935,11 @@ fn run_windows_interop(bin: &Path, args: &[&str], timeout: Duration) -> Result<O
         }
     };
 
-    let stdout = fs::read(&out_path).unwrap_or_default();
-    let stderr = fs::read(&err_path).unwrap_or_default();
+    let mut stdout = fs::read(&out_path).unwrap_or_default();
+    let mut stderr = fs::read(&err_path).unwrap_or_default();
+    // cmd.exe 自身的错误（例如无法启动 exe）也并入诊断输出。
+    stdout.extend_from_slice(&output.stdout);
+    stderr.extend_from_slice(&output.stderr);
     cleanup();
     Ok(Output {
         status: output.status,
