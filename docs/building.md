@@ -33,7 +33,7 @@ LLVM_SYS_221_PREFIX=/opt/llvm-22 \
 
 - `llvm-config-{version}` 不存在时可通过 `LLVM_CONFIG_PATH` 显式指定；
 - `LLVM_SYS_*_PREFIX` 映射为 `211` / `221` / `231`；
-- Windows 使用 `llvm21-link` 等 `llvm*-link` 特性，因双 LLVM 实例限制，加载型测试不可行（详见 [CONTRIBUTING.md](../CONTRIBUTING.md) 的平台限制）。
+- Windows 使用 `llvm21-link` 等 `llvm*-link` 特性，将 LLVM 静态链接进插件（Windows 无未解析符号机制）；CI 的 Windows 测试任务与其他平台一致运行完整 `cargo test`（含 `--lib`、IR、Cargo e2e 与压测）。
 
 ## rs2ir 构建与缓存
 
@@ -59,8 +59,8 @@ LLVM 安装前缀环境变量由启用的 Cargo 特性决定：`llvm21` / `llvm2
 - `cargo deny check` 供应链门禁（`deny.toml`：advisories / bans / licenses / sources）；
 - `rustfmt` 格式检查与 `symbols` 资产校验；
 - LLVM 21 ~ 23 的矩阵化 `cargo check --all-targets` 与 `clippy -D warnings`（Linux 覆盖 LLVM 21/22/23；Windows 仅 LLVM 21-link；macOS 仅 LLVM 21）；
-- 平台测试矩阵：Linux 覆盖 LLVM 21/22/23，Windows 仅 LLVM 21 且只运行 `cargo test --lib`（加载型 IR / Cargo e2e 测试因双 LLVM 实例限制跳过），macOS 覆盖 LLVM 23；安装与 LLVM 主版本匹配的 Rust 工具链及 `rust-src`，Linux / macOS 另运行 Cargo 端到端测试与 Linux / macOS → Windows 交叉编译测试（Linux 任务安装 `wine` / `wine64` 与 `gcc-mingw-w64-x86-64`，macOS 任务安装 Homebrew `mingw-w64`、Rosetta 2 与 Gcenx Wine）；
-- 所有 push（含 `main`）与 PR 的提交信息包含 `[TEST_PASSES pass1,pass2]` 时，Linux/macOS 仅运行对应 Pass 的集成测试；定向模式下 Windows 不运行测试（仅非定向模式运行 `--lib`）；无标记或手动触发执行全量测试；
+- 平台测试矩阵：Linux 覆盖 LLVM 21/22/23，Windows 覆盖 LLVM 21（`llvm21-link`），macOS 覆盖 LLVM 23；各平台均运行完整 `cargo test`，并安装与 LLVM 主版本匹配的 Rust 工具链及 `rust-src`，其中 Linux / macOS 任务还运行 Linux / macOS → Windows 交叉编译测试（Linux 任务安装 `wine` / `wine64` 与 `gcc-mingw-w64-x86-64`，macOS 任务安装 Homebrew `mingw-w64`、Rosetta 2 与 Gcenx Wine）；
+- 所有 push（含 `main`）与 PR 的提交信息包含 `[TEST_PASSES pass1,pass2]` 时，各平台仅运行对应 Pass 的集成测试（定向模式不运行 `--lib` 与 `tests/toolchain_rules.rs`）；无标记或手动触发执行全量测试；
 - MSRV `1.92` + LLVM 23 的 `cargo check`，以及 LLVM 23 下的 `cargo doc -D warnings`。
 
 本地分级验证命令、工具链探测规则与测试体系见 [CONTRIBUTING.md](../CONTRIBUTING.md) 与 [testing.md](testing.md)。

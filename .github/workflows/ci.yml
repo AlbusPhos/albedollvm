@@ -320,7 +320,6 @@ jobs:
           grep -F "LLVM version: ${{ matrix.llvm }}." /tmp/rustc-vv
 
       - name: cargo test
-        if: runner.os != 'Windows'
         shell: bash
         env:
           SCOPED: ${{ needs.prepare.outputs.scoped }}
@@ -341,14 +340,6 @@ jobs:
             args+=("${extra[@]}")
           fi
           cargo test "${args[@]}"
-
-      # Windows 上插件为链接期静态链入 LLVM 副本，与宿主（rustc/opt）的 LLVM
-      # 双实例导致堆损坏，加载型测试（Cargo e2e 与 opt IR）暂不可行；
-      # 仅跑 lib 单测（含 rs2ir），编译覆盖由 check/clippy 提供。
-      # 定向模式没有 Pass 级 Windows 加载型测试，跳过 lib 全量单测。
-      - name: cargo test (Windows lib only)
-        if: runner.os == 'Windows' && needs.prepare.outputs.scoped != 'true'
-        run: cargo test --lib --no-default-features --features "${{ matrix.cargo_feature }}" --locked
 
   msrv:
     name: MSRV 1.92 + LLVM 23

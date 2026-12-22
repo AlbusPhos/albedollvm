@@ -35,7 +35,13 @@ static PLUGIN_DYLIB_PATH: LazyLock<PathBuf> = LazyLock::new(|| {
     let root = manifest_dir();
     let target_dir = root.join(format!("target/test-plugin-llvm{LLVM_VERSION_MAJOR}"));
 
-    let llvm_feature = format!("llvm{LLVM_VERSION_MAJOR}");
+    // Windows 无未解析符号机制，插件必须用 llvm*-link 静态链接 LLVM；
+    // 其余平台保持 no-llvm-linking，由宿主 opt / rustc 提供 LLVM 符号。
+    let llvm_feature = if cfg!(windows) {
+        format!("llvm{LLVM_VERSION_MAJOR}-link")
+    } else {
+        format!("llvm{LLVM_VERSION_MAJOR}")
+    };
     let mut build_cmd = Command::new(env!("CARGO"));
     build_cmd
         .args([
