@@ -2,6 +2,11 @@ name: WSL2 tests
 
 on:
   workflow_dispatch:
+    inputs:
+      test_args:
+        description: "cargo test 目标参数（留空运行全部 WSL2 测试）"
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -67,6 +72,8 @@ jobs:
 
       - name: Run WSL2 tests
         shell: pwsh
+        env:
+          TEST_ARGS: ${{ inputs.test_args }}
         run: |
           $ErrorActionPreference = "Stop"
           $distro = "Ubuntu-24.04"
@@ -75,5 +82,9 @@ jobs:
           $stageDir = Join-Path $env:RUNNER_TEMP "wsl2-bin"
           New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
           $wslStageDir = "/mnt/" + $stageDir.Substring(0, 1).ToLower() + ($stageDir.Substring(2) -replace '\\', '/')
+          $extraArgs = @()
+          if ($env:TEST_ARGS) {
+            $extraArgs = $env:TEST_ARGS -split '\s+' | Where-Object { $_ }
+          }
           wsl -d $distro -u root -- bash "$wslWorkspace/.github/scripts/wsl2-test.sh" `
-            "$wslWorkspace" "$wslStageDir"
+            "$wslWorkspace" "$wslStageDir" @extraArgs

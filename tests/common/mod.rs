@@ -843,6 +843,38 @@ fn quote_cmd_arg(arg: &str) -> String {
     }
 }
 
+/// WSL2 interop 运行 Windows GNU 产物时可能缺失的 MinGW 运行库。
+const MINGW_RUNTIME_DLLS: &[&str] = &[
+    "libstdc++-6.dll",
+    "libgcc_s_seh-1.dll",
+    "libwinpthread-1.dll",
+    "libatomic-1.dll",
+];
+
+/// 把 MinGW 运行库复制到产物目录。
+///
+/// 真实 Windows 不保证安装 MinGW；通过交叉编译器查询实际路径，
+/// 避免硬编码 GCC 版本目录。编译器不可用时静默跳过。
+fn stage_mingw_runtime(dir: &Path) {
+    let compiler =
+        env::var("OLLVM_TEST_MINGW_CXX").unwrap_or_else(|_| "x86_64-w64-mingw32-g++".to_owned());
+    for dll in MINGW_RUNTIME_DLLS {
+        let Ok(output) = Command::new(&compiler)
+            .arg(format!("-print-file-name={dll}"))
+            .output()
+        else {
+            continue;
+        };
+        if !output.status.success() {
+            continue;
+        }
+        let path = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+        if path.is_absolute() && path.is_file() {
+            let _ = fs::copy(&path, dir.join(dll));
+        }
+    }
+}
+
 /// 在 WSL2 下把 PE 产物交给真实 Windows 执行。
 ///
 /// 产物先复制到 Windows 可见的 stage 目录，再由 `cmd.exe` 运行并把
@@ -867,12 +899,16 @@ fn run_windows_interop(bin: &Path, args: &[&str], timeout: Duration) -> Result<O
         bin.file_stem().and_then(|s| s.to_str()).unwrap_or("probe"),
         std::process::id()
     );
-    let exe = stage.join(format!("{stem}.exe"));
-    let script_path = stage.join(format!("{stem}.cmd"));
-    let out_path = stage.join(format!("{stem}.stdout"));
-    let err_path = stage.join(format!("{stem}.stderr"));
+    let run_dir = stage.join(&stem);
+    fs::create_dir_all(&run_dir)
+        .unwrap_or_else(|err| panic!("无法创建 {}: {err}", run_dir.display()));
+    let exe = run_dir.join(format!("{stem}.exe"));
+    let script_path = run_dir.join(format!("{stem}.cmd"));
+    let out_path = run_dir.join(format!("{stem}.stdout"));
+    let err_path = run_dir.join(format!("{stem}.stderr"));
     fs::copy(bin, &exe)
         .unwrap_or_else(|err| panic!("复制 {} 到 {} 失败: {err}", bin.display(), exe.display()));
+    stage_mingw_runtime(&run_dir);
 
     // 通过批处理文件执行，避免 `cmd /C` 对“以引号开头”的命令行做引号剥离，
     // 也避免 WSL interop 重新拼接 argv 时破坏内部引号。
@@ -897,14 +933,11 @@ fn run_windows_interop(bin: &Path, args: &[&str], timeout: Duration) -> Result<O
         "interop stage 路径不能包含空白字符（cmd /C 的引号会被 WSL 重新转义）: {win_script:?}"
     );
     let mut command = Command::new("cmd.exe");
-    command.arg("/C").arg(&win_script).current_dir(&stage);
+    command.arg("/C").arg(&win_script).current_dir(&run_dir);
     let result = execute_with_timeout(&mut command, timeout);
 
     let cleanup = || {
-        let _ = fs::remove_file(&exe);
-        let _ = fs::remove_file(&script_path);
-        let _ = fs::remove_file(&out_path);
-        let _ = fs::remove_file(&err_path);
+        let _ = fs::remove_dir_all(&run_dir);
     };
 
     let output = match result {
