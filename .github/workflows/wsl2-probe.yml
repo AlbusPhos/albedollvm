@@ -1,0 +1,86 @@
+name: WSL2 probe
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    name: WSL2 probe windows-2025
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Inspect WSL
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          wsl --status
+          wsl --version
+          wsl --list --verbose
+          exit 0
+
+      - name: Import Ubuntu 24.04 WSL2 distro
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $distro = "Ubuntu-24.04"
+          $existing = ((wsl --list --quiet) -replace "`0", "") |
+            ForEach-Object { $_.Trim() } | Where-Object { $_ }
+          if ($existing -notcontains $distro) {
+            $rootfs = Join-Path $env:RUNNER_TEMP "ubuntu-noble-wsl-amd64-wsl.rootfs.tar.gz"
+            if (!(Test-Path $rootfs)) {
+              curl.exe -L --fail --retry 3 -o $rootfs `
+                https://cloud-images.ubuntu.com/wsl/releases/24.04/current/ubuntu-noble-wsl-amd64-wsl.rootfs.tar.gz
+            }
+            $installDir = Join-Path $env:RUNNER_TEMP "wsl-$distro"
+            New-Item -ItemType Directory -Force -Path $installDir | Out-Null
+            wsl --import $distro $installDir $rootfs --version 2
+          }
+          wsl --list --verbose
+          wsl -d $distro -u root -- uname -a
+
+      - name: Verify WSL2 kernel and interop
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $distro = "Ubuntu-24.04"
+          $kernel = wsl -d $distro -u root -- uname -r
+          Write-Host "kernel: $kernel"
+          if ($kernel -notmatch "microsoft") {
+            throw "not running under a WSL kernel: $kernel"
+          }
+          wsl -d $distro -u root -- test -e /proc/sys/fs/binfmt_misc/WSLInterop
+          wsl -d $distro -u root -- cmd.exe /c "echo INTEROP_OK"
+          wsl -d $distro -u root -- powershell.exe -NoProfile -NonInteractive -Command "Write-Output POWERSHELL_INTEROP_OK"
+
+      - name: Cross-build and run Windows hello
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $distro = "Ubuntu-24.04"
+          $workspace = $env:GITHUB_WORKSPACE
+          $wslWorkspace = "/mnt/" + $workspace.Substring(0, 1).ToLower() + ($workspace.Substring(2) -replace '\\', '/')
+          @'
+          #include <stdio.h>
+          int main(void) {
+            puts("HELLO_FROM_WSL2_CROSS");
+            return 0;
+          }
+          '@ | Out-File -Encoding ascii (Join-Path $workspace "wsl2_probe_hello.c")
+          wsl -d $distro -u root -- bash "$wslWorkspace/.github/scripts/wsl2-probe.sh" "$wslWorkspace"
+          & (Join-Path $workspace "wsl2_probe_hello.exe")
+          if ($LASTEXITCODE -ne 0) {
+            throw "native hello.exe failed with exit code $LASTEXITCODE"
+          }
+
+      - name: Cleanup probe artifacts
+        if: always()
+        shell: pwsh
+        run: |
+          Remove-Item -Force -ErrorAction SilentlyContinue `
+            (Join-Path $env:GITHUB_WORKSPACE "wsl2_probe_hello.c"),
+            (Join-Path $env:GITHUB_WORKSPACE "wsl2_probe_hello.exe")
