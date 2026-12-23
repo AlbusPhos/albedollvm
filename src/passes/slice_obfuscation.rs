@@ -910,6 +910,30 @@ unsafe fn consider_propagator(
             LLVMOpcode::LLVMSelect | LLVMOpcode::LLVMPHI | LLVMOpcode::LLVMFreeze => {
                 enqueue_derived(user, kind, worklist)
             }
+            // 整数派生（如 `ptrtoint` 后做地址算术再 `inttoptr`）仍按整数继续跟踪，
+            // 后续若出现未知操作码或无法满足的对齐下限，再整段放弃。
+            LLVMOpcode::LLVMAdd
+            | LLVMOpcode::LLVMSub
+            | LLVMOpcode::LLVMMul
+            | LLVMOpcode::LLVMAnd
+            | LLVMOpcode::LLVMOr
+            | LLVMOpcode::LLVMXor
+            | LLVMOpcode::LLVMShl
+            | LLVMOpcode::LLVMAShr
+            | LLVMOpcode::LLVMLShr
+            | LLVMOpcode::LLVMTrunc
+            | LLVMOpcode::LLVMZExt
+            | LLVMOpcode::LLVMSExt
+                if kind == DerivKind::Int =>
+            {
+                let ty = LLVMTypeOf(user);
+                if type_is_integer(ty) {
+                    worklist.push((user, DerivKind::Int));
+                    Ok(())
+                } else {
+                    Err(SkipReason::Untrackable)
+                }
+            }
             _ => Err(SkipReason::Untrackable),
         }
     }
