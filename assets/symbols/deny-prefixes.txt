@@ -1,4 +1,8 @@
-# 同 deny-exact.txt，但按前缀剔除。
+# 同 deny-exact.txt，但按前缀剔除：
+# - `_ITM_`（libitm）与 `__start_` / `__stop_` / `__init_array` / `__fini_array` /
+#   `__preinit_array`：链接器生成的节边界符号；
+# - `__image_base` / `__ImageBase` / `__mh_` / `_mh_`：PE / Mach-O 映像头伪符号；
+# - `GLIBC_` / `GCC_` / `LIBNSL_` / `NSSMDNS_`：ELF 版本节点（地址 0，不是可解析导出）。
 _ITM_
 __start_
 __stop_

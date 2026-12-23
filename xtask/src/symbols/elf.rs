@@ -67,7 +67,7 @@ const RESOLVER_DIRS: &[&str] = &[
 ];
 
 /// 扫描一个 rootfs 下与 resolver 相同的系统库目录。
-pub(crate) fn collect_system_root(root: &Path) -> Result<CollectedSymbols> {
+pub(crate) fn collect_system_root(root: &Path, max_skipped: usize) -> Result<CollectedSymbols> {
     if !root.is_dir() {
         bail!("系统根目录不存在: {}", root.display());
     }
@@ -81,22 +81,28 @@ pub(crate) fn collect_system_root(root: &Path) -> Result<CollectedSymbols> {
         &format!("ELF 系统根目录 {}", root.display()),
         symbols,
         stats,
+        max_skipped,
     )
 }
 
 /// 扫描额外的系统库目录（如 musl），只接受 `.so` / `.so.*`。
-pub(crate) fn collect_extra_dir(dir: &Path) -> Result<CollectedSymbols> {
+pub(crate) fn collect_extra_dir(dir: &Path, max_skipped: usize) -> Result<CollectedSymbols> {
     if !dir.is_dir() {
         bail!("额外库目录不存在: {}", dir.display());
     }
     let mut paths = Vec::new();
     collect_so_paths(dir, &mut paths)?;
     let (symbols, stats) = collect_elf_paths(paths);
-    finish_collected(&format!("ELF 额外库目录 {}", dir.display()), symbols, stats)
+    finish_collected(
+        &format!("ELF 额外库目录 {}", dir.display()),
+        symbols,
+        stats,
+        max_skipped,
+    )
 }
 
 /// 扫描 Android NDK 的 sysroot：bionic 等价于 Android 的 resolver 范围。
-pub(crate) fn collect_ndk(root: &Path) -> Result<CollectedSymbols> {
+pub(crate) fn collect_ndk(root: &Path, max_skipped: usize) -> Result<CollectedSymbols> {
     if !root.is_dir() {
         bail!("Android NDK 目录不存在: {}", root.display());
     }
@@ -122,6 +128,7 @@ pub(crate) fn collect_ndk(root: &Path) -> Result<CollectedSymbols> {
         &format!("ELF Android NDK {}", root.display()),
         symbols,
         stats,
+        max_skipped,
     )
 }
 
@@ -245,6 +252,7 @@ fn resolver_can_resolve(symbol: &object::Symbol<'_, '_>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::symbols::util::MAX_SKIPPED_FILES;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static NEXT_TEMP: AtomicUsize = AtomicUsize::new(0);
@@ -273,7 +281,8 @@ mod tests {
     fn corrupt_so_fails_instead_of_silently_skipping() {
         let dir = temp_dir("corrupt");
         fs::write(dir.join("libbad.so"), b"not an ELF object\n").expect("写入损坏对象");
-        let err = collect_extra_dir(&dir).expect_err("损坏 .so 必须报错而不是静默跳过");
+        let err = collect_extra_dir(&dir, MAX_SKIPPED_FILES)
+            .expect_err("损坏 .so 必须报错而不是静默跳过");
         assert!(
             err.to_string().contains("解析失败"),
             "错误应当报告解析失败统计: {err}"
@@ -289,7 +298,8 @@ mod tests {
             b"/* GNU ld script */\nOUTPUT_FORMAT(elf64-x86-64)\n",
         )
         .expect("写入链接脚本");
-        let collected = collect_extra_dir(&dir).expect("ld 链接脚本应当按跳过统计");
+        let collected =
+            collect_extra_dir(&dir, MAX_SKIPPED_FILES).expect("ld 链接脚本应当按跳过统计");
         assert!(collected.symbols.is_empty());
         assert_eq!(collected.stats.skipped, 1);
         assert_eq!(collected.stats.parse_failures, 0);

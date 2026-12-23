@@ -18,6 +18,7 @@ const SYMBOL_DIR: &str = "assets/symbols";
 const DENY_EXACT_FILE: &str = "deny-exact.txt";
 const DENY_PREFIX_FILE: &str = "deny-prefixes.txt";
 const MIN_ELF_SYMBOLS: usize = 5_000;
+const MIN_MACHO_SYMBOLS: usize = 5_000;
 const MIN_COFF_SYMBOLS: usize = 10_000;
 
 #[derive(Clone, Copy)]
@@ -46,8 +47,8 @@ const ASSETS: &[Asset] = &[
         name: "macho",
         file: "macho.symbols",
         kind: SymbolKind::CAbi,
-        min_count: 0,
-        allow_empty: true,
+        min_count: MIN_MACHO_SYMBOLS,
+        allow_empty: false,
     },
     Asset {
         name: "coff",

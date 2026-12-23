@@ -96,6 +96,11 @@ struct TestPlan {
     test_args: String,
     wsl2_targets: Vec<String>,
     wsl2_test_args: String,
+    /// `wsl2_test_args` 是否由本次计划显式枚举（定向模式）。
+    ///
+    /// 为 `true` 且参数为空时表示「没有 WSL2 目标」，下游必须跳过而不是把空参数
+    /// 解释为「运行全部 WSL2 测试」。
+    wsl2_scoped: bool,
 }
 
 impl TestPlan {
@@ -108,6 +113,7 @@ impl TestPlan {
             test_args: String::new(),
             wsl2_targets,
             wsl2_test_args,
+            wsl2_scoped: false,
         }
     }
 }
@@ -122,11 +128,12 @@ type PassTargets = BTreeMap<String, Vec<TestTarget>>;
 
 fn format_github_output(plan: &TestPlan) -> String {
     format!(
-        "scoped={}\npasses={}\ntest_args={}\nwsl2_test_args={}\n",
+        "scoped={}\npasses={}\ntest_args={}\nwsl2_test_args={}\nwsl2_scoped={}\n",
         plan.scoped,
         plan.passes.join(","),
         plan.test_args,
-        plan.wsl2_test_args
+        plan.wsl2_test_args,
+        plan.wsl2_scoped
     )
 }
 
@@ -183,6 +190,7 @@ fn resolve_plan_with_targets(
         test_args,
         wsl2_targets,
         wsl2_test_args,
+        wsl2_scoped: true,
     })
 }
 
@@ -731,7 +739,7 @@ mod tests {
         let content = format_github_output(&TestPlan::full(Vec::new()));
         assert_eq!(
             content,
-            "scoped=false\npasses=\ntest_args=\nwsl2_test_args=\n"
+            "scoped=false\npasses=\ntest_args=\nwsl2_test_args=\nwsl2_scoped=false\n"
         );
     }
 

@@ -137,6 +137,7 @@ jobs:
       passes: ${{ steps.plan.outputs.passes }}
       test_args: ${{ steps.plan.outputs.test_args }}
       wsl2_test_args: ${{ steps.plan.outputs.wsl2_test_args }}
+      wsl2_scoped: ${{ steps.plan.outputs.wsl2_scoped }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -190,6 +191,8 @@ jobs:
             llvm_env: "211"
             cargo_feature: "llvm21"
             test_toolchain: "1.92.0"
+            # 保留全量 -Z build-std 覆盖：LLVM 21 任务强制所有 Pass 用例走 build-std。
+            force_build_std: "1"
           - os: ubuntu-24.04
             llvm: "22"
             llvm_version: "22.1.8"
@@ -326,6 +329,7 @@ jobs:
         env:
           SCOPED: ${{ needs.prepare.outputs.scoped }}
           TEST_ARGS: ${{ needs.prepare.outputs.test_args }}
+          OLLVM_TEST_FORCE_BUILD_STD: ${{ matrix.force_build_std }}
         run: |
           set -euo pipefail
           args=(
@@ -355,39 +359,42 @@ jobs:
   test-wsl2:
     name: WSL2 test windows-2025
     needs: prepare
+    # 定向模式下空参数表示「没有 WSL2 目标」，必须跳过而不是跑全部 WSL2 测试。
+    if: needs.prepare.outputs.wsl2_scoped != 'true' || needs.prepare.outputs.wsl2_test_args != ''
     uses: ./.github/workflows/wsl2.yml
     with:
       test_args: ${{ needs.prepare.outputs.wsl2_test_args }}
+      scoped: ${{ needs.prepare.outputs.wsl2_scoped }}
 
   msrv:
-    name: MSRV 1.92 + LLVM 23
+    name: MSRV 1.92 + LLVM 21
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
 
-      - name: Install LLVM 23
+      - name: Install LLVM 21
         run: |
           set -euo pipefail
           sudo bash "$GITHUB_WORKSPACE/.github/scripts/apt-update-ubuntu.sh"
           sudo apt-get install -y wget lsb-release software-properties-common gnupg
-          wget -qO- https://apt.llvm.org/llvm.sh | sudo bash -s -- 23
-          sudo apt-get install -y llvm-23-dev clang-23
+          wget -qO- https://apt.llvm.org/llvm.sh | sudo bash -s -- 21
+          sudo apt-get install -y llvm-21-dev clang-21
 
       - name: Install Rust 1.92
         uses: dtolnay/rust-toolchain@1.92.0
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: msrv-1.92-llvm23
+          key: msrv-1.92-llvm21
 
       - name: Configure LLVM environment
         run: |
           set -euo pipefail
-          echo "LLVM_CONFIG_PATH=/usr/bin/llvm-config-23" >> "$GITHUB_ENV"
-          echo "LLVM_SYS_231_PREFIX=/usr/lib/llvm-23" >> "$GITHUB_ENV"
+          echo "LLVM_CONFIG_PATH=/usr/bin/llvm-config-21" >> "$GITHUB_ENV"
+          echo "LLVM_SYS_211_PREFIX=/usr/lib/llvm-21" >> "$GITHUB_ENV"
 
       - name: cargo check (MSRV)
-        run: cargo check --all-targets --no-default-features --features llvm23 --locked
+        run: cargo check --all-targets --no-default-features --features llvm21 --locked
 
   docs:
     name: docs (LLVM 23)
