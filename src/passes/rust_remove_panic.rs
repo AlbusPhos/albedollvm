@@ -10,7 +10,6 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::sync::LazyLock;
 use std::{ptr, slice};
 
 use llvm_pass::inkwell::attributes::{Attribute, AttributeLoc};
@@ -34,7 +33,6 @@ use llvm_pass::llvm_sys::prelude::{LLVMContextRef, LLVMOperandBundleRef, LLVMVal
 use llvm_pass::{
     AnyValueExt, FunctionExt, InstructionExt, ModulePass, ModuleRef, PreservedAnalyses,
 };
-use regex::Regex;
 use rustc_demangle::try_demangle;
 
 use crate::utils::conf::{CONFIG, rust_remove_panic::PanicMode};
@@ -48,30 +46,73 @@ const TAG: &str = PASS_NAME;
 ///
 /// 只有标准库 / panic 运行时自身的符号才可被清空或改写；用户 crate 中同名的
 /// `unwrap_failed`、`panic_fmt` 等函数必须保持原样。
-const PANIC_NAMESPACES: &str = r"^(?:core|std|alloc|panic_abort|panic_unwind|__rustc)::";
+const PANIC_NAMESPACES: &[&str] = &[
+    "core",
+    "std",
+    "alloc",
+    "panic_abort",
+    "panic_unwind",
+    "__rustc",
+];
 
-/// 命名空间内的 panic 入口模式（匹配 demangle 且去掉 hash 尾缀后的完整路径）。
+/// panic 入口的末尾路径段模式。
 ///
-/// - `panicking::` 下仅接受终止型入口，排除 `panic_count` 等计数辅助函数；
-/// - `panic*` 叶子覆盖 `panic_fmt` / `panic_bounds_check` / `panic_const_*` /
-///   `panic_nounwind*` / `panic_display` / `panic_cannot_unwind` 等；
-/// - 其余为 unwinding、分配失败与 slice 索引失败等固定入口。
-static PANIC_ENTRY_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
-    const ENTRY_ALTERNATIVES: &str = concat!(
-        r"(?:.+::)?panicking::(?:begin_panic|rust_panic|panic)\w*",
-        r"|(?:.+::)?panic(?:_\w+)?",
-        r"|(?:.+::)?rust_begin_unwind",
-        r"|(?:.+::)?rust_panic\w*",
-        r"|(?:.+::)?__rust_start_panic",
-        r"|(?:.+::)?rust_oom",
-        r"|(?:.+::)?(?:__rust_)?alloc_error_handler",
-        r"|(?:.+::)?slice(?:start|end)?_error_fail",
-        r"|(?:.+::)?begin_panic\w*",
-        r"|(?:.+::)?(?:unwrap|expect|assert)_failed\w*",
-    );
-    Regex::new(&format!("{PANIC_NAMESPACES}(?:{ENTRY_ALTERNATIVES})$"))
-        .expect("built-in RustRemovePanic regex")
-});
+/// - `panic*` 覆盖 `panic_fmt` / `panic_bounds_check` / `panic_const_*` /
+///   `panic_nounwind*` / `panic_display` / `panic_cannot_unwind` 等；`panicking`
+///   模块下的计数辅助函数（如 `panic_count::increase`）以别的叶子结尾，不会命中；
+/// - `slice*_fail` 覆盖 `slice_error_fail` 与 `slice_{start,end}_index_len_fail`；
+/// - 其余为 unwinding、分配失败与断言失败等固定入口。
+fn is_panic_leaf(leaf: &str) -> bool {
+    leaf.starts_with("panic")
+        || leaf.starts_with("begin_panic")
+        || leaf.starts_with("rust_panic")
+        || leaf == "rust_begin_unwind"
+        || leaf == "__rust_start_panic"
+        || leaf == "rust_oom"
+        || matches!(
+            leaf,
+            "alloc_error_handler" | "__rust_alloc_error_handler" | "handle_alloc_error"
+        )
+        || (leaf.starts_with("slice") && leaf.ends_with("_fail"))
+        || leaf.starts_with("unwrap_failed")
+        || leaf.starts_with("expect_failed")
+        || leaf.starts_with("assert_failed")
+}
+
+/// 去掉 LLVM 优化后缀（`.llvm.123`、`.cold`、`.part.0` 等）后再匹配，
+/// 避免内联 / 合并产生的后缀让 panic 入口漏网。
+fn strip_opt_suffix(name: &str) -> &str {
+    let mut end = name.len();
+    for marker in [
+        ".llvm.",
+        ".cold",
+        ".part.",
+        ".constprop.",
+        ".isra.",
+        ".lto_priv.",
+    ] {
+        if let Some(idx) = name.find(marker) {
+            end = end.min(idx);
+        }
+    }
+    &name[..end]
+}
+
+/// demangle 后的完整路径（无 hash 尾缀）是否为 panic 入口。
+///
+/// 按路径段匹配而非正则：命名空间必须精确等于首段，入口判断只看末段，
+/// 既避免 ReDoS 式回溯，也不会把 `my_crate::unwrap_failed` 误判为标准库入口。
+fn is_panic_entry_name(candidate: &str) -> bool {
+    let candidate = strip_opt_suffix(candidate);
+    let mut segments = candidate.split("::");
+    let Some(root) = segments.next() else {
+        return false;
+    };
+    if !PANIC_NAMESPACES.contains(&root) {
+        return false;
+    }
+    segments.last().is_some_and(is_panic_leaf)
+}
 
 fn is_panic_related(function: FunctionValue<'_>, demangle_buf: &mut String) -> bool {
     let name = function.get_name().to_string_lossy();
@@ -91,7 +132,7 @@ fn is_panic_related(function: FunctionValue<'_>, demangle_buf: &mut String) -> b
         }
         Err(_) => name.as_ref(),
     };
-    PANIC_ENTRY_PATTERN.is_match(candidate)
+    is_panic_entry_name(candidate)
 }
 
 /// 终止调用的元数据：被调函数、调用使用的函数类型与实参。
@@ -637,5 +678,45 @@ impl ModulePass for RustRemovePanicPass {
             naked_skipped
         );
         PreservedAnalyses::None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_panic_entry_matching_is_namespace_anchored() {
+        for name in [
+            "core::panicking::panic_fmt",
+            "core::panicking::panic_bounds_check",
+            "core::panicking::panic_nounwind_fmt",
+            "std::panicking::begin_panic_handler",
+            "std::panicking::rust_panic_with_hook",
+            "__rustc::rust_begin_unwind",
+            "__rustc::__rust_start_panic",
+            "core::result::unwrap_failed",
+            "core::option::expect_failed",
+            "core::panicking::assert_failed",
+            "core::slice::index::slice_error_fail",
+            "core::slice::index::slice_start_index_len_fail",
+            "alloc::alloc::rust_oom",
+            "alloc::alloc::handle_alloc_error",
+            "core::panicking::panic_fmt.llvm.12345",
+        ] {
+            assert!(is_panic_entry_name(name), "应识别为 panic 入口: {name}");
+        }
+
+        for name in [
+            "demo::unwrap_failed",
+            "my_crate::panicking::panic_fmt",
+            "core::panicking::panic_count::increase",
+            "std::panicking::panic_count::is_zero_slow_path",
+            "std::panic::catch_unwind",
+            "std::panic::set_hook",
+            "core::mem::drop",
+        ] {
+            assert!(!is_panic_entry_name(name), "不应识别为 panic 入口: {name}");
+        }
     }
 }
