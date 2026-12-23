@@ -1096,14 +1096,10 @@ impl<'a, 'ctx> FunctionRewriter<'a, 'ctx> {
         if is_constant(src) {
             return false;
         }
-        // 仅在 poison_refinement_enabled 时带标志的 trunc 才会走到这里；保留原标志
-        // 作用在编码操作数上会引入错误 poison，因此改写前清除。
-        if has_overflow_flags(raw) {
-            unsafe {
-                LLVMSetNSW(raw, 0);
-                LLVMSetNUW(raw, 0);
-            }
-        }
+        // 仅在 poison_refinement_enabled 时带标志的 trunc 才会走到这里。标志留到
+        // 编码成功且确定改写后再清：invoke 结果无法在定义后插入编码，提前清
+        // nsw/nuw 会在失败且 modified 仍为 false 时丢掉原标志。
+        let clear_flags = has_overflow_flags(raw);
         let src_key = if let Some(key) = self.encoded.get(&raw_key(src)).copied() {
             key
         } else {
@@ -1114,6 +1110,13 @@ impl<'a, 'ctx> FunctionRewriter<'a, 'ctx> {
             unsafe { LLVMSetOperand(raw, 0, enc_src) };
             key
         };
+        if clear_flags {
+            unsafe {
+                LLVMSetNSW(raw, 0);
+                LLVMSetNUW(raw, 0);
+            }
+            self.modified = true;
+        }
         let out_key = src_key.truncated(result_width);
         if out_key.a == 1 && out_key.b == 0 {
             // 截断后的密钥恰为恒等映射：结果已经是明文，不再登记为编码值。
@@ -1586,6 +1589,8 @@ impl ModulePass for AffineEncodingPass {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use llvm_pass::inkwell::context::Context;
+    use llvm_pass::inkwell::memory_buffer::MemoryBuffer;
 
     #[test]
     fn replacement_key_mapping_never_overwrites_existing_entry() {
@@ -1607,5 +1612,104 @@ mod tests {
         assert_eq!(encoded.get(&existing), Some(&k1));
         assert_eq!(encoded.get(&copy), Some(&k2));
         assert!(!encoded.contains_key(&old));
+    }
+
+    fn parse_module<'ctx>(
+        ctx: &'ctx Context,
+        ir: &str,
+    ) -> llvm_pass::inkwell::module::Module<'ctx> {
+        ctx.create_module_from_ir(MemoryBuffer::create_from_memory_range_copy(
+            ir.as_bytes(),
+            "ae-trunc",
+        ))
+        .unwrap_or_else(|err| panic!("解析 IR 失败: {err}"))
+    }
+
+    fn find_trunc(func: FunctionValue<'_>) -> LLVMValueRef {
+        for bb in func.get_basic_blocks() {
+            for inst in bb.get_instructions() {
+                let raw = inst.as_value_ref();
+                if unsafe { LLVMGetInstructionOpcode(raw) } == LLVMOpcode::LLVMTrunc {
+                    return raw;
+                }
+            }
+        }
+        panic!("missing trunc");
+    }
+
+    fn refinement_cfg() -> AffineEncodingConfig {
+        AffineEncodingConfig {
+            poison_refinement_enabled: true,
+            encode_pct: 100,
+            max_replaced_insts: 64,
+            ..AffineEncodingConfig::default()
+        }
+    }
+
+    #[test]
+    fn trunc_nuw_of_invoke_keeps_flags_when_encode_fails() {
+        let ctx = Context::create();
+        let module = parse_module(
+            &ctx,
+            r#"
+define i16 @trunc_invoke() personality ptr @pers {
+entry:
+  %inv = invoke i32 @callee() to label %ok unwind label %lpad
+
+ok:
+  %t = trunc nuw i32 %inv to i16
+  ret i16 %t
+
+lpad:
+  %lp = landingpad { ptr, i32 } cleanup
+  resume { ptr, i32 } %lp
+}
+
+declare i32 @callee()
+declare i32 @pers(ptr, i32, ptr)
+"#,
+        );
+        let func = module.get_function("trunc_invoke").expect("函数");
+        let trunc = find_trunc(func);
+        assert_ne!(unsafe { LLVMGetNUW(trunc) }, 0, "样本应带 nuw");
+        let builder = ctx.create_builder();
+        let cfg = refinement_cfg();
+        let (modified, _) = rewrite_function(func, &cfg, &builder);
+        let trunc = find_trunc(func);
+        assert_ne!(
+            unsafe { LLVMGetNUW(trunc) },
+            0,
+            "invoke 结果编码失败时必须保留 nuw"
+        );
+        assert!(!modified, "失败路径未清 flag，不得记为已修改");
+    }
+
+    #[test]
+    fn trunc_nuw_clears_flags_after_successful_rewrite() {
+        let ctx = Context::create();
+        let module = parse_module(
+            &ctx,
+            r#"
+define i16 @trunc_arg(i32 %x) {
+entry:
+  %t = trunc nuw i32 %x to i16
+  ret i16 %t
+}
+"#,
+        );
+        let func = module.get_function("trunc_arg").expect("函数");
+        let trunc = find_trunc(func);
+        assert_ne!(unsafe { LLVMGetNUW(trunc) }, 0, "样本应带 nuw");
+        let builder = ctx.create_builder();
+        let cfg = refinement_cfg();
+        let (modified, rewrites) = rewrite_function(func, &cfg, &builder);
+        let trunc = find_trunc(func);
+        assert_eq!(
+            unsafe { LLVMGetNUW(trunc) },
+            0,
+            "编码成功并确定改写后应清除 nuw"
+        );
+        assert!(modified, "成功改写必须记为已修改");
+        assert!(rewrites >= 1);
     }
 }

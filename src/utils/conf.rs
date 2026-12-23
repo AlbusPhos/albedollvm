@@ -31,7 +31,7 @@ use crate::{pdebug, perror, pinfo, pwarn};
 use serde::Deserialize;
 
 /// 宽容数值反序列化：以有符号整数读取，负值告警后按字段语义归一：
-/// `u8` 饱和到 `0..=255`；`usize` 负值按 `0` 处理（阈值类字段的 `0` 表示「无上限」）；
+/// `u8` 饱和到 `0..=255`；`usize` 负值告警后按 `0` 处理；
 /// `Option<usize>` 负值回退为 `None`（继承全局默认）；`usize` 超出当前平台范围时返回反序列化错误。
 pub(crate) mod clamped_de {
     use serde::de::Error as _;
@@ -40,14 +40,15 @@ pub(crate) mod clamped_de {
     use super::TAG;
     use crate::pwarn;
 
+    /// 负值告警文案。`0` 的字段语义并不统一（跳过全部 / 不处理 / 无上限），
+    /// 这里只说明归一结果，不写死「无上限」。
+    pub(super) fn negative_numeric_warning(value: i64, fallback: &str) -> String {
+        format!("配置数值 {value} 为负数，已{fallback}。")
+    }
+
     /// 负值不再静默截断：统一告警并说明归一结果，具体语义由字段在 `finalize()` 中解释。
     fn warn_negative(value: i64, fallback: &str) {
-        pwarn!(
-            TAG,
-            "配置数值 {} 为负数，已{}（阈值类字段中 0 表示「无上限」）。",
-            value,
-            fallback
-        );
+        pwarn!(TAG, "{}", negative_numeric_warning(value, fallback));
     }
 
     /// 有符号整数饱和到 `u8` 范围（负数告警后截为 0，过大截为 255），具体上限交由 `finalize()` 处理。
@@ -467,5 +468,25 @@ mod tests {
         let err = toml::from_str::<OllvmConfig>(content).expect_err("语法错误应解析失败");
         let context = toml_error_context(content, &err);
         assert!(context.contains("第 1 行"), "定位语法错误失败: {context}");
+    }
+
+    #[test]
+    fn negative_usize_warning_does_not_claim_unlimited() {
+        let warning = clamped_de::negative_numeric_warning(-1, "按 0 处理");
+        assert!(
+            !warning.contains("无上限"),
+            "负值告警不得写死无上限: {warning}"
+        );
+        assert!(
+            warning.contains("已按 0 处理"),
+            "告警应只说明已按 0 处理: {warning}"
+        );
+        let unset = clamped_de::negative_numeric_warning(-3, "回退为未设置并继承全局默认");
+        assert!(!unset.contains("无上限"), "{unset}");
+
+        // skip_total_insts = 0 表示跳过全部非空函数，不是无上限。
+        let cfg: mixed_boolean_arithmetic::MixedBooleanArithmeticConfig =
+            toml::from_str("skip_total_insts = -1\n").expect("负值应可反序列化");
+        assert_eq!(cfg.skip_total_insts, 0);
     }
 }

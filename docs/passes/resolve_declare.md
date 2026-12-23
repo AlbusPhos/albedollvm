@@ -23,7 +23,7 @@ resolve_delay_load = false
 | `other_pct` | `u8` | `100` | 未命中 `target_func` 规则时的默认抽样概率，越界截断至 `100` |
 | `stub_mem_builtins` | `bool` | `false` | 将工具链 `rust-src` 中的 `compiler_builtins::mem` 编译为 LLVM IR，作为 hidden weak 定义注入每个 CGU（Windows 目标不启用；若模块已定义 `memcpy` / `memmove` / `memset` / `memcmp` / `bcmp` / `strlen` 任一符号则跳过注入）；需要 nightly + `rust-src` |
 | `resolve_math_intrinsics` | `bool` | `false` | 将 `llvm.pow` 等数学内建提升为普通 `libm` 动态解析导入（仅当对应 libm 导出名位于目标平台白名单时才提升） |
-| `whitelist` | `"strict"` / `"extra"` / `"off"` | `"strict"` | 系统库白名单强制程度：`strict` 必须命中白名单；`extra` 允许显式列出 `resolve_declare` 的 `target_func` 规则放行；`off` 关闭闸门（仍拦截 Mangled 声明） |
+| `whitelist` | `"strict"` / `"extra"` / `"off"` | `"strict"` | 系统库白名单强制程度：`strict` 必须命中白名单；`extra` 允许显式列出 `resolve_declare` 的 `target_func` 规则放行；`off` 关闭白名单闸门（仍拦截 Mangled 声明）。`deny-exact.txt` / `deny-prefixes.txt` 的精确名与前缀硬拒绝，优先于 `off`、`extra` 显式规则与白名单命中 |
 | `resolve_dso_local` | `bool` | `false` | 是否解析 `dso_local` 外部声明；默认跳过（预期由当前链接单元静态解析） |
 | `resolve_delay_load` | `bool` | `false` | 是否解析 COFF delayed-load 槽（`__imp_load_*`）；默认跳过并由目标 DLL 的延迟加载助手维护 |
 
@@ -41,7 +41,7 @@ resolve_delay_load = false
 ## 符号选择顺序
 
 1. 跳过空名、`llvm.*` / `_llvm_*` / `__llvm_*` 内部符号，以及延迟加载槽（`__imp_load_*` 等，仅 COFF 语义；`resolve_delay_load = true` 时放行）。
-2. **系统库白名单入口闸门**：动态符号名必须位于目标平台（ELF / Mach-O / COFF）白名单中；32 位 COFF 允许用 `alt_name()`（如 `_foo@12`）回退匹配。未命中白名单的声明保持原导入，并计入拦截统计。该闸门在文本解析之前执行，避免对大量非白名单 mangled 声明触发全模块 SlotTracker。`whitelist = "extra"` 时，显式列出 `resolve_declare` 的 `target_func` 规则可放行；`whitelist = "off"` 时关闭闸门。
+2. **系统库白名单入口闸门**：动态符号名必须位于目标平台（ELF / Mach-O / COFF）白名单中；32 位 COFF 允许用 `alt_name()`（如 `_foo@12`）回退匹配。未命中白名单的声明保持原导入，并计入拦截统计。该闸门在文本解析之前执行，避免对大量非白名单 mangled 声明触发全模块 SlotTracker。`whitelist = "extra"` 时，显式列出 `resolve_declare` 的 `target_func` 规则可放行；`whitelist = "off"` 时关闭白名单闸门。精确名或前缀命中 `deny-exact.txt` / `deny-prefixes.txt`（如 `__dso_handle`、`_start`）时一律保持原声明，优先于白名单命中、`off` 与 `extra` 显式规则。
 3. 以规则键 `resolve_declare` 查询 `target_func`（日志展示使用 `PASS_NAME = "ResolveDeclare"`）：
    - 命中 `exclude = true` 规则 → 跳过；
    - 命中启用规则 → 使用 `passes.resolve_declare.level`（未指定则回退 Pass 的 `other_level`）；可写内联表 `passes = { resolve_declare = { level = 3 } }`，也可在对应 `[[target_func.rules]]` 后写子表 `[target_func.rules.passes.resolve_declare]` + `level = 3`；
@@ -74,7 +74,7 @@ resolve_delay_load = false
   - 普通未定义 / `dllimport` 强导入（`External` / `DLLImport` / `dllimport` storage）：解析桩输出诊断（stderr）并执行目标平台 trap，绝不把空指针返回给调用方，等价于原加载期/链接期缺失符号的致命错误；跳板与指令级路径共享同一行为。
   - `extern_weak` 弱导入（`ExternalWeak`）：解析桩返回空指针，不打印、不 trap，保持弱符号可通过 `ptrtoint` / `icmp` 观测存在性的语义；解析结果（包括失败得到的 null）在进程生命周期内缓存。
   - 同一动态符号名同时存在强弱声明时，按「符号名 + 失败策略」拆分为独立解析桩，互不污染。
-- 解析桩自身的依赖（函数声明与外部全局声明）、延迟加载槽（`__imp_load_*`）、未命中白名单 / 规则排除 / 抽样未命中的声明保持原静态导入语义，不做改写。
+- 解析桩自身的依赖（函数声明与外部全局声明）、延迟加载槽（`__imp_load_*`）、永久拒绝名单、未命中白名单 / 规则排除 / 抽样未命中的声明保持原静态导入语义，不做改写。
 - 模块三元组与 rs2ir 编译目标不一致时输出告警：解析桩按 rs2ir 目标编译，与模块 ABI 不一致会链接失败。
 - `__imp_*` 导入指针槽的非 `load` 使用（`ptrtoint`、作为实参等）访问的是槽地址而非符号地址，替换会改变语义，因此保留原声明并输出 debug 日志。
 - 改写过程中会剥离可处理的 `ConstantExpr`、处理 PHI 与 EH funclet；仍残留常量级 / 元数据级静态引用的声明会保留，避免非法 IR 或 ThinLTO 崩溃。
