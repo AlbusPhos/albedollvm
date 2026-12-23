@@ -35,7 +35,7 @@ redirect_indirect = false
 
 ## 限制与注意
 
-- 该 Pass 目前不读取 `target_func` 规则；`ModulePass::name()` 与日志标签使用 `RustRemovePanic`。
+- 该 Pass 读取 `target_func` 规则（规则键 `rust_remove_panic`，可覆盖 `mode` / `exit_code`）；`ModulePass::name()` 与日志标签使用 `RustRemovePanic`。
 - 只对**已定义**的 panic 相关函数清空函数体；对仅存在于本模块的外部声明（例如由标准库或上游 crate 提供的真实 panic 实现），不会也无法清空其函数体，只替换本模块中的直接调用点。间接调用（函数指针、全局常量别名等）不在调用点替换范围内：若目标为已定义函数，间接调用会进入被清空的函数体并按配置终止；若目标仅为外部声明，则仍会进入真实的 panic 实现。
 - 依赖 `catch_unwind` 的测试（`stress_cargo` 的 `panic-probes` feature）与本 Pass 语义冲突，压测时需使用 `--no-default-features` 关闭。
 - `exit` 模式会引入对 C 标准库 `exit` 的调用；零导入场景应选择 `trap` 模式。

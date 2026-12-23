@@ -5,8 +5,9 @@ target_dir = "/tmp/albedollvm" # 必须是当前平台支持的绝对路径（�
 
 [rust_remove_panic]
 enabled = true
-mode = "exit"
-exit_code = 101
+mode = "exit"            # trap | exit
+exit_code = 101          # 仅 exit 模式使用；POSIX 只保留低 8 位
+redirect_indirect = false # 把保留的 panic 声明的间接引用重定向到内部终止桩
 
 [remove_leak]
 enabled = true
@@ -26,6 +27,7 @@ passes = {
     resolve_declare = { level = 3 },
     basic_block_split = {},
     control_flow_entanglement = { pred_level = "mixed" },
+    rust_remove_panic = { mode = "trap", exit_code = 42 },
 }
 exclude = false            # 控制是排除还是启用
 
@@ -45,6 +47,8 @@ exclude = true             # 在 core 中单独为 rpp64 排除 basic_block_spli
 [slice_obfuscation]
 enabled = true
 other_pct = 20
+other_pct_wide = 0        # 16/32/64/128-bit 元素的未命中抽样概率 (%)；0 仅抽样 8-bit
+max_bytes = 4096         # 单个常量参与混淆的最大字节数；0 表示不限制
 
 [[slice_obfuscation.rules]]
 name = "SoE2ESecret"
@@ -53,6 +57,7 @@ max_len = 256
 substr = ["sk-live-so-e2e-"]
 regex = 'sk-live-so-e2e-[0-9a-f]{16}'
 level = 2
+max_bytes = 512          # 覆盖全局 max_bytes；0 表示该规则不限制
 
 [basic_block_split]
 enabled = true
@@ -72,12 +77,14 @@ invoke_pct = 70            # invoke 正常边 trampoline 纠缠的概率 (%)
 twin_pct = 70              # 无条件边改写为运行期语义双胞胎分支的概率 (%)
 pred_level = "mixed"       # fast | medium | heavy | mixed (不透明谓词强度层级)
 real_block_pct = 75        # 假分支改用随机真实块作为目标概率 (%); 未命中回退克隆垃圾块
+max_added_blocks = 384     # 单函数新增块预算硬上限；0 表示不处理站点
 
 [control_flow_flattening]
 enabled = true
 other_pct = 65             # 未命中 target_func 规则时的函数抽样概率 (%)
 skip_total_blocks = 4096   # 函数基本块数超过此值整函数跳过；0 表示无上限
 max_native_switch_cases = 2048 # 原生 switch case 数超过此值整函数跳过
+max_total_switch_cases = 4096 # 全部原生 switch 的 case 总数上限；0 表示无上限
 max_fix_stack_iters = 1024 # SSA 降级最大迭代次数（最低 2；0/1 修正为 2）
 decoy_cases_pct = 25       # 诱饵 case 数量占基本块数的百分比 (%)
 dispatch = "xoshiro"       # PRNG 调度器：splitmix64 | xoshiro | cwg
@@ -86,6 +93,9 @@ dispatch = "xoshiro"       # PRNG 调度器：splitmix64 | xoshiro | cwg
 enabled = true
 other_level = 1
 other_pct = 100
+whitelist = "strict"       # strict | extra | off：系统库白名单强制程度
+resolve_dso_local = false # 是否解析 dso_local 外部声明
+resolve_delay_load = false # 是否解析 COFF delayed-load 槽（__imp_load_*）
 # stub_mem_builtins = false        # 转发 rust-src 的 compiler_builtins::mem 实现
 # resolve_math_intrinsics = false  # 启用后由解析桩按需加载 libm；-nostartfiles 场景需保留 -lc
 # 注意：动态符号必须先通过「系统 C ABI 白名单」入口闸门（见 assets/symbols/ 与 cargo xtask symbols）
@@ -97,19 +107,21 @@ insert_count_max = 5       # 入口之外的额外中间注入点上限；0 表�
 insert_pct = 50            # 已选中函数追加中间注入点的概率 (%)
 asm_count = 2              # anti_disassembly!(count = ...) 每个注入点的 gadget 数量
 asm_garbage = 12           # anti_disassembly!(garbage = ...) 垃圾字节基准大小
+entry_required = true      # 入口块不满足注入条件时是否跳过整函数
 
 [affine_encoding]
 enabled = true
 other_pct = 55             # 未命中 target_func 规则时的函数抽样概率 (%)
-skip_total_insts = 20000    # 函数原始指令数超过此值整函数跳过（0 表示无上限）
+skip_total_insts = 20000    # 函数原始指令数超过此值整函数跳过（0 表示跳过所有非空函数）
 max_replaced_insts = 4096  # 单函数最多替换的原始指令数
 encode_pct = 90            # 候选指令进入编码域的概率 (%)
+poison_refinement_enabled = false # 是否允许移除 nsw/nuw/samesign 做合法 poison refinement
 rekey_pct = 75             # 生成新密钥而非继承操作数密钥的概率 (%)
 
 [mixed_boolean_arithmetic]
 enabled = true
 other_pct = 55             # 未命中 target_func 规则时的函数抽样概率 (%)
-skip_total_insts = 20000    # 函数原始指令数超过此值整函数跳过（0 表示无上限）
+skip_total_insts = 20000    # 函数原始指令数超过此值整函数跳过（0 表示跳过所有非空函数）
 max_replaced_insts = 4096  # 单函数最多成功替换的原始候选指令数
 inst_pct = 80              # 候选二元/比较指令参与纯 MBA 替换的概率 (%)
 simd_enabled = true        # 是否启用整数向量（SIMD）指令的 MBA 替换

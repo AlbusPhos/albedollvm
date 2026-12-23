@@ -24,16 +24,21 @@
 - CI 增加 `cargo deny check` 供应链门禁（advisories / bans / licenses / sources）。
 - `cargo xtask ci-test-plan` 在无 `[TEST_PASSES]` 的全量计划路径动态校验 `tests/passes/*` 与 `Cargo.toml` 测试注册的一致性。
 - `cargo xtask symbols fetch` 新增 `--max-skipped-files`，可按数据源调整允许跳过的文件数上限（默认仍为 64，解析失败始终报错）。
+- `[resolve_declare]` 新增 `whitelist`（`strict` / `extra` / `off`，默认 `strict`）、`resolve_dso_local`（默认 `false`）与 `resolve_delay_load`（默认 `false`）配置项。
+- `[rust_remove_panic]` 新增 `redirect_indirect`（默认 `false`），并接入 `target_func` 规则键 `rust_remove_panic`（规则级覆盖 `mode` / `exit_code`）。
+- `[affine_encoding]` 新增 `poison_refinement_enabled`（默认 `false`，规则可覆盖）；`[control_flow_flattening]` 新增 `max_total_switch_cases`（默认 `4096`，`0` 表示无上限，规则可覆盖）。
+- `[control_flow_entanglement]` 新增 `max_added_blocks`（默认 `384`，`0` 表示不处理站点，规则可覆盖）作为单函数新增块预算。
+- `[slice_obfuscation]` 新增 `max_bytes`（默认 `4096`，`0` 表示不限制）、`other_pct_wide`（默认 `0`）与规则级 `max_bytes`；`[anti_disassembly]` 新增 `entry_required`（默认 `true`）。
 
 ### Changed
 
-- **BREAKING**：`skip_total_*` 一类阈值（`[basic_block_split]`、`[control_flow_entanglement]`、`[control_flow_flattening]`、`[mixed_boolean_arithmetic]`、`[affine_encoding]` 及其 `target_func` 规则覆盖）的 `0` 语义由「跳过所有非空函数」改为「无上限」；需要关闭上限时保留默认值或显式写 `0`，需要跳过全部函数时请改用 `target_func` 排除规则。
+- **BREAKING**：`[basic_block_split]`、`[control_flow_entanglement]` 与 `[control_flow_flattening]` 的 `skip_total_blocks`（含 `target_func` 规则覆盖）`0` 语义由「跳过所有非空函数」改为「无上限」；需要跳过全部函数时请改用 `target_func` 排除规则。`[mixed_boolean_arithmetic]` / `[affine_encoding]` 的 `skip_total_insts = 0` 仍表示跳过所有非空函数。
 - **BREAKING**：移除 `[mixed_boolean_arithmetic]` 与 `[affine_encoding]` 的 `min_bitwidth`（含 `target_func` 规则覆盖）。两个 Pass 不再提供位宽门控，直接覆盖各自支持的全部位宽：MBA 覆盖所有整数标量与整数向量元素位宽；仿射编码覆盖 `2..=64` 位标量整数。请从配置中删除 `min_bitwidth`，否则 `deny_unknown_fields` 会导致整份配置解析失败并回退内置默认配置。
 - CI 的 Windows runner 升级至 `windows-2025`；原生 Windows 任务保持 `cargo test --lib`（静态链接 LLVM 的插件与宿主 LLVM 双实例，加载型测试不可行）。新增 WSL2 任务：在 WSL2 中加载 Linux 插件并交叉编译 `x86_64-pc-windows-gnu` 产物，再经 interop 在真实 Windows 上运行 e2e / stress 共 20 个 target。
 - 文档明确项目不追求也不保证可复现构建：各 Pass 允许使用运行期随机源进行多态随机化，相同源码、配置与工具链的多次构建可能生成不同 IR 与二进制产物，且当前不提供 `seed` 配置；同时保留「集合遍历顺序不得依赖 `HashMap`/`HashSet` 随机迭代顺序」的实现约定。
 - **BREAKING**：所有配置结构统一启用 `deny_unknown_fields`，未知字段现在会导致整份配置解析失败并回退内置默认配置（此前部分配置段静默忽略未知字段）；请清理拼写错误或失效字段。
-- 测试 harness：嵌套 Cargo 构建统一启用 `--locked`；rustflags 改用 `CARGO_ENCODED_RUSTFLAGS` 传递并保留宿主 flags；`opt` / 插件构建 / 端到端构建 / `cargo clean` 增加超时与输出尾部诊断；target 缓存加入覆盖构建参数与配置文件内容哈希的 `.config_stamp` 失效机制；`default_target()` 按宿主架构推导（Windows 默认 MSVC）；`remove_leak` 与 `rust_remove_panic` 的 Cargo e2e / stress / 交叉测试改用自包含内联 TOML 配置。
-- `ControlFlowEntanglement` 限制单次真实块候选模拟次数（32 → 8）、新增单函数累计模拟预算（4096），并对超过 512 块的函数禁用真实块/假回边模拟；函数纠缠后块数超过 `skip_total_blocks` 的 2 倍时截断后续站点并记录日志。
+- 测试 harness：嵌套 Cargo 构建统一启用 `--locked`；rustflags 改用 `CARGO_ENCODED_RUSTFLAGS` 传递并保留宿主 flags；`opt` / 插件构建 / 端到端构建 / `cargo clean` 增加超时与输出尾部诊断；target 缓存加入覆盖构建参数与配置文件内容哈希的 `.config_stamp` 失效机制；`remove_leak` 与 `rust_remove_panic` 的 Cargo e2e / stress / 交叉测试改用自包含内联 TOML 配置。
+- `ControlFlowEntanglement` 限制单次真实块候选模拟次数（8）、新增单函数累计模拟预算（4096），并对超过 512 块的函数禁用真实块/假回边模拟；函数内新增块总量由 `max_added_blocks` 预算逐站点预留控制，预算不足时跳过该站点并记录日志。
 - `ControlFlowFlattening` 将 case 值查找改为只读哈希索引，降低入口/分发/终结符改写路径上的线性查找开销（行为不变）。
 - 语义压测样例 `stress_cargo` 新增内嵌字节码 VM / 解释器负载，覆盖 CRC32 差分、宿主 FFI 回调、VM 符号导出嵌套调用、寄存器视图与错误语义检查。
 - rs2ir：临时 Cargo 工程清单加入空 `[workspace]` 表；锁定缓存按 `extra_deps` 哈希隔离；恢复锁缓存后以 `--locked` 构建，失败时清理失效缓存并去 `--locked` 重试重建；`OLLVM_TEST_TARGET` 非法值告警并忽略；cargo/rustc 命令增加 600 秒超时；`mem_builtins` 编译失败不再永久缓存；构建根目录、`target_cache` 与单元目录增加 canonicalize / 独占创建 / 符号链接防护。
@@ -43,7 +48,6 @@
 - `[rust_toolchain]` 校验按安全边界放宽并统一为 Path 语义：`toolchain` 接受安全字符集 `[A-Za-z0-9._-]`（1~64 字节，首字符不得为 `-` / `+`），允许 `my-toolchain` 等自定义名；`target` 允许架构段内出现 `.`（`thumbv8m.main` / `thumbv8m.base`），仍拒绝整体 `.` / `..` 段与路径分隔符；`target_dir` 改为按 `Path` 语义校验（当前宿主平台的绝对路径、无 NUL / 空段 / `.` / `..` 段），空格、非 ASCII 与 `+` / `@` 等普通字符不再被拒绝。
 - `target_func` 规则引擎：`scope` 新增 `unspecified`（别名 `unknown` / `plain`）；路径段解析不再受 64 段上限截断；首个命中的全 Pass 通配规则遮蔽后续专用规则时输出告警，提示专用配置不会生效。
 - 配置解析失败改为 error 级日志，并输出配置文件路径、首个错误行的行号 / 列号与内容摘要（超长行截断），便于直接定位拼写或类型错误。
-- 数值字段的负值不再静默截断：`u8` / `usize` 负值告警后按 `0` 处理（阈值类字段的 `0` 表示无上限），`Option<u8>` 按 `0` 处理，`Option<usize>` 告警后回退为未设置并继承全局默认。
 - `SymbolTarget::from_triple` 现在把 `*-uefi` 与 `*-cygwin` 也识别为 COFF（PE 目标文件格式），并修正原先的 `cygnus` 笔误；WebAssembly 目标不再借用 ELF / Mach-O / COFF 白名单并集（wasm 没有系统动态库解析）。
 - 测试 harness：`-Z build-std` 仅在目标标准库未安装时启用（按 `(toolchain, target)` 探测 `<target-libdir>` 并进程内缓存），可用 `OLLVM_TEST_FORCE_BUILD_STD=1` 强制；`default_target()` 改用 `rustc -vV` 的 `host:` 三元组（rustc 不可用时回退编译期推导）；原生 Windows 上 `run_opt` / `get_plugin_dylib` 快速失败并给出运行 `--lib`、WSL2 或交叉测试的指引。
 - 工具链规则表的版本区间改为半开区间 `[start, next_start)`，上界由下一个 LLVM 版本的起点推导；CI 的 MSRV 任务改用 LLVM 21 验证（Rust 1.92 自带 LLVM 21），Linux LLVM 21 测试任务强制启用 `-Z build-std` 以保留全量覆盖。
@@ -72,10 +76,10 @@
 - 修复 `AffineEncoding` 在重编码结果位型恰为已有编码 SSA 值时覆盖其密钥映射导致后续使用者按错误密钥解码的问题；冲突时现复制独立 SSA 值并绑定新密钥，同时清理被替换指令的过期缓存。
 - 修复 `AffineEncoding` 将 i64 大移位量常量截断为 `u32` 后误判为合法移位并改写的问题，以及未跳过不可达块、失败路径已插入指令仍按未修改返回 `PreservedAnalyses::All` 的问题。
 - 修复 `AntiDisassembly` 对非 UTF-8 函数名使用 lossy 字符串回查导致 panic/进程 abort 的问题（现保留原始函数句柄），并修正 `landingpad` 门控只检查首条指令遗漏前导 PHI、token 仅检查结果类型遗漏操作数的问题；模块目标架构与 rs2ir 编译目标不一致或模板不含内联汇编时现报错并跳过注入。
-- 修复配置数值字段越界或为负数时反序列化直接失败导致整份配置回退默认、重新启用显式禁用 Pass 的问题；`u8` / `usize` 及对应规则覆盖字段现接受有符号整数并饱和截断，再由 `finalize()` 归一。
+- 修复配置数值字段越界或为负数时反序列化直接失败导致整份配置回退默认、重新启用显式禁用 Pass 的问题；`u8` / `usize` 及对应规则覆盖字段现接受有符号整数：`u8` 饱和到 `0..=255`，`usize` 负值告警后按 `0` 处理（`skip_total_blocks` 的 `0` 表示无上限，`skip_total_insts` 的 `0` 表示跳过所有非空函数），`Option<usize>` 负值告警后回退为未设置并继承全局默认，随后由 `finalize()` 归一。
 - 修复 `target_func` 规则的 `func` 与 `path` 段未裁剪首尾空白、空白项被静默保留导致匹配失败的问题；空白项现在会告警并丢弃。
 - 修复 Mach-O 目标错误剥离符号前导 `_`（如将 `_exit` 错解析为 `exit`、`__cxa_atexit` 错解析为 `_cxa_atexit`）的问题；`__imp_` / `_imp_` 前缀仅对 COFF 生效，ELF 非默认版本 `foo@VER` 不再盲目截断为 `foo`。
-- 修复非 Windows 宿主错误接受 Windows 盘符 / UNC 路径作为 `rust_toolchain.target_dir` 的问题；Windows 宿主现将路径段中的 `~`（8.3 短路径，如 `RUNNER~1`）视为合法，并确保默认临时目录回退值通过 `is_valid_target_dir` 校验。
+- 修复非 Windows 宿主错误接受 Windows 盘符 / UNC 路径作为 `rust_toolchain.target_dir` 的问题；默认临时目录回退值同样通过 `is_valid_target_dir` 校验。
 - 修复全局符号解析缓存通过 `Box::leak` 永久泄漏的问题，改为容量上限 65536 的有界 `Arc` 缓存。
 - 修复系统库白名单 LZ4 解压失败时 panic 的问题，现输出一次性告警并降级为空白名单。
 - 脱敏配置告警日志：配置文件路径仅显示文件名，`remove_leak` / `slice_obfuscation` 不再回显正则、substrings、Base64 与 subarr 原值，`rust_toolchain.target_dir` / `toolchain` / `target` 不再回显原值。

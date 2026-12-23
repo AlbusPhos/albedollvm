@@ -10,7 +10,7 @@
 
 显式配置读取或 TOML 解析失败时输出 error 级日志（包含配置文件路径、首个错误行的行号 / 列号与内容摘要）并直接回退内置默认配置（不会再尝试当前目录的 `ollvm.toml`）。配置在插件进程内通过 `LazyLock` 只加载一次，并依次调用各模块的 `finalize()` 做校验与归一。
 
-所有配置结构体（顶层 `OllvmConfig`、各 Pass 配置段、`[[target_func.rules]]` 与各规则条目）均启用 `deny_unknown_fields`：出现未知字段时整份配置在 TOML 解析阶段即被拒绝并回退内置默认配置，不会静默忽略拼写错误或已移除字段。配置告警日志仅输出文件名、规则名 / 索引、长度与脱敏摘要，不回显完整路径、正则表达式或 Base64 原值。
+所有配置结构体（顶层 `OllvmConfig`、各 Pass 配置段、`[[target_func.rules]]` 与各规则条目）均启用 `deny_unknown_fields`：出现未知字段时整份配置在 TOML 解析阶段即被拒绝并回退内置默认配置，不会静默忽略拼写错误或已移除字段。一般配置告警日志仅输出文件名、规则名 / 索引、长度与脱敏摘要，不回显完整路径、正则表达式或 Base64 原值；只有配置文件解析失败（error 级）会输出配置文件路径及首个错误行的行号 / 列号与内容摘要，便于直接定位问题。
 
 完整示例配置见仓库根目录的 [`ollvm.toml`](../ollvm.toml)。
 
@@ -125,10 +125,11 @@ pred_level = "mixed"
 | `resolve_declare` | `level: Option<u8>`：覆盖规则等级 `0..=3`，越界在 `finalize()` 中截断为 `3`；未设置时回退 `[resolve_declare].other_level` |
 | `basic_block_split` | 见下方规则覆盖字段表；空表 `{}` 表示显式启用但完全继承 `[basic_block_split]` |
 | `control_flow_entanglement` | 见下方规则覆盖字段表；空表 `{}` 表示显式启用但完全继承 `[control_flow_entanglement]` |
-| `control_flow_flattening` | `skip_total_blocks`、`max_native_switch_cases`、`max_fix_stack_iters`、`decoy_cases_pct`、`dispatch`（均为可选覆盖；未设置继承 `[control_flow_flattening]`，详见 [control_flow_flattening.md](passes/control_flow_flattening.md)） |
+| `control_flow_flattening` | `skip_total_blocks`、`max_native_switch_cases`、`max_total_switch_cases`、`max_fix_stack_iters`、`decoy_cases_pct`、`dispatch`（均为可选覆盖；未设置继承 `[control_flow_flattening]`，详见 [control_flow_flattening.md](passes/control_flow_flattening.md)） |
 | `anti_disassembly` | `insert_count_max`、`insert_pct`、`asm_count`、`asm_garbage`（均为可选覆盖；未设置继承 `[anti_disassembly]`，详见 [anti_disassembly.md](passes/anti_disassembly.md)） |
 | `mixed_boolean_arithmetic` | `skip_total_insts`、`max_replaced_insts`、`inst_pct`、`simd_enabled`、`poison_refinement_enabled`（均为可选覆盖；未设置继承 `[mixed_boolean_arithmetic]`，详见 [mixed_boolean_arithmetic.md](passes/mixed_boolean_arithmetic.md)） |
-| `affine_encoding` | `skip_total_insts`、`max_replaced_insts`、`encode_pct`、`rekey_pct`（均为可选覆盖；未设置继承 `[affine_encoding]`，详见 [affine_encoding.md](passes/affine_encoding.md)） |
+| `affine_encoding` | `skip_total_insts`、`max_replaced_insts`、`encode_pct`、`rekey_pct`、`poison_refinement_enabled`（均为可选覆盖；未设置继承 `[affine_encoding]`，详见 [affine_encoding.md](passes/affine_encoding.md)） |
+| `rust_remove_panic` | `mode`、`exit_code`（均为可选覆盖；未设置继承 `[rust_remove_panic]`，详见 [rust_remove_panic.md](passes/rust_remove_panic.md)） |
 
 `basic_block_split` 规则可覆盖字段（未设置字段继承全局 `[basic_block_split]`）：
 
@@ -143,6 +144,7 @@ pred_level = "mixed"
 | 字段 | 类型 | 说明 |
 |---|---|---|
 | `skip_total_blocks` | `Option<usize>` | 匹配函数原始基本块数上限；超过则整函数跳过，`0` 表示无上限 |
+| `max_added_blocks` | `Option<usize>` | 单函数新增块预算硬上限（trampoline、twin 与克隆垃圾块）；`0` 表示不处理站点 |
 | `uncond_pct` | `Option<u8>` | 无条件 `br` 参与普通谓词守卫的概率（0..=100，越界截断） |
 | `pred_level` | `Option<"fast" / "medium" / "heavy" / "mixed">` | 不透明谓词强度层级 |
 | `real_block_pct` | `Option<u8>` | 假分支改用随机真实块作为目标的概率（0..=100，越界截断；未命中回退生成垃圾块） |
@@ -151,7 +153,7 @@ pred_level = "mixed"
 | `invoke_pct` | `Option<u8>` | `invoke` 正常边 trampoline 纠缠的概率（0..=100，越界截断） |
 | `twin_pct` | `Option<u8>` | 无条件边改写为运行期语义双胞胎分支的概率（0..=100，越界截断） |
 
-`[basic_block_split]` 的 `enabled` 与 `other_pct` 是 Pass 级/未命中规则时的全局字段，不能写入 `basic_block_split` 规则表；`[control_flow_entanglement]`、`[control_flow_flattening]`、`[anti_disassembly]`、`[mixed_boolean_arithmetic]` 与 `[affine_encoding]` 的 `enabled`、`other_pct` 同样不能写入各自规则表。
+`[basic_block_split]` 的 `enabled` 与 `other_pct` 是 Pass 级/未命中规则时的全局字段，不能写入 `basic_block_split` 规则表；`[control_flow_entanglement]`、`[control_flow_flattening]`、`[anti_disassembly]`、`[mixed_boolean_arithmetic]`、`[affine_encoding]` 与 `[rust_remove_panic]` 的 `enabled`、`other_pct`（`rust_remove_panic` 为 `enabled`）同样不能写入各自规则表。
 
 > `bbs` 与 `cfe` 是两个独立 Pass：`passes = { basic_block_split = {...} }` 只把函数显式分配给 `bbs`，会让 `cfe` 认为函数已被指定给其他 Pass 而跳过；需要同时生效时请在同一规则中同时列出两个键（或使用空 `passes` 通配规则）。推荐 `-C passes=bbs,cfe`。
 
@@ -164,9 +166,30 @@ pred_level = "mixed"
 - 未命中任何规则时返回 `Abstain`，交由 Pass 自身的 `other_pct` 概率参数决定；
 - `func` 与 `path` 均为空的规则会在 `finalize()` 中被忽略；`func` 与 `path` 各段在 `finalize()` 中做首尾空白裁剪，裁剪后为空的项会告警并丢弃（规则因此无目标的按空规则忽略）；Pass 专有配置按各自规则在 `finalize()` 中校验与截断。
 
+### Pass 关键配置字段
+
+各 Pass 的完整字段与行为见对应 `docs/passes/<pass>.md`；此处汇总默认值，便于与 `ollvm.toml` 对照：
+
+| 配置段 | 字段 | 默认值 | 说明 |
+|---|---|---|---|
+| `[resolve_declare]` | `whitelist` | `"strict"` | 系统库白名单强制程度：`strict` / `extra` / `off` |
+| `[resolve_declare]` | `resolve_dso_local` | `false` | 是否解析 `dso_local` 外部声明 |
+| `[resolve_declare]` | `resolve_delay_load` | `false` | 是否解析 COFF delayed-load 槽（`__imp_load_*`） |
+| `[rust_remove_panic]` | `redirect_indirect` | `false` | 把保留的 panic 声明的间接引用重定向到内部终止桩 |
+| `[affine_encoding]` | `poison_refinement_enabled` | `false` | 是否允许合法的 poison refinement（丢弃 `nsw` / `nuw` / `samesign`） |
+| `[control_flow_flattening]` | `max_total_switch_cases` | `4096` | 函数内全部原生 switch 的 case 总数上限；`0` 表示无上限 |
+| `[control_flow_entanglement]` | `max_added_blocks` | `384` | 单函数新增块预算硬上限；`0` 表示不处理站点 |
+| `[slice_obfuscation]` | `max_bytes` | `4096` | 单个常量参与混淆的最大字节数；`0` 表示不限制 |
+| `[slice_obfuscation]` | `other_pct_wide` | `0` | 16/32/64/128-bit 元素的未命中抽样概率；`0` 仅抽样 8-bit |
+| `[anti_disassembly]` | `entry_required` | `true` | 入口块不满足注入条件时是否跳过整函数 |
+
+`[[slice_obfuscation.rules]]` 的 `max_bytes` 可覆盖全局值（`0` 表示该规则不限制）。
+
+> `skip_total_blocks` 的 `0` 在 `[basic_block_split]`、`[control_flow_entanglement]`、`[control_flow_flattening]`（及规则覆盖）中表示「无上限」；而 `[mixed_boolean_arithmetic]` / `[affine_encoding]` 的 `skip_total_insts = 0` 仍表示「跳过所有非空函数」，两者语义不同。
+
 ## 配置编写规范（贡献者）
 
 配置结构体需使用 `#[serde(default)]` 并手写 `impl Default`，统一加 `deny_unknown_fields` 拒绝未知字段；校验与归一放在 `finalize()` 中（只告警并就地修正，禁止 panic）。完整规范见 [CONTRIBUTING.md](../CONTRIBUTING.md) §4.1。
 
 - 数值字段（`u8` / `usize` 及其可选规则覆盖字段）反序列化时接受越界或负数值并饱和截断，随后由各配置段 `finalize()` 继续归一（如百分比截断至 `0..=100`）；只有语法或类型错误（如字符串写在整数字段）才会触发整份配置回退默认值。
-- 负值不再静默截断：`u8` / `usize` 负值会告警并按 `0` 处理（阈值类字段的 `0` 表示「无上限」），`Option<u8>` 负值按 `0` 处理，`Option<usize>` 负值告警并回退为未设置（继承全局默认）。
+- 负值不再静默截断：`u8` / `usize` 负值会告警并按 `0` 处理（`skip_total_blocks` 的 `0` 表示「无上限」，`skip_total_insts` 的 `0` 表示「跳过所有非空函数」），`Option<u8>` 负值按 `0` 处理，`Option<usize>` 负值告警并回退为未设置（继承全局默认）。
