@@ -76,7 +76,7 @@ pub struct BasicBlockSplitConfig {
     /// 单函数目标新增块预算利用率 (0..=100)；0 表示不切分。
     #[serde(deserialize_with = "crate::utils::conf::clamped_de::u8")]
     pub split_pct: u8,
-    /// 函数原始基本块数超过该值时整函数跳过（安全阀）；`0` 表示跳过所有非空函数。
+    /// 函数原始基本块数超过该值时整函数跳过（安全阀）；`0` 表示无上限。
     #[serde(deserialize_with = "crate::utils::conf::clamped_de::usize")]
     pub skip_total_blocks: usize,
 }

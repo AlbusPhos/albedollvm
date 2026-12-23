@@ -140,9 +140,84 @@ impl FuncletCache {
     ) -> bool {
         unsafe { self.funclet_map(function).contains_key(&block) }
     }
+
+    /// 丢弃指定函数的缓存映射；插入新块或改写 CFG 后必须调用以强制重建。
+    pub(crate) fn invalidate(&mut self, function: LLVMValueRef) {
+        self.maps.remove(&function);
+    }
+
+    /// 在指定指令前构建调用（可带实参）；funclet 内自动附带 `"funclet"` bundle。
+    ///
+    /// # Safety
+    ///
+    /// `ctx_ref`、`callee_fn_ref`、`insert_before_inst` 与 `insert_bb` 必须属于同一
+    /// 存活 `LLVMContext`，且 `insert_before_inst` 位于 `insert_bb` 内；`args` 中的值
+    /// 需与调用处于同一上下文并在调用构建期间存活；`call_name` 需在调用期间有效。
+    pub(crate) unsafe fn build_call(
+        &mut self,
+        ctx_ref: LLVMContextRef,
+        callee_fn_ref: LLVMValueRef,
+        args: &mut [LLVMValueRef],
+        insert_before_inst: LLVMValueRef,
+        insert_bb: LLVMBasicBlockRef,
+        call_name: &CStr,
+    ) -> Option<LLVMValueRef> {
+        unsafe {
+            let parent_fn = LLVMGetBasicBlockParent(insert_bb);
+            let pad_opt = if !parent_fn.is_null() {
+                self.funclet_pad(parent_fn, insert_bb)
+            } else {
+                None
+            };
+
+            let builder = RawBuilder::new(ctx_ref)?;
+            builder.position_before(insert_before_inst);
+
+            let fn_ty = LLVMGlobalGetValueType(callee_fn_ref);
+            let arg_count = args.len() as u32;
+            let call_ref = if let Some(mut pad_inst) = pad_opt {
+                let tag = b"funclet";
+                let bundle = RawOperandBundle::new(tag, std::slice::from_mut(&mut pad_inst))?;
+                let mut bundles = [bundle.as_raw()];
+                LLVMBuildCallWithOperandBundles(
+                    builder.as_raw(),
+                    fn_ty,
+                    callee_fn_ref,
+                    args.as_mut_ptr(),
+                    arg_count,
+                    bundles.as_mut_ptr(),
+                    1,
+                    call_name.as_ptr(),
+                )
+            } else {
+                LLVMBuildCallWithOperandBundles(
+                    builder.as_raw(),
+                    fn_ty,
+                    callee_fn_ref,
+                    args.as_mut_ptr(),
+                    arg_count,
+                    std::ptr::null_mut(),
+                    0,
+                    call_name.as_ptr(),
+                )
+            };
+
+            if call_ref.is_null() {
+                None
+            } else {
+                Some(call_ref)
+            }
+        }
+    }
 }
 
 /// 在指定指令前构建无参调用；funclet 内自动附带 `"funclet"` operand bundle。
+///
+/// # Safety
+///
+/// `ctx_ref`、`callee_fn_ref`、`insert_before_inst` 与 `insert_bb` 必须属于同一
+/// 存活 `LLVMContext`，且 `insert_before_inst` 位于 `insert_bb` 内；`call_name`
+/// 需在调用期间有效。
 pub(crate) unsafe fn build_funclet_call(
     ctx_ref: LLVMContextRef,
     callee_fn_ref: LLVMValueRef,
@@ -152,48 +227,13 @@ pub(crate) unsafe fn build_funclet_call(
     call_name: &CStr,
 ) -> Option<LLVMValueRef> {
     unsafe {
-        let parent_fn = LLVMGetBasicBlockParent(insert_bb);
-        let pad_opt = if !parent_fn.is_null() {
-            funclet_cache.funclet_pad(parent_fn, insert_bb)
-        } else {
-            None
-        };
-
-        let builder = RawBuilder::new(ctx_ref)?;
-        builder.position_before(insert_before_inst);
-
-        let fn_ty = LLVMGlobalGetValueType(callee_fn_ref);
-        let call_ref = if let Some(mut pad_inst) = pad_opt {
-            let tag = b"funclet";
-            let bundle = RawOperandBundle::new(tag, std::slice::from_mut(&mut pad_inst))?;
-            let mut bundles = [bundle.as_raw()];
-            LLVMBuildCallWithOperandBundles(
-                builder.as_raw(),
-                fn_ty,
-                callee_fn_ref,
-                std::ptr::null_mut(),
-                0,
-                bundles.as_mut_ptr(),
-                1,
-                call_name.as_ptr(),
-            )
-        } else {
-            LLVMBuildCallWithOperandBundles(
-                builder.as_raw(),
-                fn_ty,
-                callee_fn_ref,
-                std::ptr::null_mut(),
-                0,
-                std::ptr::null_mut(),
-                0,
-                call_name.as_ptr(),
-            )
-        };
-
-        if call_ref.is_null() {
-            None
-        } else {
-            Some(call_ref)
-        }
+        funclet_cache.build_call(
+            ctx_ref,
+            callee_fn_ref,
+            &mut [],
+            insert_before_inst,
+            insert_bb,
+            call_name,
+        )
     }
 }

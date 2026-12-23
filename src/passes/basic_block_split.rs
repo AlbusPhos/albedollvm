@@ -21,7 +21,7 @@ use llvm_pass::{BasicBlockExt, InstructionExt, ModulePass, ModuleRef, PreservedA
 use crate::utils::conf::CONFIG;
 use crate::utils::conf::basic_block_split::BasicBlockSplitConfig;
 use crate::utils::conf::target_func::{FuncSymbol, PassRule, TargetDecision};
-use crate::utils::ir_utils::{block_is_blocked, function_has_enum_attribute, is_landing_pad_block};
+use crate::utils::ir_utils::function_has_enum_attribute;
 use crate::*;
 
 pub const PASS_NAME: &str = "BasicBlockSplit";
@@ -30,8 +30,9 @@ const RULE_NAME: &str = "basic_block_split";
 
 /// 每个切分子段的最小指令数（结构不变量，不作为配置暴露）。
 const MIN_SEGMENT_INSTS: usize = 2;
-/// 基本块参与切分所需最小指令数（至少能切出两段并留有余量；不含 PHI/dbg/alloca 与终结符）。
-const MIN_BLOCK_INSTS: usize = 2 * MIN_SEGMENT_INSTS + 1;
+/// 基本块参与切分所需最小指令数（恰好能切出两段；不含 PHI/dbg/alloca、
+/// 入口 / pad 钉住指令与终结符）。
+const MIN_BLOCK_INSTS: usize = 2 * MIN_SEGMENT_INSTS;
 
 /// 按 `split_pct` 计算单函数目标新增块预算（向上取整）。
 fn target_budget(max_added_blocks: usize, split_pct: u8) -> usize {
@@ -123,30 +124,24 @@ fn should_skip_function<'ctx>(tag: &str, func: FunctionValue<'ctx>, func_name: &
         pdebug!(tag, "函数 {} 跳过: 没有任何基本块", func_name);
         return true;
     }
-    // 入口专用 intrinsic 在入口块切分后会被移入子块，verifier 会拒绝。
-    if func
-        .get_basic_blocks()
-        .iter()
-        .any(|bb| bb.get_instructions().any(is_entry_only_intrinsic_call))
-    {
-        pdebug!(
-            tag,
-            "函数 {} 跳过: 含入口块专用 intrinsic llvm.localescape",
-            func_name
-        );
-        return true;
-    }
 
     false
 }
 
-/// 是否为入口块专用 intrinsic 调用（目前覆盖 `llvm.localescape`）。
-fn is_entry_only_intrinsic_call(inst: InstructionValue<'_>) -> bool {
+/// 入口块必须原地保留的指令：静态 alloca 与入口专用 intrinsic
+/// （`llvm.localescape` / `llvm.stackprotector` / `llvm.coro.*`）。
+///
+/// 这些指令被切分移入子块后 verifier 会拒绝（localescape 的静态 alloca 必须在
+/// 入口块、coro.id 必须位于协程入口序列），因此入口块合法切点严格位于最后一条
+/// 此类指令之后。
+fn is_entry_pinned(inst: InstructionValue<'_>) -> bool {
     let raw = inst.as_value_ref();
-    // SAFETY: inst 是存活指令；名称字节仅在调用期间借用。
+    // SAFETY: inst 是存活指令；被调名称字节仅在调用期间借用。
     unsafe {
-        if LLVMGetInstructionOpcode(raw) != LLVMOpcode::LLVMCall {
-            return false;
+        match LLVMGetInstructionOpcode(raw) {
+            LLVMOpcode::LLVMAlloca => return true,
+            LLVMOpcode::LLVMCall => {}
+            _ => return false,
         }
         let called = LLVMGetCalledValue(raw);
         if called.is_null() {
@@ -159,16 +154,67 @@ fn is_entry_only_intrinsic_call(inst: InstructionValue<'_>) -> bool {
         }
         let name = std::slice::from_raw_parts(name_ptr as *const u8, name_len);
         name.starts_with(b"llvm.localescape")
+            || name.starts_with(b"llvm.stackprotector")
+            || name.starts_with(b"llvm.coro.")
     }
 }
 
-/// 检查函数原始块数是否超过 `skip_total_blocks` 安全阈值。
+/// EH pad 指令：必须是所在块的首条非 PHI 指令，切分只能发生在它之后。
+fn is_eh_pad_instruction(opcode: LLVMOpcode) -> bool {
+    matches!(
+        opcode,
+        LLVMOpcode::LLVMLandingPad | LLVMOpcode::LLVMCatchPad | LLVMOpcode::LLVMCleanupPad
+    )
+}
+
+/// 收集基本块内允许移动的指令区间 `[floor, terminator)`；不可切时返回 `None`。
+///
+/// `floor` 取首个合法插入点与“必须钉在块首的指令”之后位置的较大者：
+/// 入口块钉住 [`is_entry_pinned`]，EH pad 块钉住 pad 指令。`catchswitch` 块整体
+/// 不切；其余终结符（含 `invoke` / `callbr` / `indirectbr` / `resume` /
+/// `catchret` / `cleanupret`）始终留在尾块，因此不限制切点。`musttail` 调用要求
+/// 紧跟 `ret`，而切分保证尾段至少 `MIN_SEGMENT_INSTS` 条指令，故二者不会被分开。
+fn splittable_range<'ctx>(
+    bb: BasicBlock<'ctx>,
+    is_entry: bool,
+) -> Option<Vec<InstructionValue<'ctx>>> {
+    let all: Vec<InstructionValue<'ctx>> = bb.get_instructions().collect();
+    let mut floor = 0usize;
+    let mut term = all.len();
+    for (idx, inst) in all.iter().enumerate() {
+        let raw = inst.as_value_ref();
+        // SAFETY: inst 是块内存活指令。
+        let opcode = unsafe { LLVMGetInstructionOpcode(raw) };
+        if opcode == LLVMOpcode::LLVMCatchSwitch {
+            return None;
+        }
+        if inst.is_terminator() {
+            term = idx;
+            break;
+        }
+        if (is_entry && is_entry_pinned(*inst)) || is_eh_pad_instruction(opcode) {
+            floor = idx + 1;
+        }
+    }
+    let start = bb.first_non_phi_or_dbg_or_alloca()?;
+    let start_ref = start.as_value_ref();
+    let start_idx = all
+        .iter()
+        .position(|inst| inst.as_value_ref() == start_ref)?;
+    let from = floor.max(start_idx);
+    (from < term).then(|| all[from..term].to_vec())
+}
+
+/// 检查函数原始块数是否超过 `skip_total_blocks` 安全阈值；`0` 表示无上限。
 fn exceeds_skip_total_blocks<'ctx>(
     tag: &str,
     func: FunctionValue<'ctx>,
     func_name: &str,
     skip_total_blocks: usize,
 ) -> bool {
+    if skip_total_blocks == 0 {
+        return false;
+    }
     let block_count = func.count_basic_blocks() as usize;
     if block_count > skip_total_blocks {
         pdebug!(
@@ -184,32 +230,15 @@ fn exceeds_skip_total_blocks<'ctx>(
     false
 }
 
-/// 收集可切分块（按指令数降序）。切分点为 `[start, terminator)` 范围内的累计下标。
+/// 收集可切分块（按可切区间指令数降序）。切分点为区间内的累计下标。
 fn collect_splittable_blocks(func: FunctionValue) -> Vec<(BasicBlock, Vec<InstructionValue>)> {
+    let entry = func.get_first_basic_block();
+    let entry_ptr = entry.map(|bb| bb.as_mut_ptr());
     let mut candidates = Vec::new();
     for bb in func.get_basic_blocks() {
-        if is_landing_pad_block(bb) || block_is_blocked(bb) {
-            continue;
-        }
-        let Some(start) = bb.first_non_phi_or_dbg_or_alloca() else {
+        let Some(insts) = splittable_range(bb, Some(bb.as_mut_ptr()) == entry_ptr) else {
             continue;
         };
-        let start_ref = start.as_value_ref();
-        let mut insts = Vec::new();
-        let mut started = false;
-        for inst in bb.get_instructions() {
-            if !started {
-                if inst.as_value_ref() == start_ref {
-                    started = true;
-                } else {
-                    continue;
-                }
-            }
-            if inst.is_terminator() {
-                break;
-            }
-            insts.push(inst);
-        }
         if insts.len() >= MIN_BLOCK_INSTS {
             candidates.push((bb, insts));
         }

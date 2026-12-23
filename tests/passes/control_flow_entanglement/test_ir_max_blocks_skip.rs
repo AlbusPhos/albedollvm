@@ -10,7 +10,7 @@
 
 //
 // 场景：块数超过 skip_total_blocks 的函数整函数跳过（loopy 有 3 块，
-// 上限设 2）；块数不超限的 two_block 正常纠缠。
+// 上限设 2）；块数不超限的 two_block 正常纠缠；`0` 表示无上限，loopy 照常纠缠。
 
 #[path = "../../common/mod.rs"]
 mod common;
@@ -55,5 +55,18 @@ fn run() {
     assert!(
         two_block.contains("cfe.pred") && two_block.contains("blk_"),
         "块数不超限的函数应正常纠缠:\n{two_block}"
+    );
+
+    let unlimited_toml = toml.replace("skip_total_blocks = 2", "skip_total_blocks = 0");
+    let (ir, _logs) = common::run_opt(
+        "control_flow_entanglement",
+        "cfe.ll",
+        "cfe,verify",
+        &unlimited_toml,
+    );
+    let loopy = func_region(&ir, "loopy");
+    assert!(
+        loopy.contains("cfe.pred"),
+        "skip_total_blocks = 0 表示无上限，loopy 应正常纠缠:\n{loopy}"
     );
 }

@@ -309,6 +309,10 @@ name = "basic_block_split_ir_max_blocks_skip"
 path = "tests/passes/basic_block_split/test_ir_max_blocks_skip.rs"
 
 [[test]]
+name = "basic_block_split_ir_unlimited_blocks"
+path = "tests/passes/basic_block_split/test_ir_unlimited_blocks.rs"
+
+[[test]]
 name = "basic_block_split_ir_budget_split_pct"
 path = "tests/passes/basic_block_split/test_ir_budget_split_pct.rs"
 
@@ -421,6 +425,10 @@ path = "tests/passes/control_flow_entanglement/test_ir_clone_call_attrs.rs"
 [[test]]
 name = "control_flow_entanglement_ir_win_eh_gate"
 path = "tests/passes/control_flow_entanglement/test_ir_win_eh_gate.rs"
+
+[[test]]
+name = "control_flow_entanglement_ir_max_added_blocks_budget"
+path = "tests/passes/control_flow_entanglement/test_ir_max_added_blocks_budget.rs"
 
 [[test]]
 name = "control_flow_entanglement_ir_self_loop_fake_target"

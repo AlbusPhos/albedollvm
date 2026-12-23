@@ -51,6 +51,8 @@ pub enum PredLevel {
 pub struct ControlFlowEntanglementRuleConfig {
     #[serde(deserialize_with = "crate::utils::conf::clamped_de::opt_usize")]
     pub skip_total_blocks: Option<usize>,
+    #[serde(deserialize_with = "crate::utils::conf::clamped_de::opt_usize")]
+    pub max_added_blocks: Option<usize>,
     #[serde(deserialize_with = "crate::utils::conf::clamped_de::opt_u8")]
     pub uncond_pct: Option<u8>,
     pub pred_level: Option<PredLevel>,
@@ -72,6 +74,9 @@ impl ControlFlowEntanglementRuleConfig {
         let mut cfg = base.clone();
         if let Some(v) = self.skip_total_blocks {
             cfg.skip_total_blocks = v;
+        }
+        if let Some(v) = self.max_added_blocks {
+            cfg.max_added_blocks = v;
         }
         if let Some(v) = self.uncond_pct {
             cfg.uncond_pct = v;
@@ -131,10 +136,12 @@ pub struct ControlFlowEntanglementConfig {
     /// 未命中 target_func 规则的函数参与纠缠的概率 (0..=100)。
     #[serde(deserialize_with = "crate::utils::conf::clamped_de::u8")]
     pub other_pct: u8,
-    /// 函数原始基本块数超过该值时整函数跳过（安全阀；`0` 跳过所有非空函数）；
-    /// 改写后总块数超过 `2 × skip_total_blocks` 时停止后续站点。
+    /// 函数原始基本块数超过该值时整函数跳过（安全阀）；`0` 表示无上限。
     #[serde(deserialize_with = "crate::utils::conf::clamped_de::usize")]
     pub skip_total_blocks: usize,
+    /// 单函数新增块预算上限（trampoline、twin 与克隆垃圾块）；`0` 表示不处理站点。
+    #[serde(deserialize_with = "crate::utils::conf::clamped_de::usize")]
+    pub max_added_blocks: usize,
     /// 无条件 `br` 未被 `twin_pct` 命中时参与普通谓词守卫的概率 (0..=100)。
     #[serde(deserialize_with = "crate::utils::conf::clamped_de::u8")]
     pub uncond_pct: u8,
@@ -162,6 +169,7 @@ impl Default for ControlFlowEntanglementConfig {
             enabled: true,
             other_pct: 65,
             skip_total_blocks: SKIP_TOTAL_BLOCKS,
+            max_added_blocks: 384,
             uncond_pct: 70,
             pred_level: PredLevel::Mixed,
             real_block_pct: 75,

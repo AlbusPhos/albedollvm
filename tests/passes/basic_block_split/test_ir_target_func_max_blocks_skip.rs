@@ -8,7 +8,8 @@
 
 // tests/passes/basic_block_split/test_ir_target_func_max_blocks_skip.rs
 //
-// 场景：target_func 规则可覆盖 skip_total_blocks。
+// 场景：target_func 规则可覆盖 skip_total_blocks：有限阈值整函数跳过，
+// `0` 表示无上限、照常切分。
 
 #[path = "../../common/mod.rs"]
 mod common;
@@ -32,30 +33,29 @@ fn run() {
         skip_total_blocks = 512
 
         [[target_func.rules]]
-        func = "giant"
-        passes = { basic_block_split = { skip_total_blocks = 1000 } }
+        func = "loopy"
+        passes = { basic_block_split = { skip_total_blocks = 2 } }
 
         [[target_func.rules]]
-        func = "normal"
+        func = "long_straight"
         passes = { basic_block_split = { skip_total_blocks = 0 } }
     "#;
 
-    let (ir, _logs) = common::run_opt(
-        "basic_block_split",
-        "bbs_many_blocks.ll",
-        "bbs,verify",
-        toml,
+    let (ir, logs) = common::run_opt("basic_block_split", "bbs.ll", "bbs,verify", toml);
+
+    let loopy = func_region(&ir, "loopy");
+    assert!(
+        !loopy.contains("bbs.split"),
+        "规则覆盖 skip_total_blocks = 2 应跳过 3 块的 loopy:\n{loopy}"
+    );
+    assert!(
+        logs.contains("块数") && logs.contains("超过上限 2"),
+        "应输出块数上限跳过日志:\n{logs}"
     );
 
-    let giant = func_region(&ir, "giant");
+    let long_straight = func_region(&ir, "long_straight");
     assert!(
-        giant.contains("bbs.split"),
-        "规则覆盖 skip_total_blocks = 1000 应允许 giant 切分:\n{giant}"
-    );
-
-    let normal = func_region(&ir, "normal");
-    assert!(
-        !normal.contains("bbs.split"),
-        "规则覆盖 skip_total_blocks = 0 应跳过 normal:\n{normal}"
+        long_straight.contains("bbs.split"),
+        "规则覆盖 skip_total_blocks = 0 表示无上限，应切分:\n{long_straight}"
     );
 }

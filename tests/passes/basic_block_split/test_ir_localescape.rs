@@ -9,11 +9,22 @@
 // tests/passes/basic_block_split/test_ir_localescape.rs
 
 //
-// 场景：入口块含入口专用 intrinsic `llvm.localescape` 时，切分入口块会把该调用
-// 移入子块导致 verify 失败，因此整函数必须跳过。
+// 场景：入口块含入口专用 intrinsic `llvm.localescape` 时，入口块只在
+// localescape 与静态 alloca 之后切分（这些指令必须留在入口块），同一函数的
+// 普通块仍正常切分，全程 verify 通过。
 
 #[path = "../../common/mod.rs"]
 mod common;
+
+/// 截取 `from` 标记到 `to` 标记（不含）之间的 IR 片段。
+fn region<'a>(ir: &'a str, from: &str, to: &str) -> &'a str {
+    let start = ir
+        .find(from)
+        .unwrap_or_else(|| panic!("IR 中找不到 {from}:\n{ir}"));
+    let rest = &ir[start..];
+    let end = rest.find(to).unwrap_or(rest.len());
+    &rest[..end]
+}
 
 #[test]
 fn run() {
@@ -26,15 +37,25 @@ fn run() {
         skip_total_blocks = 512
     "#;
 
-    let (ir, logs) = common::run_opt("basic_block_split", "localescape.ll", "bbs,verify", toml);
+    let (ir, _logs) = common::run_opt("basic_block_split", "localescape.ll", "bbs,verify", toml);
 
+    let entry = region(&ir, "entry:", "body:");
     assert!(
-        logs.contains("入口块专用 intrinsic llvm.localescape"),
-        "应输出 localescape 跳过日志:\n{logs}"
+        !entry.contains("bbs.split"),
+        "入口块不应在 localescape / 静态 alloca 之前切分:\n{entry}"
     );
     assert!(
-        !ir.contains("bbs.split"),
-        "含 localescape 的函数不应被切分:\n{ir}"
+        entry.contains("llvm.localescape"),
+        "localescape 必须留在入口块:\n{entry}"
     );
-    assert!(ir.contains("call void (...) @llvm.localescape(ptr %slot)"));
+    assert!(
+        entry.contains("alloca i32"),
+        "静态 alloca 必须留在入口块:\n{entry}"
+    );
+
+    let body = &ir[ir.find("body:").expect("应保留 body 块")..];
+    assert!(
+        body.contains("bbs.split"),
+        "入口块之后的普通块应正常切分:\n{body}"
+    );
 }

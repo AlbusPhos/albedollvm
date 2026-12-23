@@ -29,14 +29,14 @@ skip_total_blocks = 4096
 | `other_pct` | `u8` | `65` | 未命中 `target_func` 规则的函数参与切分的概率（`0..=100`，越界截断）；`0` 表示不自动选函数 |
 | `max_added_blocks` | `usize` | `96` | 单函数新增**切分子块**预算硬上限；每次切分消耗 1 个预算，`0` 表示不切分 |
 | `split_pct` | `u8` | `75` | 单函数目标新增块预算利用率（`0..=100`，越界截断）；`0` 表示不切分 |
-| `skip_total_blocks` | `usize` | `4096` | 函数原始基本块数超过该值时整函数跳过（编译开销安全阀）；`0` 表示跳过所有非空函数 |
+| `skip_total_blocks` | `usize` | `4096` | 函数原始基本块数超过该值时整函数跳过（编译开销安全阀）；`0` 表示不设上限（负值告警后按 `0` 处理） |
 
 ### 内部切分策略
 
 以下结构参数为内部常量，不通过配置暴露：
 
 - `MIN_SEGMENT_INSTS = 2`：每个切分子段的最小指令数；
-- `MIN_BLOCK_INSTS = 5`：候选基本块最小指令数（不含 PHI / dbg / alloca 与终结符）。
+- `MIN_BLOCK_INSTS = 4`（`2 × MIN_SEGMENT_INSTS`）：候选基本块最小可切指令数（不含 PHI / dbg / alloca、入口与 pad 钉住指令、终结符）。
 
 选中函数后的切分流程：
 
@@ -52,6 +52,7 @@ skip_total_blocks = 4096
 
 | 块指令数 | 块容量 `cap` | 曲线目标刀数 |
 |---:|---:|---:|
+| 4 | 1 | 1 |
 | 5 | 1 | 1 |
 | 10 | 4 | 2 |
 | 20 | 9 | 3 |
@@ -65,8 +66,6 @@ skip_total_blocks = 4096
 
 整函数跳过：
 
-- 含入口块专用 intrinsic（如 `llvm.localescape`）的函数；
-
 - 只有声明、没有函数体的函数；
 - EH personality 例程（当前按名称跳过 `rust_eh_personality`）；
 - 带 `naked` 或 `returns_twice` 属性的函数；
@@ -75,13 +74,15 @@ skip_total_blocks = 4096
 - `target_func` 命中 `exclude = true` 规则，或命中仅指定给其他 Pass 的规则；
 - 未命中 `target_func` 规则且未通过 `other_pct` 抽样。
 
-其余函数始终按块过滤受限块：
+其余函数按块计算“可切区间”，不再整块拒绝：
 
-- 含 token 型指令（如 `catchpad` / `cleanuppad` 等 WinEH funclet）的块不参与切分；
-- 含 `musttail` 调用的块不参与切分；
-- 以 `invoke` / `catchswitch` / `cleanupret` / `catchret` / `resume` / `indirectbr` / `callbr` 终结的块不参与切分；
-- `landingpad` 块始终不切分；
-- 其余可切分块正常切分，PHI 节点由切分实现保证重连。
+- 入口块：静态 `alloca`、`llvm.localescape`、`llvm.stackprotector`、`llvm.coro.*` 等必须留在入口块的指令被钉住，合法切点严格位于最后一条钉住指令之后；
+- EH pad 块（`landingpad` / `catchpad` / `cleanuppad`）：pad 指令钉在块首，只切 pad 之后的后缀；
+- `catchswitch` 块整体不切分；
+- `invoke` / `callbr` / `indirectbr` / `resume` / `catchret` / `cleanupret` 终结的块可切分：终结符始终留在尾块，`unwind` 边与间接跳转目标不受影响；
+- 含 `musttail` 调用的块可切分：切分保证尾段至少 `MIN_SEGMENT_INSTS` 条指令，`musttail` 调用与 `ret` 始终同块相邻；
+- 带 `"funclet"` operand bundle 的调用可随切分移动（切分不跨出所在 funclet 区域）；
+- PHI 节点由切分实现保证重连。
 
 ## 与 `target_func` 的配合
 

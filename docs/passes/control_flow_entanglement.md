@@ -17,6 +17,7 @@ OLLVM_CONFIG=/path/to/ollvm.toml \
 enabled = true
 other_pct = 65
 skip_total_blocks = 4096
+max_added_blocks = 384
 uncond_pct = 70
 cond_br_pct = 70
 switch_pct = 70
@@ -30,7 +31,8 @@ real_block_pct = 75
 |---|---|---|---|
 | `enabled` | `bool` | `true` | 关闭时输出跳过日志并返回 |
 | `other_pct` | `u8` | `65` | 未命中 `target_func` 规则的函数参与纠缠的概率（`0..=100`，越界截断） |
-| `skip_total_blocks` | `usize` | `4096` | 函数原始基本块数超过该值时整函数跳过（安全阀）；改写过程中函数总块数超过 `2 × skip_total_blocks` 时停止后续站点；`0` 表示跳过所有非空函数 |
+| `skip_total_blocks` | `usize` | `4096` | 函数原始基本块数超过该值时整函数跳过（安全阀）；`0` 表示不设上限（负值告警后按 `0` 处理） |
+| `max_added_blocks` | `usize` | `384` | 单函数新增块预算硬上限（trampoline、twin 与克隆垃圾块），独立于 `skip_total_blocks`；站点处理前按最坏情况预留，放不下则跳过该站点，`switch` 目标数按剩余预算封顶；`0` 表示不处理站点 |
 | `uncond_pct` | `u8` | `70` | 无条件 `br` 不会被 `twin_pct` 命中时，参与普通不透明谓词守卫的概率（`0..=100`，越界截断） |
 | `cond_br_pct` | `u8` | `70` | 条件分支 `br i1` 参与 trampoline 纠缠的概率；两个目标边分别生成守卫 trampoline（`0..=100`，越界截断） |
 | `switch_pct` | `u8` | `70` | `switch` 参与目标 trampoline 纠缠的概率；仅改写出现次数为 1 的唯一后继目标，重复 case 目标保持直连（`0..=100`，越界截断） |
@@ -39,7 +41,7 @@ real_block_pct = 75
 | `pred_level` | `"fast"` / `"medium"` / `"heavy"` / `"mixed"` | `"mixed"` | 不透明谓词强度层级；`mixed` 按 `fast:medium:heavy = 4:2:1` 加权随机选择 |
 | `real_block_pct` | `u8` | `75` | 每条受守卫边的假分支目标使用同函数原始真实基本块的概率（`0..=100`，越界截断）。命中且存在满足 SSA/EH 约束的候选真实块时直接连到该真实块且不生成垃圾块；允许目标块含 PHI（补 `undef` incoming）；未命中、无候选、函数块数超过 512 或模拟预算耗尽时回退生成克隆垃圾块 |
 
-单函数改写过程中的布局上限见上表 `skip_total_blocks` 说明；达到上限后停止处理后续站点并记录日志，已处理站点保持完整改写，避免大函数在大量候选边下无界膨胀。
+单函数改写过程中的膨胀由上表 `max_added_blocks` 控制：站点处理前按最坏情况预留预算，剩余预算不足时跳过该站点并记录日志（不会中途留下半成品改写），`switch` 只按剩余预算改写目标数。`skip_total_blocks` 仅作为输入函数规模的跳过阈值，二者相互独立。
 
 ## 门控语义
 
@@ -50,6 +52,7 @@ real_block_pct = 75
 - 带 `naked` 或 `returns_twice` 属性的函数；
 - 没有任何基本块的函数；
 - 原始基本块数超过 `skip_total_blocks` 的函数；
+- 协程函数（含 `presplitcoroutine` 属性或 `llvm.coro.*` intrinsic）；
 - `target_func` 命中 `exclude = true` 规则，或命中仅指定给其他 Pass 的规则；
 - 未命中 `target_func` 规则且未通过 `other_pct` 抽样。
 
@@ -90,10 +93,10 @@ skip_total_blocks = 64
 pred_level = "heavy"
 ```
 
-可覆盖字段：`skip_total_blocks`、`uncond_pct`、`pred_level`、`real_block_pct`、`cond_br_pct`、`switch_pct`、`invoke_pct`、`twin_pct`。未设置的字段以及空表 `control_flow_entanglement = {}` 都继承全局 `[control_flow_entanglement]` 配置；`enabled` 与 `other_pct` 仅属于全局配置，不能在规则内覆盖。
+可覆盖字段：`skip_total_blocks`、`max_added_blocks`、`uncond_pct`、`pred_level`、`real_block_pct`、`cond_br_pct`、`switch_pct`、`invoke_pct`、`twin_pct`。未设置的字段以及空表 `control_flow_entanglement = {}` 都继承全局 `[control_flow_entanglement]` 配置；`enabled` 与 `other_pct` 仅属于全局配置，不能在规则内覆盖。
 - 只有第一条命中的启用规则生效；规则级配置只作用于该规则匹配到的函数，不会合并多条规则。
 - 只有存在需要不透明谓词的站点时才会编译并链接谓词桩；纯语义双胞胎站点无需谓词桩。谓词桩由 `rs2ir` 在 Pass 运行期编译，需要匹配的 Rust 工具链（触发 `-Z build-std` 回退时还需 `rust-src`）。生成 / 链接失败会记录错误并放弃本次改写。
-- 候选边按随机顺序处理；站点被概率选中后完整改写，但当函数总块数超过上表 `skip_total_blocks` 的 2 倍上限时截断后续站点并记录日志。
+- 候选边按随机顺序处理；站点被概率选中后完整改写，但受 `max_added_blocks` 预算约束，预算不足以预留站点时跳过该站点并记录日志。调试日志另输出每函数真实块统计（命中 / 512 块门控拦截 / 模拟预算耗尽 / 回退克隆）。
 - 与 `bbs` 常成对使用：仅显式列出 `basic_block_split` 的规则会把函数“指定给其他 Pass”，导致 `cfe` 跳过该函数；请在规则中同时列出两个 Pass 键或使用通配规则。
 
 ## 条件分支 / switch / invoke 的 trampoline 改写
@@ -103,7 +106,7 @@ pred_level = "heavy"
 - `invoke`：将正常目标改指向新的 trampoline（`unwind` 目标不变），并替换正常目标块中 PHI 的 incoming 前驱；守卫谓词调用显式附加 `nounwind`，避免在 invoke 正常路径引入新的异常边。
 - 每个被处理的站点会为所有选中的 trampoline 目标创建对应守卫，不会留下未被守卫的半成品 trampoline；trampoline 与克隆垃圾块受函数级总块数上限截断（见上表，在站点之间检查，已选中站点整体完成）。
 
-- 含 WinEH funclet / token 型指令（`catchpad` / `cleanuppad` / `catchswitch`、带 token 操作数的指令或 `catchret` / `cleanupret` 等）的函数整函数跳过：funclet 内调用必须携带 `"funclet"` operand bundle，注入谓词调用与跨 funclet 假边会破坏 WinEH 语义。
+- WinEH funclet 不再导致整函数跳过：`catchpad` / `cleanuppad` / `catchswitch` 等 pad 入口块不作为边源，funclet 区域内的普通块照常处理；funclet 内新增的谓词调用自动携带指向本 funclet pad 的 `"funclet"` operand bundle，假边目标被限制在同一 funclet 区域（或无 funclet 的普通区域），禁止跨 funclet 假边；插入新块后会重建 funclet 归属映射。
 
 ## 语义双胞胎分支（`twin_pct`）
 
@@ -124,14 +127,14 @@ pred_level = "heavy"
 - 目标块含 PHI 时，克隆假块/真实块假边作为新前驱会为 PHI 按后继边数补入对应 incoming（`undef`，运行期不会抵达该路径），确保 IR 合法。
 - 假块簇（内部 rich 档位）默认生成带多出口的随机子图：中间假块总是保留通往下一假块的路径，并以一定概率附带指向真实后继的出口；末尾假块至少包含真实后继与第二个不同目标（额外真实块、guard 源块回边或指向首假块的局部假环），绝不生成双目标相同或所有 case 指向同一目标的退化终结符。
 - 假块终结符完成后统一按实际后继边数同步所有目标块的 PHI incoming，支持 condbr/switch 同目标多边与回边。
-- `real_block_pct > 0` 时，假分支以该概率尝试改用同函数内的**原始真实基本块**作为目标：候选须非入口、非当前源块/真实后继、可达、非 token/EH pad 块且终结符不是 `unreachable`；允许含 PHI 的目标块（补 `undef` incoming）。随后按当前 CFG 模拟新增 `from -> target` 边并重算支配集，校验所有可达块的 SSA 操作数与 PHI incoming 支配关系仍成立；其中 `invoke` 结果只在正常边上可用，按正常边的边支配关系校验（避免从 unwind 路径进入使用 `invoke` 结果的普通块）。候选按循环头、多前驱汇合块、含 PHI 块加权选择，单次搜索最多随机尝试 8 个候选；当前函数块数或原始候选块数超过 512 时禁用真实块假边模拟与假回边模拟，直接回退到克隆垃圾块；单函数累计 SSA 支配模拟次数上限为 4096（含 `DomSummary` 计算与候选边模拟），耗尽后同样回退。命中后不生成克隆垃圾块。
-- 真实块命中时不生成垃圾块；未命中时每个受守卫边生成 `1..=3` 个克隆垃圾块；函数总块数超过上表总块数上限时截断后续站点并记录日志。无可行站点（如所有概率为 0 或未选中任何函数）时不链接谓词桩、不创建函数级 state / scratch 全局量，直接返回 `PreservedAnalyses::All`；一旦发生任何模块修改则返回 `PreservedAnalyses::None`。
+- `real_block_pct > 0` 时，假分支以该概率尝试改用同函数内的**原始真实基本块**作为目标：候选须非入口、非当前源块/真实后继、可达、非 token/EH pad 块、与源块处于同一 funclet 区域且终结符不是 `unreachable`；允许含 PHI 的目标块（补 `undef` incoming）。候选按循环头、多前驱汇合块、含 PHI 块加权选择：目标已支配源块（回边）或边已存在时直接接受，不模拟也不消耗尝试次数；其余候选按当前 CFG 模拟新增 `from -> target` 边并重算支配集，校验所有可达块的 SSA 操作数与 PHI incoming 支配关系仍成立（扫描跳过 CFE 自生成的 `__llvm_cfe_blk*` 内部指令）；其中 `invoke` 结果只在正常边上可用，按正常边的边支配关系校验（避免从 unwind 路径进入使用 `invoke` 结果的普通块）。单次搜索最多随机尝试 8 个候选；仅按**原始真实块数**判断 512 块门控（改写新增的假块不计入），超过时禁用真实块假边模拟与假回边模拟，直接回退到克隆垃圾块；函数内支配快照会缓存复用（仅在真实边插入后失效），单函数累计全量 SSA 支配模拟次数上限为 4096，耗尽后同样回退。命中后不生成克隆垃圾块。
+- 真实块命中时不生成垃圾块；未命中时每个受守卫边生成 `1..=3` 个克隆垃圾块；新增块受上表 `max_added_blocks` 预算约束，预算不足以预留站点时跳过该站点并记录日志。无可行站点（如所有概率为 0 或未选中任何函数）时不链接谓词桩、不创建函数级 state / scratch 全局量，直接返回 `PreservedAnalyses::All`；一旦发生任何模块修改则返回 `PreservedAnalyses::None`。
 - 不透明谓词桩链接后立即重命名为无共享语义的随机内部符号（`q<hex>_<idx>`），避免 `_llvm_pred_*` 等语义名出现在 IR / 符号表中。
 - 每个守卫的状态混合模板随机化（`xor` / `add` / `mul` / 复合运算、零扩展或符号扩展、额外 64 位混合），并随机选择谓词真值取反与分支标签顺序，避免全模块共享完全相同的 `load → xor → zext → call → icmp → br` 模式。
 
 ## 限制与注意
 
-- 新增块数受上表所述函数级总块数上限约束，但默认 `skip_total_blocks = 4096` 仍允许最多约 8192 块；默认五个边类型概率均为 `70`、`real_block_pct = 75`，启用后代码体积与编译开销会明显上升；需要控制规模时可降低各概率或通过 `target_func` / `skip_total_blocks` 限制作用范围。
+- 新增块数受上表 `max_added_blocks`（默认 `384`）约束；默认五个边类型概率均为 `70`、`real_block_pct = 75`，启用后代码体积与编译开销会明显上升；需要控制规模时可降低各概率或通过 `target_func` / `skip_total_blocks` / `max_added_blocks` 限制作用范围。
 - 谓词桩由 `rs2ir` 在首次需要改写时编译并缓存；生成/链接失败会记录错误、放弃本次改写并保守返回 `PreservedAnalyses::None`。
 - 垃圾块的副作用内容依赖“谓词恒真/恒假与分支标签顺序严格对应”这一不变量避免在运行期执行；修改谓词桩极性、极性选择或分支标签顺序时必须同步更新守卫方向断言测试与副作用回归测试。
 - 改写涉及函数控制流图时必须返回 `PreservedAnalyses::None`；实现位于 `src/passes/control_flow_entanglement.rs` 与 `src/utils/ir_utils/entangle.rs`，测试见 `tests/passes/control_flow_entanglement/`。

@@ -83,4 +83,10 @@ fn run() {
 
     let small = func_region(&ir, "small");
     assert!(!small.contains("bbs.split"), "过短函数不应被切分:\n{small}");
+
+    let four_inst = func_region(&ir, "four_inst_fn");
+    assert!(
+        four_inst.contains("bbs.split"),
+        "恰好 MIN_BLOCK_INSTS 条可切指令的块应被切分:\n{four_inst}"
+    );
 }

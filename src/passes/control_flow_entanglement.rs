@@ -14,24 +14,28 @@
 //! 双胞胎分支（无需谓词桩）。基础设施位于 [`crate::utils::ir_utils::entangle`]；
 //! 与 `basic_block_split` 组合时按 `-C passes=bbs,cfe` 顺序运行。
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 use lib_unknown::rand::core::{random, random_range};
 use llvm_pass::inkwell::basic_block::BasicBlock;
 use llvm_pass::inkwell::values::{AsValueRef, FunctionValue, InstructionValue};
 use llvm_pass::llvm_sys::LLVMOpcode;
-use llvm_pass::llvm_sys::core::{LLVMGetInstructionOpcode, LLVMSetSuccessor};
+use llvm_pass::llvm_sys::core::{
+    LLVMGetCalledValue, LLVMGetInstructionOpcode, LLVMGetValueName2, LLVMSetSuccessor,
+};
 use llvm_pass::{InstructionExt, ModulePass, ModuleRef, PreservedAnalyses};
 
 use crate::utils::conf::CONFIG;
-use crate::utils::conf::control_flow_entanglement::ControlFlowEntanglementConfig;
+use crate::utils::conf::control_flow_entanglement::{
+    BOGUS_MAX_BLOCKS, ControlFlowEntanglementConfig,
+};
 use crate::utils::conf::target_func::{FuncSymbol, PassRule, TargetDecision};
 use crate::utils::ir_utils::{
-    BOGUS_BLOCK_PREFIX, GuardContext, block_has_token, build_clone_pool, build_twin_pool,
-    create_scratch_global, create_state_global, create_trampoline, function_has_enum_attribute,
-    insert_opaque_guarded_edge, insert_runtime_twin_edge, is_blocking_terminator,
-    is_generated_bogus_block, is_landing_pad_block, link_predicates, pool_needs_scratch,
-    replace_phi_predecessor, strip_memory_effect_attributes,
+    BOGUS_BLOCK_PREFIX, FuncletCache, GuardContext, block_has_token, build_clone_pool,
+    build_twin_pool, create_scratch_global, create_state_global, create_trampoline,
+    function_has_enum_attribute, insert_opaque_guarded_edge, insert_runtime_twin_edge,
+    is_blocking_terminator, is_generated_bogus_block, is_landing_pad_block, link_predicates,
+    pool_needs_scratch, replace_phi_predecessor, strip_memory_effect_attributes,
 };
 use crate::*;
 
@@ -60,25 +64,53 @@ fn should_skip_function<'ctx>(tag: &str, func: FunctionValue<'ctx>, func_name: &
         pdebug!(tag, "函数 {} 跳过: 没有任何基本块", func_name);
         return true;
     }
-    // WinEH funclet 区域要求函数内调用携带 "funclet" operand bundle；CFE 的守卫
-    // 谓词调用与跨块假边会破坏 funclet 归属，保守整函数跳过。
-    let has_funclet = func.get_basic_blocks().iter().any(|bb| {
-        block_has_token(*bb)
-            || bb.get_instructions().any(|inst| {
-                matches!(
-                    unsafe { LLVMGetInstructionOpcode(inst.as_value_ref()) },
-                    LLVMOpcode::LLVMCatchPad
-                        | LLVMOpcode::LLVMCleanupPad
-                        | LLVMOpcode::LLVMCatchSwitch
-                )
-            })
-    });
-    if has_funclet {
-        pdebug!(tag, "函数 {} 跳过: 含 WinEH funclet/token 指令", func_name);
+    // 协程的挂起 / 恢复边由 coro 状态机专用 intrinsic 维护，注入守卫会破坏其
+    // 前后置条件，仍整函数跳过；WinEH funclet 则按块处理（见 collect_sites）。
+    if function_has_enum_attribute(func, "presplitcoroutine")
+        || func
+            .get_basic_blocks()
+            .iter()
+            .any(|bb| bb.get_instructions().any(is_coro_intrinsic_call))
+    {
+        pdebug!(tag, "函数 {} 跳过: 协程函数", func_name);
         return true;
     }
 
     false
+}
+
+/// 是否为协程相关 intrinsic 调用（`llvm.coro.*`）。
+fn is_coro_intrinsic_call(inst: InstructionValue<'_>) -> bool {
+    let raw = inst.as_value_ref();
+    // SAFETY: inst 是存活指令；被调名称字节仅在调用期间借用。
+    unsafe {
+        if LLVMGetInstructionOpcode(raw) != LLVMOpcode::LLVMCall {
+            return false;
+        }
+        let called = LLVMGetCalledValue(raw);
+        if called.is_null() {
+            return false;
+        }
+        let mut name_len = 0usize;
+        let name_ptr = LLVMGetValueName2(called, &mut name_len);
+        if name_ptr.is_null() || name_len == 0 {
+            return false;
+        }
+        let name = std::slice::from_raw_parts(name_ptr as *const u8, name_len);
+        name.starts_with(b"llvm.coro.")
+    }
+}
+
+/// EH pad 入口块（`catchpad` / `cleanuppad` / `catchswitch`）：pad 必须是块首且
+/// 是 funclet 入口，保持不作为边源；funclet 区域内的普通块仍可纠缠。
+fn block_is_eh_pad_entry(bb: BasicBlock<'_>) -> bool {
+    bb.get_instructions().any(|inst| {
+        // SAFETY: inst 是块内存活指令。
+        matches!(
+            unsafe { LLVMGetInstructionOpcode(inst.as_value_ref()) },
+            LLVMOpcode::LLVMCatchPad | LLVMOpcode::LLVMCleanupPad | LLVMOpcode::LLVMCatchSwitch
+        )
+    })
 }
 
 /// 按有效配置检查函数块数是否超过 `skip_total_blocks` 安全阈值。
@@ -88,6 +120,9 @@ fn exceeds_skip_total_blocks<'ctx>(
     func_name: &str,
     skip_total_blocks: usize,
 ) -> bool {
+    if skip_total_blocks == 0 {
+        return false;
+    }
     let block_count = func.count_basic_blocks() as usize;
     if block_count > skip_total_blocks {
         pdebug!(
@@ -166,6 +201,17 @@ enum EdgeSite<'ctx> {
     },
 }
 
+/// 站点最坏情况新增块数（用于站点前预留预算）。
+fn site_reserve(site: &EdgeSite<'_>) -> usize {
+    match site {
+        EdgeSite::Uncond { .. } => BOGUS_MAX_BLOCKS,
+        EdgeSite::TwinUncond { .. } => 1,
+        EdgeSite::Cond { .. } => 2 + 2 * BOGUS_MAX_BLOCKS,
+        EdgeSite::Invoke { .. } => 1 + BOGUS_MAX_BLOCKS,
+        EdgeSite::Switch { .. } => 1 + BOGUS_MAX_BLOCKS,
+    }
+}
+
 fn roll_pct(pct: u8) -> bool {
     pct > 0 && random_range(1..=100u8) <= pct
 }
@@ -185,7 +231,7 @@ fn collect_sites<'ctx>(
         return sites;
     }
     for bb in func.get_basic_blocks() {
-        if is_generated_bogus_block(bb) || is_landing_pad_block(bb) || block_has_token(bb) {
+        if is_generated_bogus_block(bb) || is_landing_pad_block(bb) || block_is_eh_pad_entry(bb) {
             continue;
         }
         let Some(term) = bb.get_terminator() else {
@@ -411,15 +457,35 @@ impl ModulePass for ControlFlowEntanglementPass {
                 real_targets: &planned.original_blocks,
                 pred_fns: &pred_fns,
                 simulations_used: Cell::new(0),
+                funclet_cache: RefCell::new(FuncletCache::default()),
+                dom_cache: RefCell::new(None),
+                real_edge_hits: Cell::new(0),
+                fallback_clones: Cell::new(0),
+                block_gate_skips: Cell::new(0),
+                budget_exhausted: Cell::new(false),
             };
 
             let mut guarded_edges = 0usize;
             let mut added_blocks = 0usize;
             let mut func_modified = false;
-            // 纠缠后总块数超过 skip_total_blocks 的 2 倍时停止后续站点，避免无界膨胀。
-            let block_limit = planned_cfg.skip_total_blocks.saturating_mul(2);
+            let budget = planned_cfg.max_added_blocks;
 
             for (site_idx, site) in planned.sites.iter().enumerate() {
+                // 站点前按最坏情况预留：放不下就跳过该站点，避免半成品改写。
+                let remaining = budget.saturating_sub(added_blocks);
+                let reserve = site_reserve(site);
+                if reserve > remaining {
+                    pdebug!(
+                        tag,
+                        module,
+                        "函数 {} 站点 {} 预留 {} 块超过剩余预算 {}，跳过",
+                        func_name,
+                        site_idx,
+                        reserve,
+                        remaining
+                    );
+                    continue;
+                }
                 match site {
                     EdgeSite::Uncond { block, next } => {
                         let edge_suffix = format!("{suffix}.{site_idx}");
@@ -460,6 +526,10 @@ impl ModulePass for ControlFlowEntanglementPass {
                             succs[1],
                             &format!("{BOGUS_BLOCK_PREFIX}{site_suffix}_t1"),
                         );
+                        guard
+                            .funclet_cache
+                            .borrow_mut()
+                            .invalidate(func.as_value_ref());
                         let raw = term.as_value_ref();
                         // SAFETY: term 是存活条件分支；索引 0/1 对应其两个后继边。
                         unsafe {
@@ -500,6 +570,10 @@ impl ModulePass for ControlFlowEntanglementPass {
                             *normal,
                             &format!("{BOGUS_BLOCK_PREFIX}{site_suffix}_ti"),
                         );
+                        guard
+                            .funclet_cache
+                            .borrow_mut()
+                            .invalidate(func.as_value_ref());
                         let raw = term.as_value_ref();
                         // SAFETY: invoke 的后继 0 为正常目标，1 为 unwind 目标；此处仅改写正常边。
                         unsafe {
@@ -535,6 +609,11 @@ impl ModulePass for ControlFlowEntanglementPass {
                             let j = random_range(0..=i);
                             candidates.swap(i, j);
                         }
+                        // 按剩余预算封顶，超出部分保持直连。
+                        candidates.truncate(remaining / (1 + BOGUS_MAX_BLOCKS));
+                        if candidates.is_empty() {
+                            continue;
+                        }
                         let mut selected: Vec<(BasicBlock<'_>, BasicBlock<'_>)> =
                             Vec::with_capacity(candidates.len());
                         for (j, target) in candidates.iter().enumerate() {
@@ -547,6 +626,10 @@ impl ModulePass for ControlFlowEntanglementPass {
                             );
                             selected.push((*target, tramp));
                         }
+                        guard
+                            .funclet_cache
+                            .borrow_mut()
+                            .invalidate(func.as_value_ref());
                         // 原地改写 switch 后继（index 0 为 default，其余为各 case），
                         // 保留条件、case 值与分支权重元数据；LLVM 21 无
                         // LLVMGetSwitchCaseValue，不能依赖读取 case 值后重建 switch。
@@ -586,18 +669,6 @@ impl ModulePass for ControlFlowEntanglementPass {
                         }
                     }
                 }
-                let current_blocks = func.count_basic_blocks() as usize;
-                if current_blocks > block_limit {
-                    pdebug!(
-                        tag,
-                        module,
-                        "函数 {} 纠缠后块数 {} 超过上限 {} (skip_total_blocks 的 2 倍), 停止后续站点",
-                        func_name,
-                        current_blocks,
-                        block_limit
-                    );
-                    break;
-                }
             }
 
             if func_modified {
@@ -611,6 +682,16 @@ impl ModulePass for ControlFlowEntanglementPass {
                     guarded_edges,
                     added_blocks,
                     func.count_basic_blocks()
+                );
+                pdebug!(
+                    tag,
+                    module,
+                    "函数 {} 真实块统计: 命中 {}, 512 块门控拦截 {}, 模拟预算耗尽 {}, 回退克隆 {}",
+                    func_name,
+                    guard.real_edge_hits.get(),
+                    guard.block_gate_skips.get(),
+                    guard.budget_exhausted.get(),
+                    guard.fallback_clones.get(),
                 );
             }
         }
