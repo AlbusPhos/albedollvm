@@ -16,8 +16,9 @@ use llvm_pass::llvm_sys::LLVMOpcode;
 use llvm_pass::llvm_sys::core::{
     LLVMBuildAdd, LLVMBuildAddrSpaceCast, LLVMBuildBitCast, LLVMBuildGEP2, LLVMBuildInBoundsGEP2,
     LLVMBuildIntToPtr, LLVMBuildPtrToInt, LLVMBuildSub, LLVMBuildTrunc, LLVMGetConstOpcode,
-    LLVMGetGEPSourceElementType, LLVMGetNumOperands, LLVMGetOperand, LLVMIsAConstantExpr,
-    LLVMIsInBounds, LLVMTypeOf,
+    LLVMGetGEPSourceElementType, LLVMGetNumOperands, LLVMGetOperand,
+    LLVMInstructionEraseFromParent, LLVMIsAConstantExpr, LLVMIsAInstruction, LLVMIsInBounds,
+    LLVMTypeOf,
 };
 use llvm_pass::llvm_sys::prelude::{LLVMBuilderRef, LLVMValueRef};
 use rustc_hash::FxHashSet;
@@ -27,10 +28,11 @@ use crate::pdebug;
 
 const TAG: &str = "CONST_EXPR";
 
-/// 单次物化 / 搜索允许访问的最大节点数。
+/// 单次搜索或单次物化允许访问的最大节点数。
 ///
-/// 常量表达式被 LLVM 唯一化后是 DAG，用全局预算而非递归深度限制，既能阻止
+/// 常量表达式被 LLVM 唯一化后是 DAG，用节点预算而非递归深度限制，既能阻止
 /// 共享子树被指数级重复展开，也允许合法的深层线性链（如嵌套 GEP 数组下标）。
+/// 搜索与物化各自持有预算：搜索耗尽不得伪装成“不引用目标”。
 const MAX_CONST_EXPR_NODES: usize = 32;
 
 /// 节点预算：每次访问常量表达式或其操作数消耗一个节点。
@@ -57,30 +59,64 @@ impl NodeBudget {
     }
 }
 
+/// 只读探测结果。预算耗尽与“不引用目标”必须区分，否则调用方会保留原操作数。
+enum TargetProbe {
+    Uses,
+    Misses,
+    Exhausted,
+}
+
 /// 常量表达式是否直接或间接引用目标。
-unsafe fn const_expr_uses_target(
+///
+/// 预算耗尽返回 `Exhausted`，不得返回 `Misses`。
+unsafe fn probe_const_expr_target(
     expr: LLVMValueRef,
     target: LLVMValueRef,
     budget: &mut NodeBudget,
-) -> bool {
-    if expr.is_null() || !budget.consume() {
-        return false;
+) -> TargetProbe {
+    if expr.is_null() {
+        return TargetProbe::Misses;
+    }
+    if !budget.consume() {
+        return TargetProbe::Exhausted;
     }
     if expr == target {
-        return true;
+        return TargetProbe::Uses;
     }
     unsafe {
         if LLVMIsAConstantExpr(expr).is_null() {
-            return false;
+            return TargetProbe::Misses;
         }
         let num_ops = LLVMGetNumOperands(expr);
         for i in 0..num_ops {
             let op = LLVMGetOperand(expr, i as c_uint);
-            if op == target || const_expr_uses_target(op, target, budget) {
-                return true;
+            if op == target {
+                return TargetProbe::Uses;
+            }
+            match probe_const_expr_target(op, target, budget) {
+                TargetProbe::Uses => return TargetProbe::Uses,
+                TargetProbe::Exhausted => return TargetProbe::Exhausted,
+                TargetProbe::Misses => {}
             }
         }
-        false
+        TargetProbe::Misses
+    }
+}
+
+/// 逆序删除本次物化已插入、但最终不能提交的指令。
+///
+/// 后插入的父指令使用先插入的子指令；LLVM 不允许删除仍有使用者的指令。
+unsafe fn erase_inserted(inserted: &[LLVMValueRef]) {
+    for &inst in inserted.iter().rev() {
+        // SAFETY: inst 是本次物化在当前 builder 插入点创建的指令，仍挂在基本块上；
+        // 逆序删除保证它已经没有仍留在列表中的使用者。叶子运行期值不在此列表中。
+        unsafe { LLVMInstructionEraseFromParent(inst) }
+    }
+}
+
+unsafe fn record_inserted(inserted: &mut Vec<LLVMValueRef>, value: LLVMValueRef) {
+    if !value.is_null() && unsafe { !LLVMIsAInstruction(value).is_null() } {
+        inserted.push(value);
     }
 }
 
@@ -160,12 +196,16 @@ unsafe fn build_const_expr_inst(
 
 /// ConstantExpr 物化实现（当前唯一入口 `materialize_const_expr_with_leaf` 固定传入 `Some(leaf)`）：
 /// 遇到目标叶子时替换为运行期值 `leaf`，其余叶子保留并递归物化引用目标的操作数。
+///
+/// 搜索使用独立预算。搜索或物化任一阶段耗尽都返回 `None`，且不构建父指令；
+/// 已插入的子指令由调用方在失败时删除，避免 add/sub 只替换一侧。
 unsafe fn materialize_const_expr_impl(
     raw_builder: LLVMBuilderRef,
     expr: LLVMValueRef,
     target: LLVMValueRef,
     leaf: Option<LLVMValueRef>,
     budget: &mut NodeBudget,
+    inserted: &mut Vec<LLVMValueRef>,
 ) -> Option<LLVMValueRef> {
     if expr.is_null() || !budget.consume() {
         return None;
@@ -183,23 +223,46 @@ unsafe fn materialize_const_expr_impl(
         let mut materialized_ops = Vec::with_capacity(num_ops as usize);
         for i in 0..num_ops {
             let op = LLVMGetOperand(expr, i as c_uint);
-            let needs_materialize = op == target || const_expr_uses_target(op, target, budget);
-            let value = if needs_materialize {
-                materialize_const_expr_impl(raw_builder, op, target, leaf, budget)?
-            } else {
-                op
-            };
-            materialized_ops.push(value);
+            if op == target {
+                materialized_ops.push(materialize_const_expr_impl(
+                    raw_builder,
+                    op,
+                    target,
+                    leaf,
+                    budget,
+                    inserted,
+                )?);
+                continue;
+            }
+            // 不与物化共用预算：耗尽必须失败，不能把原 ConstantExpr 留在父指令里。
+            let mut probe_budget = NodeBudget::new(0);
+            match probe_const_expr_target(op, target, &mut probe_budget) {
+                TargetProbe::Uses => {
+                    materialized_ops.push(materialize_const_expr_impl(
+                        raw_builder,
+                        op,
+                        target,
+                        leaf,
+                        budget,
+                        inserted,
+                    )?);
+                }
+                TargetProbe::Misses => materialized_ops.push(op),
+                TargetProbe::Exhausted => return None,
+            }
         }
 
-        build_const_expr_inst(raw_builder, expr, materialized_ops)
+        let inst = build_const_expr_inst(raw_builder, expr, materialized_ops)?;
+        record_inserted(inserted, inst);
+        Some(inst)
     }
 }
 
 /// 用运行期 `leaf` 替换目标叶子并重建常量表达式树。
 /// 不能直接以目标声明物化：全常量操作数会被 IRBuilder 折叠回 ConstantExpr。
 ///
-/// `consumed` 为调用方已知消耗的节点数（通常传 0），用于在共享预算内嵌套调用。
+/// `consumed` 为调用方已知消耗的节点数（通常传 0），用于限制本次物化预算。
+/// 失败时删除本函数已插入的指令并返回 `None`；调用方不得据此 `LLVMSetOperand`。
 pub(crate) unsafe fn materialize_const_expr_with_leaf(
     raw_builder: LLVMBuilderRef,
     expr: LLVMValueRef,
@@ -208,7 +271,21 @@ pub(crate) unsafe fn materialize_const_expr_with_leaf(
     consumed: usize,
 ) -> Option<LLVMValueRef> {
     let mut budget = NodeBudget::new(consumed);
-    unsafe { materialize_const_expr_impl(raw_builder, expr, target, Some(leaf), &mut budget) }
+    let mut inserted = Vec::new();
+    let result = unsafe {
+        materialize_const_expr_impl(
+            raw_builder,
+            expr,
+            target,
+            Some(leaf),
+            &mut budget,
+            &mut inserted,
+        )
+    };
+    if result.is_none() {
+        unsafe { erase_inserted(&inserted) };
+    }
+    result
 }
 
 /// 收集直接或间接引用目标的全部 ConstantExpr（按发现顺序去重）。

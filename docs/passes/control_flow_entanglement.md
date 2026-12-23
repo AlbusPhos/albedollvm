@@ -106,7 +106,7 @@ pred_level = "heavy"
 - `invoke`：将正常目标改指向新的 trampoline（`unwind` 目标不变），并替换正常目标块中 PHI 的 incoming 前驱；守卫谓词调用显式附加 `nounwind`，避免在 invoke 正常路径引入新的异常边。
 - 每个被处理的站点会为所有选中的 trampoline 目标创建对应守卫，不会留下未被守卫的半成品 trampoline；trampoline 与克隆垃圾块受函数级总块数上限截断（见上表，在站点之间检查，已选中站点整体完成）。
 
-- WinEH funclet 不再导致整函数跳过：`catchpad` / `cleanuppad` / `catchswitch` 等 pad 入口块不作为边源，funclet 区域内的普通块照常处理；funclet 内新增的谓词调用自动携带指向本 funclet pad 的 `"funclet"` operand bundle，假边目标被限制在同一 funclet 区域（或无 funclet 的普通区域），禁止跨 funclet 假边；插入新块后会重建 funclet 归属映射。
+- WinEH funclet 不再导致整函数跳过：`catchpad` / `cleanuppad` / `catchswitch` 等 pad 入口块不作为边源，funclet 区域内的普通块照常处理；funclet 内新增的谓词调用自动携带指向本 funclet pad 的 `"funclet"` operand bundle，假边目标被限制在同一 funclet 区域（或无 funclet 的普通区域），禁止跨 funclet 假边；插入新块后会重建 funclet 归属映射。`catchret` 延续块继承 catchswitch 的 parent pad，`cleanupret` 延续块继承 cleanuppad 的 parent pad；parent 为 `token none` 时与普通根块一样无色。
 
 ## 语义双胞胎分支（`twin_pct`）
 
@@ -127,7 +127,7 @@ pred_level = "heavy"
 - 目标块含 PHI 时，克隆假块/真实块假边作为新前驱会为 PHI 按后继边数补入对应 incoming（`undef`，运行期不会抵达该路径），确保 IR 合法。
 - 假块簇（内部 rich 档位）默认生成带多出口的随机子图：中间假块总是保留通往下一假块的路径，并以一定概率附带指向真实后继的出口；末尾假块至少包含真实后继与第二个不同目标（额外真实块、guard 源块回边或指向首假块的局部假环），绝不生成双目标相同或所有 case 指向同一目标的退化终结符。
 - 假块终结符完成后统一按实际后继边数同步所有目标块的 PHI incoming，支持 condbr/switch 同目标多边与回边。
-- `real_block_pct > 0` 时，假分支以该概率尝试改用同函数内的**原始真实基本块**作为目标：候选须非入口、非当前源块/真实后继、可达、非 token/EH pad 块、与源块处于同一 funclet 区域且终结符不是 `unreachable`；允许含 PHI 的目标块（补 `undef` incoming）。候选按循环头、多前驱汇合块、含 PHI 块加权选择：目标已支配源块（回边）或边已存在时直接接受，不模拟也不消耗尝试次数；其余候选按当前 CFG 模拟新增 `from -> target` 边并重算支配集，校验所有可达块的 SSA 操作数与 PHI incoming 支配关系仍成立（扫描跳过 CFE 自生成的 `__llvm_cfe_blk*` 内部指令）；其中 `invoke` 结果只在正常边上可用，按正常边的边支配关系校验（避免从 unwind 路径进入使用 `invoke` 结果的普通块）。单次搜索最多随机尝试 8 个候选；仅按**原始真实块数**判断 512 块门控（改写新增的假块不计入），超过时禁用真实块假边模拟与假回边模拟，直接回退到克隆垃圾块；函数内支配快照会缓存复用（仅在真实边插入后失效），单函数累计全量 SSA 支配模拟次数上限为 4096，耗尽后同样回退。命中后不生成克隆垃圾块。
+- `real_block_pct > 0` 时，假分支以该概率尝试改用同函数内的**原始真实基本块**作为目标：候选须非入口、非当前源块/真实后继、可达、非 token/EH pad 块、与源块处于同一 funclet 区域且终结符不是 `unreachable`；允许含 PHI 的目标块（补 `undef` incoming）。候选按循环头、多前驱汇合块、含 PHI 块加权选择：目标已支配源块（回边）或边已存在时直接接受，不模拟也不消耗尝试次数；其余候选按当前 CFG 模拟新增 `from -> target` 边并重算支配集，校验所有可达块的 SSA 操作数与 PHI incoming 支配关系仍成立（扫描跳过 CFE 自生成的 `__llvm_cfe_blk*` 内部指令）；其中 `invoke` 结果只在正常边上可用，按正常边的边支配关系校验（避免从 unwind 路径进入使用 `invoke` 结果的普通块）。单次搜索最多随机尝试 8 个候选；仅按**原始真实块数**判断 512 块门控（改写新增的假块不计入），超过时禁用真实块假边模拟与假回边模拟，直接回退到克隆垃圾块；函数内支配快照会缓存复用（真实边插入后以及垃圾块终结符落地后失效，不单靠块数判断），单函数累计全量 SSA 支配模拟次数上限为 4096，耗尽后同样回退。命中后不生成克隆垃圾块。
 - 真实块命中时不生成垃圾块；未命中时每个受守卫边生成 `1..=3` 个克隆垃圾块；新增块受上表 `max_added_blocks` 预算约束，预算不足以预留站点时跳过该站点并记录日志。无可行站点（如所有概率为 0 或未选中任何函数）时不链接谓词桩、不创建函数级 state / scratch 全局量，直接返回 `PreservedAnalyses::All`；一旦发生任何模块修改则返回 `PreservedAnalyses::None`。
 - 不透明谓词桩链接后立即重命名为无共享语义的随机内部符号（`q<hex>_<idx>`），避免 `_llvm_pred_*` 等语义名出现在 IR / 符号表中。
 - 每个守卫的状态混合模板随机化（`xor` / `add` / `mul` / 复合运算、零扩展或符号扩展、额外 64 位混合），并随机选择谓词真值取反与分支标签顺序，避免全模块共享完全相同的 `load → xor → zext → call → icmp → br` 模式。

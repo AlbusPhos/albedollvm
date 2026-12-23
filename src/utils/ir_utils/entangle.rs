@@ -715,7 +715,7 @@ fn reserve_edge_simulation(simulations: &Cell<usize>) -> bool {
     true
 }
 
-/// 支配关系快照缓存：键为块数；真实边插入等不改变块数的改写需显式失效。
+/// 支配关系快照缓存。块数不足以为键：不改变块数的边必须显式失效。
 pub(crate) struct DomSnapshot<'ctx> {
     block_count: usize,
     dom: DomSummary<'ctx>,
@@ -743,7 +743,7 @@ impl<'a, 'ctx> GuardContext<'a, 'ctx> {
         cache.as_ref().map(|snapshot| f(&snapshot.dom))
     }
 
-    /// 真实边插入后调用：块数不变但后继边已变化。
+    /// 后继边变化后调用。块数不变时不能靠缓存键自动失效。
     fn invalidate_dom_cache(&self) {
         *self.dom_cache.borrow_mut() = None;
     }
@@ -1580,12 +1580,9 @@ pub(crate) fn insert_opaque_guarded_edge<'ctx>(
         .build_conditional_branch(cond, true_target, false_target)
         .expect("guarded branch");
 
-    // 新假块与守卫边已接入 CFG：funclet 归属需重建；真实边（不新增块）还需
-    // 显式失效支配快照。
+    // 守卫边已改写 CFG。真实边不新增块；不能只靠块数判断支配快照是否过期。
     g.funclet_cache.borrow_mut().invalidate(func.as_value_ref());
-    if real_target.is_some() {
-        g.invalidate_dom_cache();
-    }
+    g.invalidate_dom_cache();
 
     if let Some(target) = real_target {
         // 真实块假边为真实目标新增了一条前驱边；目标含 PHI 时补 incoming。
@@ -1753,6 +1750,8 @@ pub(crate) fn insert_opaque_guarded_edge<'ctx>(
 
         // 新假块的所有后继边都可能是真实目标的前驱；按后继边数补 PHI incoming。
         add_phi_incoming_for_terminator_edges(bogus);
+        // 多出口 / 回边不改变块数，下一站点不能复用落地前的支配快照。
+        g.invalidate_dom_cache();
     }
 
     Some(num_bogus)

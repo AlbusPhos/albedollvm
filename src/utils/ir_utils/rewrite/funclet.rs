@@ -10,14 +10,15 @@
 
 //! WinEH funclet 映射、EH 不可插桩指令判定与 funclet 内调用构建。
 
-use std::ffi::CStr;
+use std::ffi::{CStr, c_uint};
 
 use llvm_pass::llvm_sys::LLVMOpcode;
 use llvm_pass::llvm_sys::core::{
     LLVMBuildCallWithOperandBundles, LLVMGetBasicBlockParent, LLVMGetBasicBlockTerminator,
     LLVMGetFirstBasicBlock, LLVMGetFirstInstruction, LLVMGetInstructionOpcode,
-    LLVMGetNextBasicBlock, LLVMGetNextInstruction, LLVMGetNumSuccessors, LLVMGetSuccessor,
-    LLVMGlobalGetValueType,
+    LLVMGetNextBasicBlock, LLVMGetNextInstruction, LLVMGetNumOperands, LLVMGetNumSuccessors,
+    LLVMGetOperand, LLVMGetParentCatchSwitch, LLVMGetSuccessor, LLVMGlobalGetValueType,
+    LLVMIsAConstantTokenNone,
 };
 use llvm_pass::llvm_sys::prelude::{LLVMBasicBlockRef, LLVMContextRef, LLVMValueRef};
 use rustc_hash::FxHashMap;
@@ -56,6 +57,47 @@ unsafe fn get_block_eh_pad(bb: LLVMBasicBlockRef) -> Option<LLVMValueRef> {
     }
 }
 
+/// `catchret` / `cleanupret` 后继应继承的 parent pad。
+///
+/// catchret 取 catchswitch 的 parent，cleanupret 取 cleanuppad 的 parent。
+/// parent 为 `token none` 时返回 `None`（无色），与真正的根块相同；不得一律截断。
+unsafe fn successor_pad_after_ret(terminator: LLVMValueRef) -> Option<LLVMValueRef> {
+    unsafe {
+        let parent = match LLVMGetInstructionOpcode(terminator) {
+            LLVMOpcode::LLVMCatchRet => {
+                let catchpad = LLVMGetOperand(terminator, 0);
+                if catchpad.is_null() {
+                    return None;
+                }
+                let catchswitch = LLVMGetParentCatchSwitch(catchpad);
+                if catchswitch.is_null() {
+                    return None;
+                }
+                // parent pad 是操作数 0；操作数 1 起才是 unwind / handler。
+                LLVMGetOperand(catchswitch, 0)
+            }
+            LLVMOpcode::LLVMCleanupRet => {
+                let cleanuppad = LLVMGetOperand(terminator, 0);
+                if cleanuppad.is_null() {
+                    return None;
+                }
+                let num_ops = LLVMGetNumOperands(cleanuppad);
+                if num_ops <= 0 {
+                    return None;
+                }
+                // FuncletPad 的 parent 是最后一个操作数（Op<-1>），参数排在它前面。
+                LLVMGetOperand(cleanuppad, (num_ops - 1) as c_uint)
+            }
+            _ => return None,
+        };
+        if parent.is_null() || !LLVMIsAConstantTokenNone(parent).is_null() {
+            None
+        } else {
+            Some(parent)
+        }
+    }
+}
+
 /// 构建基本块到所属 WinEH funclet pad 的映射表。
 unsafe fn build_funclet_pad_map(
     function: LLVMValueRef,
@@ -84,12 +126,19 @@ unsafe fn build_funclet_pad_map(
             if terminator.is_null() {
                 continue;
             }
-            if matches!(
-                LLVMGetInstructionOpcode(terminator),
+            let opcode = LLVMGetInstructionOpcode(terminator);
+            // catchret/cleanupret 的后继离开当前 pad，改用 parent；token none 才保持无色。
+            let succ_pad = if matches!(
+                opcode,
                 LLVMOpcode::LLVMCatchRet | LLVMOpcode::LLVMCleanupRet
             ) {
-                continue;
-            }
+                let Some(parent) = successor_pad_after_ret(terminator) else {
+                    continue;
+                };
+                parent
+            } else {
+                pad_inst
+            };
             for i in 0..LLVMGetNumSuccessors(terminator) {
                 let successor = LLVMGetSuccessor(terminator, i);
                 if successor.is_null()
@@ -98,8 +147,8 @@ unsafe fn build_funclet_pad_map(
                 {
                     continue;
                 }
-                block_to_pad.insert(successor, pad_inst);
-                worklist.push((successor, pad_inst));
+                block_to_pad.insert(successor, succ_pad);
+                worklist.push((successor, succ_pad));
             }
         }
     }
