@@ -10,7 +10,7 @@
 
 //
 // 场景：模块已存在同名 CFF helper 定义但签名不匹配时，不得直接复用并生成
-// 类型错误的调用，必须告警并跳过平坦化。
+// 类型错误的调用；改用唯一 internal 名字重新链接，只让该族失效而不放弃整个模块。
 
 #[path = "../../common/mod.rs"]
 mod common;
@@ -36,12 +36,17 @@ fn run() {
     );
 
     assert!(
-        logs.contains("签名不匹配"),
-        "应输出 helper 签名不匹配告警:\n{logs}"
+        logs.contains("ABI 不匹配") && logs.contains("改用唯一 internal 副本"),
+        "应输出 helper 不可用告警:\n{logs}"
     );
-    assert!(
-        !ir.contains("cff.loopEntry"),
-        "签名不匹配时不得平坦化:\n{ir}"
-    );
+    let f = ir
+        .split_once("define i32 @f(")
+        .map(|(_, rest)| rest)
+        .unwrap_or_else(|| panic!("IR 中找不到函数 f:\n{ir}"));
+    assert!(f.contains("cff.loopEntry"), "应使用新 helper 平坦化:\n{f}");
     assert!(ir.contains("define i64 @_llvm_cff_splitmix64_peek()"));
+    assert!(
+        !ir.contains("call i32 @_llvm_cff_splitmix64_peek(ptr"),
+        "不得调用 ABI 不匹配的旧 helper:\n{ir}"
+    );
 }

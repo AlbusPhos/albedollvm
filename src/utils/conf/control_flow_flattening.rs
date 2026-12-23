@@ -17,6 +17,33 @@ use serde::Deserialize;
 use super::TAG;
 use crate::pwarn;
 
+/// `skip_total_blocks` 的宽容反序列化：`0` 表示无上限，负值告警后按 `0` 处理。
+///
+/// 通用 `clamped_de::usize` 会把负值静默截为 `0`；在该字段上 `0` 表示“关闭安全阀”，
+/// 必须让用户知道负数不会收窄范围。
+fn limit_from_i64(field: &str, value: i64) -> Result<usize, String> {
+    if value < 0 {
+        pwarn!(TAG, "{} = {} 为负数，按 0（无上限）处理。", field, value);
+        return Ok(0);
+    }
+    usize::try_from(value).map_err(|_| format!("{field} = {value} 超出当前平台 usize 范围"))
+}
+
+fn de_limit<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<usize, D::Error> {
+    use serde::de::Error as _;
+    limit_from_i64("skip_total_blocks", i64::deserialize(deserializer)?).map_err(D::Error::custom)
+}
+
+fn de_opt_limit<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<usize>, D::Error> {
+    use serde::de::Error as _;
+    Option::<i64>::deserialize(deserializer)?
+        .map(|value| limit_from_i64("skip_total_blocks", value))
+        .transpose()
+        .map_err(D::Error::custom)
+}
+
 /// 控制流平坦化使用的 PRNG 调度器（对应 `lib-unknown-rand` 生成器族）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -34,10 +61,12 @@ pub enum CffDispatch {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ControlFlowFlatteningRuleConfig {
-    #[serde(deserialize_with = "crate::utils::conf::clamped_de::opt_usize")]
+    #[serde(deserialize_with = "de_opt_limit")]
     pub skip_total_blocks: Option<usize>,
     #[serde(deserialize_with = "crate::utils::conf::clamped_de::opt_usize")]
     pub max_native_switch_cases: Option<usize>,
+    #[serde(deserialize_with = "crate::utils::conf::clamped_de::opt_usize")]
+    pub max_total_switch_cases: Option<usize>,
     #[serde(deserialize_with = "crate::utils::conf::clamped_de::opt_usize")]
     pub max_fix_stack_iters: Option<usize>,
     #[serde(deserialize_with = "crate::utils::conf::clamped_de::opt_u8")]
@@ -54,6 +83,9 @@ impl ControlFlowFlatteningRuleConfig {
         }
         if let Some(v) = self.max_native_switch_cases {
             cfg.max_native_switch_cases = v;
+        }
+        if let Some(v) = self.max_total_switch_cases {
+            cfg.max_total_switch_cases = v;
         }
         if let Some(v) = self.max_fix_stack_iters {
             cfg.max_fix_stack_iters = v;
@@ -102,12 +134,15 @@ pub struct ControlFlowFlatteningConfig {
     /// 未命中 target_func 规则的函数参与平坦化的概率 (0..=100)。
     #[serde(deserialize_with = "crate::utils::conf::clamped_de::u8")]
     pub other_pct: u8,
-    /// 函数原始基本块数超过该值时整函数跳过（安全阀）；0 表示跳过所有非空函数。
-    #[serde(deserialize_with = "crate::utils::conf::clamped_de::usize")]
+    /// 函数原始基本块数超过该值时整函数跳过（安全阀）；0 表示无上限。
+    #[serde(deserialize_with = "de_limit")]
     pub skip_total_blocks: usize,
     /// 原生 switch 的 case 数超过该值时整函数跳过；0 表示不允许含 switch 的函数。
     #[serde(deserialize_with = "crate::utils::conf::clamped_de::usize")]
     pub max_native_switch_cases: usize,
+    /// 函数内全部原生 switch 的 case 总数上限（逐 case 线性展开的总预算）；0 表示无上限。
+    #[serde(deserialize_with = "crate::utils::conf::clamped_de::usize")]
+    pub max_total_switch_cases: usize,
     /// fixStack 降级 SSA 的最大迭代次数；有效下限为 2（0/1 归一为 2）。
     #[serde(deserialize_with = "crate::utils::conf::clamped_de::usize")]
     pub max_fix_stack_iters: usize,
@@ -125,6 +160,7 @@ impl Default for ControlFlowFlatteningConfig {
             other_pct: 65,
             skip_total_blocks: 4096,
             max_native_switch_cases: 2048,
+            max_total_switch_cases: 4096,
             max_fix_stack_iters: 1024,
             decoy_cases_pct: 25,
             dispatch: CffDispatch::Xoshiro,
@@ -188,6 +224,30 @@ mod tests {
         };
         one_iter.finalize();
         assert_eq!(one_iter.max_fix_stack_iters, 2);
+    }
+
+    #[test]
+    fn skip_total_blocks_zero_means_unlimited_and_negative_warns_to_zero() {
+        let zero: OllvmConfig =
+            toml::from_str("[control_flow_flattening]\nskip_total_blocks = 0\n")
+                .expect("0 应可解析");
+        assert_eq!(zero.control_flow_flattening.skip_total_blocks, 0);
+
+        let negative: OllvmConfig =
+            toml::from_str("[control_flow_flattening]\nskip_total_blocks = -7\n")
+                .expect("负值应宽容解析");
+        assert_eq!(negative.control_flow_flattening.skip_total_blocks, 0);
+
+        let rule: OllvmConfig = toml::from_str(
+            "[[target_func.rules]]\nfunc = \"x\"\npasses = { control_flow_flattening = { skip_total_blocks = -1 } }\n",
+        )
+        .expect("规则负值应宽容解析");
+        let rule = rule.target_func.rules[0]
+            .passes
+            .get("control_flow_flattening")
+            .and_then(|r| r.as_control_flow_flattening())
+            .expect("存在 control_flow_flattening 规则");
+        assert_eq!(rule.skip_total_blocks, Some(0));
     }
 
     #[test]

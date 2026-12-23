@@ -1,7 +1,9 @@
 ; ModuleID = 'cff_unsupported_demo'
 ; 场景覆盖：
-; - dyn_alloca_cross: entry 动态 alloca 跨块使用，应跳过
+; - dyn_alloca_cross: entry 动态 alloca 跨块使用，切分点保证其留在 entry，应平坦化
 ; - non_entry_alloca_lifetime: 非 entry 块 alloca 跨块使用并带 lifetime 标记，应跳过
+; - inalloca_fn: entry inalloca，应跳过
+; - amx_local: x86_amx 值只在块内使用，不参与栈槽降级，应平坦化
 ; - local_escape: entry 内 llvm.localescape，应跳过
 ; - returns_twice_caller: 调用 returns_twice 声明，应跳过
 ; - coro_call: 含 llvm.coro.* 调用，应跳过
@@ -26,6 +28,16 @@ next:
   %v = load i32, ptr %p
   ret i32 %v
 }
+
+define void @inalloca_fn(i32 %x) {
+entry:
+  %p = alloca inalloca i32
+  store i32 %x, ptr %p
+  call void @take_inalloca(ptr %p)
+  ret void
+}
+
+declare void @take_inalloca(ptr)
 
 define i32 @non_entry_alloca_lifetime(i32 %x) {
 entry:
@@ -121,6 +133,20 @@ j:
   %s = phi { target("x86_amx"), i32 } [ %s1, %a ], [ %s2, %b ]
   %v = extractvalue { target("x86_amx"), i32 } %s, 1
   ret i32 %v
+}
+
+define i32 @amx_local(i32 %x) {
+entry:
+  %c = icmp sgt i32 %x, 0
+  br i1 %c, label %a, label %b
+a:
+  %t = call target("x86_amx") @get_tile()
+  call void @use_tile(target("x86_amx") %t)
+  br label %j
+b:
+  br label %j
+j:
+  ret i32 %x
 }
 
 define i32 @alias_rt_impl(i32 %x) returns_twice {

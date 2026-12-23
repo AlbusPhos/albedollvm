@@ -582,6 +582,18 @@ path = "tests/passes/anti_disassembly/test_cargo_cross_windows_wsl2_x86_64-pc-wi
 # ---- control_flow_flattening ----
 
 [[test]]
+name = "control_flow_flattening_ir_musttail"
+path = "tests/passes/control_flow_flattening/test_ir_musttail.rs"
+
+[[test]]
+name = "control_flow_flattening_ir_total_switch_cases"
+path = "tests/passes/control_flow_flattening/test_ir_total_switch_cases.rs"
+
+[[test]]
+name = "control_flow_flattening_ir_skip_total_blocks_zero"
+path = "tests/passes/control_flow_flattening/test_ir_skip_total_blocks_zero.rs"
+
+[[test]]
 name = "control_flow_flattening_ir_disabled"
 path = "tests/passes/control_flow_flattening/test_ir_disabled.rs"
 
@@ -662,6 +674,26 @@ name = "control_flow_flattening_cargo_cross_windows_wsl2_x86_64_pc_windows_gnu_s
 path = "tests/passes/control_flow_flattening/test_cargo_cross_windows_wsl2_x86_64-pc-windows-gnu_stress.rs"
 
 # ---- affine_encoding ----
+[[test]]
+name = "affine_encoding_ir_phi_encode"
+path = "tests/passes/affine_encoding/test_ir_phi_encode.rs"
+
+[[test]]
+name = "affine_encoding_ir_vector"
+path = "tests/passes/affine_encoding/test_ir_vector.rs"
+
+[[test]]
+name = "affine_encoding_ir_i128"
+path = "tests/passes/affine_encoding/test_ir_i128.rs"
+
+[[test]]
+name = "affine_encoding_ir_poison_refinement"
+path = "tests/passes/affine_encoding/test_ir_poison_refinement.rs"
+
+[[test]]
+name = "affine_encoding_ir_eh_boundary"
+path = "tests/passes/affine_encoding/test_ir_eh_boundary.rs"
+
 [[test]]
 name = "affine_encoding_ir_shl_large_shift"
 path = "tests/passes/affine_encoding/test_ir_shl_large_shift.rs"

@@ -9,19 +9,20 @@
 // tests/passes/control_flow_flattening/test_ir_unsupported.rs
 
 //
-// 场景：入口块非静态 alloca、非 entry 块 alloca（含 lifetime 结构约束）、
+// 场景：入口 inalloca、非 entry 块 alloca（逃逸且含 lifetime 结构约束）、
 // llvm.localescape、returns_twice 调用（含 GlobalAlias 链）、coro intrinsic、
 // presplitcoroutine 与不支持栈槽降级的 target extension 结果类型应整函数跳过；
-// 无使用者 PHI 应被清理并正常平坦化。
+// 入口动态 alloca、块内局部 x86_amx 值、无使用者 PHI 应正常平坦化。
 
 #[path = "../../common/mod.rs"]
 mod common;
 
 fn func_region<'a>(ir: &'a str, name: &str) -> &'a str {
-    let marker = format!("define i32 @{name}(");
-    let start = ir
+    let marker = format!("@{name}(");
+    let at = ir
         .find(&marker)
         .unwrap_or_else(|| panic!("IR 中找不到函数 {name}:\n{ir}"));
+    let start = ir[..at].rfind("\ndefine ").map_or(0, |i| i + 1);
     let rest = &ir[start..];
     let end = rest[1..].find("\ndefine ").map_or(rest.len(), |i| i + 1);
     &rest[..end]
@@ -46,7 +47,7 @@ fn run() {
         "cff,verify",
         toml,
     );
-    assert!(logs.contains("非静态 alloca"), "logs:\n{logs}");
+    assert!(logs.contains("inalloca"), "logs:\n{logs}");
     assert!(logs.contains("非 entry 块"), "logs:\n{logs}");
     assert!(logs.contains("llvm.localescape"), "logs:\n{logs}");
     assert!(logs.contains("returns_twice 调用点"), "logs:\n{logs}");
@@ -62,7 +63,7 @@ fn run() {
     );
 
     for skipped in [
-        "dyn_alloca_cross",
+        "inalloca_fn",
         "non_entry_alloca_lifetime",
         "local_escape",
         "returns_twice_caller",
@@ -77,6 +78,14 @@ fn run() {
         assert!(
             !region.contains("cff.loopEntry"),
             "{skipped} 不应被平坦化:\n{region}"
+        );
+    }
+
+    for flattened in ["dyn_alloca_cross", "amx_local"] {
+        let region = func_region(&ir, flattened);
+        assert!(
+            region.contains("cff.loopEntry"),
+            "{flattened} 应被平坦化:\n{region}"
         );
     }
 

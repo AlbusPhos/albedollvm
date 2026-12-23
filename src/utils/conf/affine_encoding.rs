@@ -31,6 +31,7 @@ pub struct AffineEncodingRuleConfig {
     pub encode_pct: Option<u8>,
     #[serde(deserialize_with = "crate::utils::conf::clamped_de::opt_u8")]
     pub rekey_pct: Option<u8>,
+    pub poison_refinement_enabled: Option<bool>,
 }
 
 impl AffineEncodingRuleConfig {
@@ -48,6 +49,9 @@ impl AffineEncodingRuleConfig {
         }
         if let Some(v) = self.rekey_pct {
             cfg.rekey_pct = v;
+        }
+        if let Some(v) = self.poison_refinement_enabled {
+            cfg.poison_refinement_enabled = v;
         }
         cfg
     }
@@ -93,6 +97,9 @@ pub struct AffineEncodingConfig {
     /// 生成新密钥而非继承操作数密钥的概率 (0..=100)。
     #[serde(deserialize_with = "crate::utils::conf::clamped_de::u8")]
     pub rekey_pct: u8,
+    /// 是否允许合法的 poison refinement：丢弃 `nsw`/`nuw` 改写带标志指令，
+    /// 并允许 `samesign` 的 `icmp eq/ne`（改写时清除 `samesign`）。
+    pub poison_refinement_enabled: bool,
 }
 
 impl Default for AffineEncodingConfig {
@@ -104,6 +111,7 @@ impl Default for AffineEncodingConfig {
             max_replaced_insts: 4096,
             encode_pct: 90,
             rekey_pct: 75,
+            poison_refinement_enabled: false,
         }
     }
 }
@@ -173,13 +181,16 @@ mod tests {
             encode_pct: Some(100),
             rekey_pct: Some(0),
             max_replaced_insts: Some(9),
+            poison_refinement_enabled: Some(true),
         };
         let resolved = rule.resolve(&base);
         assert_eq!(resolved.skip_total_insts, 64);
         assert_eq!(resolved.encode_pct, 100);
         assert_eq!(resolved.rekey_pct, 0);
         assert_eq!(resolved.max_replaced_insts, 9);
+        assert!(resolved.poison_refinement_enabled);
         assert_eq!(resolved.other_pct, base.other_pct);
+        assert!(!base.poison_refinement_enabled);
     }
 
     #[test]

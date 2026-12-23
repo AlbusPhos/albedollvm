@@ -9,8 +9,7 @@
 // tests/passes/affine_encoding/test_ir_unreachable_block.rs
 
 //
-// 场景：不可达块中的非 PHI 指令不会被编码改写，但 RAUW 可能令其持有编码值，
-// 含不可达块的函数应整函数跳过。
+// 场景：含不可达块的函数不再整函数跳过；可达块正常编码，不可达块只做边界解码。
 
 #[path = "../../common/mod.rs"]
 mod common;
@@ -29,10 +28,13 @@ fn run() {
 
     let (ir, logs) = common::run_opt("affine_encoding", "unreachable_block.ll", "ae,verify", toml);
 
+    assert!(logs.contains("完成仿射编码"), "可达块应被编码:\n{logs}");
+    let (entry, dead) = ir
+        .split_once("\ndead:")
+        .unwrap_or_else(|| panic!("IR 中找不到 dead 块:\n{ir}"));
+    assert!(entry.contains("ae."), "入口块应进入编码域:\n{entry}");
     assert!(
-        logs.contains("不可达基本块"),
-        "应输出不可达块跳过日志:\n{logs}"
+        dead.contains("%u = add i32 %v, 1") && dead.contains("%v = add i32 %x, 2"),
+        "不可达块应保持原指令（仅边界解码）:\n{dead}"
     );
-    assert!(!ir.contains("ae."), "含不可达块的函数不应被编码:\n{ir}");
-    assert!(ir.contains("%r = add i32 %x, 1"));
 }
