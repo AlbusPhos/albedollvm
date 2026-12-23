@@ -1311,9 +1311,7 @@ impl<'a, 'ctx> FunctionRewriter<'a, 'ctx> {
             }
             if is_constant(value) {
                 // undef/poison/非 splat 向量常量无法在编码域中表示。
-                if constant_int_value(value, shape.elem_width).is_none() {
-                    return None;
-                }
+                constant_int_value(value, shape.elem_width)?;
                 continue;
             }
             if self.in_opaque_block(value) {
