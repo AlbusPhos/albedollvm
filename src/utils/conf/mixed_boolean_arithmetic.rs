@@ -29,8 +29,6 @@ pub struct MixedBooleanArithmeticRuleConfig {
     pub max_replaced_insts: Option<usize>,
     #[serde(deserialize_with = "crate::utils::conf::clamped_de::opt_u8")]
     pub inst_pct: Option<u8>,
-    #[serde(deserialize_with = "crate::utils::conf::clamped_de::opt_usize")]
-    pub min_bitwidth: Option<usize>,
     pub simd_enabled: Option<bool>,
     pub poison_refinement_enabled: Option<bool>,
 }
@@ -47,9 +45,6 @@ impl MixedBooleanArithmeticRuleConfig {
         }
         if let Some(v) = self.inst_pct {
             cfg.inst_pct = v;
-        }
-        if let Some(v) = self.min_bitwidth {
-            cfg.min_bitwidth = v;
         }
         if let Some(v) = self.simd_enabled {
             cfg.simd_enabled = v;
@@ -77,22 +72,6 @@ impl MixedBooleanArithmeticRuleConfig {
         if let Some(v) = self.inst_pct {
             self.inst_pct = Some(clamp_pct(&context, "inst_pct", v));
         }
-        if let Some(v) = self.min_bitwidth
-            && v < 2
-        {
-            pwarn!(TAG, "{} min_bitwidth = {} 过小，已修正为 2。", context, v);
-            self.min_bitwidth = Some(2);
-        } else if let Some(v) = self.min_bitwidth
-            && v > 64
-        {
-            pwarn!(
-                TAG,
-                "{} min_bitwidth = {} 超出上限 64，已截断为 64。",
-                context,
-                v
-            );
-            self.min_bitwidth = Some(64);
-        }
     }
 }
 
@@ -112,9 +91,6 @@ pub struct MixedBooleanArithmeticConfig {
     /// 候选二元/比较指令被替换的概率 (0..=100)。
     #[serde(deserialize_with = "crate::utils::conf::clamped_de::u8")]
     pub inst_pct: u8,
-    /// 参与替换的最小整数位宽（`2..=64`，越界截断）；向量按元素位宽判断。
-    #[serde(deserialize_with = "crate::utils::conf::clamped_de::usize")]
-    pub min_bitwidth: usize,
     /// 是否启用整数向量（SIMD）指令的 MBA 替换。
     pub simd_enabled: bool,
     /// 是否允许将带 `nsw`/`nuw` 的 `add`/`sub` 与带 `disjoint` 的 `or`
@@ -130,7 +106,6 @@ impl Default for MixedBooleanArithmeticConfig {
             skip_total_insts: 20000,
             max_replaced_insts: 4096,
             inst_pct: 80,
-            min_bitwidth: 8,
             simd_enabled: true,
             poison_refinement_enabled: true,
         }
@@ -152,21 +127,6 @@ impl MixedBooleanArithmeticConfig {
                 "[mixed_boolean_arithmetic] max_replaced_insts = 0 无意义，已修正为 1。"
             );
             self.max_replaced_insts = 1;
-        }
-        if self.min_bitwidth < 2 {
-            pwarn!(
-                TAG,
-                "[mixed_boolean_arithmetic] min_bitwidth = {} 过小，已修正为 2。",
-                self.min_bitwidth
-            );
-            self.min_bitwidth = 2;
-        } else if self.min_bitwidth > 64 {
-            pwarn!(
-                TAG,
-                "[mixed_boolean_arithmetic] min_bitwidth = {} 超出上限 64，已截断为 64。",
-                self.min_bitwidth
-            );
-            self.min_bitwidth = 64;
         }
     }
 }
@@ -197,7 +157,6 @@ mod tests {
             inst_pct: 120,
             skip_total_insts: 0,
             max_replaced_insts: 0,
-            min_bitwidth: 1,
             ..Default::default()
         };
         cfg.finalize();
@@ -205,24 +164,6 @@ mod tests {
         assert_eq!(cfg.inst_pct, 100);
         assert_eq!(cfg.skip_total_insts, 0);
         assert_eq!(cfg.max_replaced_insts, 1);
-        assert_eq!(cfg.min_bitwidth, 2);
-    }
-
-    #[test]
-    fn finalize_clamps_min_bitwidth_upper_bound() {
-        let mut cfg = MixedBooleanArithmeticConfig {
-            min_bitwidth: 128,
-            ..Default::default()
-        };
-        cfg.finalize();
-        assert_eq!(cfg.min_bitwidth, 64);
-
-        let mut rule = MixedBooleanArithmeticRuleConfig {
-            min_bitwidth: Some(128),
-            ..Default::default()
-        };
-        rule.finalize(0);
-        assert_eq!(rule.min_bitwidth, Some(64));
     }
 
     #[test]
@@ -232,7 +173,6 @@ mod tests {
             skip_total_insts: Some(64),
             max_replaced_insts: Some(129),
             inst_pct: Some(100),
-            min_bitwidth: Some(16),
             simd_enabled: Some(false),
             poison_refinement_enabled: Some(false),
         };
@@ -240,7 +180,6 @@ mod tests {
         assert_eq!(resolved.skip_total_insts, 64);
         assert_eq!(resolved.max_replaced_insts, 129);
         assert_eq!(resolved.inst_pct, 100);
-        assert_eq!(resolved.min_bitwidth, 16);
         assert!(!resolved.simd_enabled);
         assert!(!resolved.poison_refinement_enabled);
         assert_eq!(resolved.other_pct, base.other_pct);
@@ -253,6 +192,7 @@ mod tests {
             "add_xorand_weight = 50",
             "sub_vianeg_weight = 7",
             "max_total_insts = 20000",
+            "min_bitwidth = 8",
             "unknown_field = 1",
         ] {
             assert!(

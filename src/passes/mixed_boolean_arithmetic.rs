@@ -23,9 +23,9 @@ use llvm_pass::inkwell::values::{
 };
 use llvm_pass::llvm_sys::core::{
     LLVMBuildFreeze, LLVMGetElementType, LLVMGetICmpPredicate, LLVMGetICmpSameSign,
-    LLVMGetInstructionOpcode, LLVMGetIntTypeWidth, LLVMGetIsDisjoint, LLVMGetNSW, LLVMGetNUW,
-    LLVMGetOperand, LLVMGetTypeKind, LLVMIsAConstantFP, LLVMIsAConstantInt,
-    LLVMIsAConstantPointerNull, LLVMIsAGlobalValue, LLVMReplaceAllUsesWith, LLVMTypeOf,
+    LLVMGetInstructionOpcode, LLVMGetIsDisjoint, LLVMGetNSW, LLVMGetNUW, LLVMGetOperand,
+    LLVMGetTypeKind, LLVMIsAConstantFP, LLVMIsAConstantInt, LLVMIsAConstantPointerNull,
+    LLVMIsAGlobalValue, LLVMReplaceAllUsesWith, LLVMTypeOf,
 };
 use llvm_pass::llvm_sys::prelude::LLVMValueRef;
 use llvm_pass::llvm_sys::{LLVMIntPredicate, LLVMOpcode, LLVMTypeKind};
@@ -434,13 +434,13 @@ fn has_blocked_flags(
 
 /// 检查值类型是否为允许参与 MBA 的标量整数或整数向量。
 ///
-/// `min_bitwidth` 对向量按元素位宽判断；`simd_enabled = false` 时向量一律跳过。
+/// 所有整数位宽均参与；`simd_enabled = false` 时向量一律跳过。
 fn is_eligible_integer_value(raw: LLVMValueRef, cfg: &MixedBooleanArithmeticConfig) -> bool {
     // SAFETY: raw 是当前基本块/操作数中的有效 LLVM 值；此处只读取类型信息。
     unsafe {
         let ty = LLVMTypeOf(raw);
-        let (is_simd, width) = match LLVMGetTypeKind(ty) {
-            LLVMTypeKind::LLVMIntegerTypeKind => (false, LLVMGetIntTypeWidth(ty) as usize),
+        let is_simd = match LLVMGetTypeKind(ty) {
+            LLVMTypeKind::LLVMIntegerTypeKind => false,
             LLVMTypeKind::LLVMVectorTypeKind | LLVMTypeKind::LLVMScalableVectorTypeKind => {
                 let elem_ty = LLVMGetElementType(ty);
                 if elem_ty.is_null()
@@ -448,11 +448,11 @@ fn is_eligible_integer_value(raw: LLVMValueRef, cfg: &MixedBooleanArithmeticConf
                 {
                     return false;
                 }
-                (true, LLVMGetIntTypeWidth(elem_ty) as usize)
+                true
             }
             _ => return false,
         };
-        (!is_simd || cfg.simd_enabled) && width >= cfg.min_bitwidth
+        !is_simd || cfg.simd_enabled
     }
 }
 

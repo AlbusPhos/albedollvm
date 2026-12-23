@@ -26,6 +26,7 @@
 
 ### Changed
 
+- **BREAKING**：移除 `[mixed_boolean_arithmetic]` 与 `[affine_encoding]` 的 `min_bitwidth`（含 `target_func` 规则覆盖）。两个 Pass 不再提供位宽门控，直接覆盖各自支持的全部位宽：MBA 覆盖所有整数标量与整数向量元素位宽；仿射编码覆盖 `2..=64` 位标量整数。请从配置中删除 `min_bitwidth`，否则 `deny_unknown_fields` 会导致整份配置解析失败并回退内置默认配置。
 - CI 的 Windows runner 升级至 `windows-2025`；原生 Windows 任务保持 `cargo test --lib`（静态链接 LLVM 的插件与宿主 LLVM 双实例，加载型测试不可行）。新增 WSL2 任务：在 WSL2 中加载 Linux 插件并交叉编译 `x86_64-pc-windows-gnu` 产物，再经 interop 在真实 Windows 上运行 e2e / stress 共 20 个 target。
 - 文档明确项目不追求也不保证可复现构建：各 Pass 允许使用运行期随机源进行多态随机化，相同源码、配置与工具链的多次构建可能生成不同 IR 与二进制产物，且当前不提供 `seed` 配置；同时保留「集合遍历顺序不得依赖 `HashMap`/`HashSet` 随机迭代顺序」的实现约定。
 - **BREAKING**：所有配置结构统一启用 `deny_unknown_fields`，未知字段现在会导致整份配置解析失败并回退内置默认配置（此前部分配置段静默忽略未知字段）；请清理拼写错误或失效字段。
@@ -63,7 +64,6 @@
 - 修复配置数值字段越界或为负数时反序列化直接失败导致整份配置回退默认、重新启用显式禁用 Pass 的问题；`u8` / `usize` 及对应规则覆盖字段现接受有符号整数并饱和截断，再由 `finalize()` 归一。
 - 修复 `target_func` 规则的 `func` 与 `path` 段未裁剪首尾空白、空白项被静默保留导致匹配失败的问题；空白项现在会告警并丢弃。
 - 修复 Mach-O 目标错误剥离符号前导 `_`（如将 `_exit` 错解析为 `exit`、`__cxa_atexit` 错解析为 `_cxa_atexit`）的问题；`__imp_` / `_imp_` 前缀仅对 COFF 生效，ELF 非默认版本 `foo@VER` 不再盲目截断为 `foo`。
-- 修复 `MixedBooleanArithmetic` 与 `AffineEncoding` 的 `min_bitwidth` 超过 64 时未截断的问题，现统一告警并截断为 64。
 - 修复非 Windows 宿主错误接受 Windows 盘符 / UNC 路径作为 `rust_toolchain.target_dir` 的问题；Windows 宿主现将路径段中的 `~`（8.3 短路径，如 `RUNNER~1`）视为合法，并确保默认临时目录回退值通过 `is_valid_target_dir` 校验。
 - 修复全局符号解析缓存通过 `Box::leak` 永久泄漏的问题，改为容量上限 65536 的有界 `Arc` 缓存。
 - 修复系统库白名单 LZ4 解压失败时 panic 的问题，现输出一次性告警并降级为空白名单。

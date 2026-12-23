@@ -103,7 +103,6 @@ enabled = true
 other_pct = 55             # 未命中 target_func 规则时的函数抽样概率 (%)
 skip_total_insts = 20000    # 函数原始指令数超过此值整函数跳过（0 表示跳过所有非空函数）
 max_replaced_insts = 4096  # 单函数最多替换的原始指令数
-min_bitwidth = 8           # 参与编码的最小整数位宽（下限 2，最大 64）
 encode_pct = 90            # 候选指令进入编码域的概率 (%)
 rekey_pct = 75             # 生成新密钥而非继承操作数密钥的概率 (%)
 
@@ -113,6 +112,5 @@ other_pct = 55             # 未命中 target_func 规则时的函数抽样概�
 skip_total_insts = 20000    # 函数原始指令数超过此值整函数跳过（0 表示跳过所有非空函数）
 max_replaced_insts = 4096  # 单函数最多成功替换的原始候选指令数
 inst_pct = 80              # 候选二元/比较指令参与纯 MBA 替换的概率 (%)
-min_bitwidth = 8           # 参与替换的最小整数位宽（下限 2；向量按元素位宽）
 simd_enabled = true        # 是否启用整数向量（SIMD）指令的 MBA 替换
 poison_refinement_enabled = true # 是否允许移除 nsw/nuw/disjoint 标志做合法 poison refinement

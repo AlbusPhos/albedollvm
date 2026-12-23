@@ -30,7 +30,6 @@ fn run() {
         enabled = true
         other_pct = 100
         inst_pct = 100
-        min_bitwidth = 8
         max_replaced_insts = 1
     "#;
     let (ir, logs) = common::run_opt(
@@ -58,7 +57,6 @@ fn run() {
         enabled = true
         other_pct = 0
         inst_pct = 100
-        min_bitwidth = 8
         max_replaced_insts = 1
 
         [[target_func.rules]]

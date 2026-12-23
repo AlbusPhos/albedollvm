@@ -3,7 +3,7 @@
 ; MixedBooleanArithmetic SIMD 门控样本：
 ; - refined_vec: 默认 poison refinement 下带 nsw/nuw/disjoint 的向量指令应被无 flag 包裹算术替换；
 ; - samesign_vec: 带 samesign 的向量比较保持原样；
-; - narrow_vec: 元素位宽小于 min_bitwidth 的向量保持原样；
+; - narrow_vec: i8 向量加法应被替换（无位宽门控）；
 ; - non_eq_vec: 非 eq/ne 的向量比较保持原样；
 ; - float_vec: 浮点向量不参与；
 ; - scalar_ctrl: 同模块标量指令仍应被替换。

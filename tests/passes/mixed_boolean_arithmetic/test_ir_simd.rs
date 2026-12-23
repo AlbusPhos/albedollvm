@@ -32,7 +32,6 @@ fn run() {
         enabled = true
         other_pct = 100
         inst_pct = 100
-        min_bitwidth = 8
     "#;
 
     let (ir, _logs) = common::run_opt("mixed_boolean_arithmetic", "simd.ll", "mba,verify", toml);

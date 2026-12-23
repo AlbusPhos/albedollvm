@@ -38,7 +38,6 @@ fn run() {
         enabled = true
         other_pct = 100
         inst_pct = 100
-        min_bitwidth = 8
     "#;
 
     let (ir, logs) = common::run_opt(
@@ -83,9 +82,10 @@ fn run() {
     );
 
     let gated = func_region(&ir, "gated_ops");
+    assert!(gated.contains("mba.add."), "i4 加法应被替换:\n{gated}");
     assert!(
-        !gated.contains("mba."),
-        "窄位宽和非 eq/ne 比较不应被替换:\n{gated}"
+        gated.contains("icmp ult i32"),
+        "非 eq/ne 比较不应被替换:\n{gated}"
     );
 
     let naked = func_region(&ir, "naked_fn");

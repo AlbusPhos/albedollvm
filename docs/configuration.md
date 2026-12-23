@@ -127,8 +127,8 @@ pred_level = "mixed"
 | `control_flow_entanglement` | 见下方规则覆盖字段表；空表 `{}` 表示显式启用但完全继承 `[control_flow_entanglement]` |
 | `control_flow_flattening` | `skip_total_blocks`、`max_native_switch_cases`、`max_fix_stack_iters`、`decoy_cases_pct`、`dispatch`（均为可选覆盖；未设置继承 `[control_flow_flattening]`，详见 [control_flow_flattening.md](passes/control_flow_flattening.md)） |
 | `anti_disassembly` | `insert_count_max`、`insert_pct`、`asm_count`、`asm_garbage`（均为可选覆盖；未设置继承 `[anti_disassembly]`，详见 [anti_disassembly.md](passes/anti_disassembly.md)） |
-| `mixed_boolean_arithmetic` | `skip_total_insts`、`max_replaced_insts`、`inst_pct`、`min_bitwidth`、`simd_enabled`、`poison_refinement_enabled`（均为可选覆盖；未设置继承 `[mixed_boolean_arithmetic]`，详见 [mixed_boolean_arithmetic.md](passes/mixed_boolean_arithmetic.md)） |
-| `affine_encoding` | `skip_total_insts`、`max_replaced_insts`、`min_bitwidth`、`encode_pct`、`rekey_pct`（均为可选覆盖；未设置继承 `[affine_encoding]`，详见 [affine_encoding.md](passes/affine_encoding.md)） |
+| `mixed_boolean_arithmetic` | `skip_total_insts`、`max_replaced_insts`、`inst_pct`、`simd_enabled`、`poison_refinement_enabled`（均为可选覆盖；未设置继承 `[mixed_boolean_arithmetic]`，详见 [mixed_boolean_arithmetic.md](passes/mixed_boolean_arithmetic.md)） |
+| `affine_encoding` | `skip_total_insts`、`max_replaced_insts`、`encode_pct`、`rekey_pct`（均为可选覆盖；未设置继承 `[affine_encoding]`，详见 [affine_encoding.md](passes/affine_encoding.md)） |
 
 `basic_block_split` 规则可覆盖字段（未设置字段继承全局 `[basic_block_split]`）：
 
@@ -151,7 +151,7 @@ pred_level = "mixed"
 | `invoke_pct` | `Option<u8>` | `invoke` 正常边 trampoline 纠缠的概率（0..=100，越界截断） |
 | `twin_pct` | `Option<u8>` | 无条件边改写为运行期语义双胞胎分支的概率（0..=100，越界截断） |
 
-`[basic_block_split]` 的 `enabled` 与 `other_pct` 是 Pass 级/未命中规则时的全局字段，不能写入 `basic_block_split` 规则表；`[control_flow_entanglement]`、`[control_flow_flattening]`、`[anti_disassembly]`、`[mixed_boolean_arithmetic]` 与 `[affine_encoding]` 的 `enabled`、`other_pct` 同样不能写入各自规则表。`mixed_boolean_arithmetic` 与 `affine_encoding` 的 `min_bitwidth` 在 `finalize()` 中限制到 `2..=64`：小于 2 修正为 2，大于 64 截断为 64 并告警。
+`[basic_block_split]` 的 `enabled` 与 `other_pct` 是 Pass 级/未命中规则时的全局字段，不能写入 `basic_block_split` 规则表；`[control_flow_entanglement]`、`[control_flow_flattening]`、`[anti_disassembly]`、`[mixed_boolean_arithmetic]` 与 `[affine_encoding]` 的 `enabled`、`other_pct` 同样不能写入各自规则表。
 
 > `bbs` 与 `cfe` 是两个独立 Pass：`passes = { basic_block_split = {...} }` 只把函数显式分配给 `bbs`，会让 `cfe` 认为函数已被指定给其他 Pass 而跳过；需要同时生效时请在同一规则中同时列出两个键（或使用空 `passes` 通配规则）。推荐 `-C passes=bbs,cfe`。
 

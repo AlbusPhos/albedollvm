@@ -9,7 +9,7 @@
 // tests/passes/mixed_boolean_arithmetic/test_ir_simd_gated.rs
 //
 // 场景：向量 nsw/nuw/disjoint 默认按 poison refinement 替换；关闭该开关后恢复跳过。
-// 元素位宽、非 eq/ne 比较、浮点向量与 samesign 比较保持跳过，标量控制用例仍替换。
+// 非 eq/ne 比较、浮点向量与 samesign 比较保持跳过；i8 向量与标量控制用例仍替换。
 
 #[path = "../../common/mod.rs"]
 mod common;
@@ -32,7 +32,6 @@ fn run() {
         enabled = true
         other_pct = 100
         inst_pct = 100
-        min_bitwidth = 16
         simd_enabled = true
     "#;
 
@@ -55,7 +54,11 @@ fn run() {
         );
     }
 
-    for name in ["samesign_vec", "narrow_vec", "non_eq_vec", "float_vec"] {
+    assert!(
+        func_region(&ir, "narrow_vec").contains("mba.add."),
+        "i8 向量加法应被替换:\n{ir}"
+    );
+    for name in ["samesign_vec", "non_eq_vec", "float_vec"] {
         let region = func_region(&ir, name);
         assert!(
             !region.contains("mba."),
@@ -72,7 +75,6 @@ fn run() {
         enabled = true
         other_pct = 100
         inst_pct = 100
-        min_bitwidth = 16
         simd_enabled = true
         poison_refinement_enabled = false
     "#;

@@ -18,7 +18,6 @@ enabled = true
 other_pct = 55
 skip_total_insts = 20000
 max_replaced_insts = 4096
-min_bitwidth = 8
 encode_pct = 90
 rekey_pct = 75
 ```
@@ -29,7 +28,6 @@ rekey_pct = 75
 | `other_pct` | `u8` | `55` | 未命中 `target_func` 规则的函数参与编码的概率（`0..=100`，越界截断） |
 | `skip_total_insts` | `usize` | `20000` | 函数原始指令总数超过该值时整函数跳过（安全阀）；`0` 表示跳过所有非空函数 |
 | `max_replaced_insts` | `usize` | `4096` | 单函数最大指令替换数（最多替换的非 `icmp eq/ne` 原始指令数，`icmp` 不计入该预算）；达到后其余指令按边界解码处理（`icmp eq/ne` 仍可在已编码操作数上做编码域比较改写）；`0` 修正为 `1` |
-| `min_bitwidth` | `usize` | `8` | 参与编码的最小整数位宽；下限修正为 `2`，当前支持最大位宽 `64` |
 | `encode_pct` | `u8` | `90` | 候选指令进入编码域的概率（`0..=100`，越界截断） |
 | `rekey_pct` | `u8` | `75` | 新密钥生成概率（`0..=100`，越界截断）；未命中时优先继承首个已编码操作数的密钥 |
 
@@ -41,7 +39,7 @@ rekey_pct = 75
 - 显式包含：强制编码匹配函数（绕过 `other_pct`）；
 - `exclude = true`：跳过匹配函数；
 - 未命中规则（`Abstain`）：按 `other_pct` 抽样；
-- 规则内可覆盖 `skip_total_insts`、`max_replaced_insts`、`min_bitwidth`、`encode_pct`、`rekey_pct`；`enabled` 与 `other_pct` 只能放在全局 `[affine_encoding]`。
+- 规则内可覆盖 `skip_total_insts`、`max_replaced_insts`、`encode_pct`、`rekey_pct`；`enabled` 与 `other_pct` 只能放在全局 `[affine_encoding]`。
 
 ```toml
 [[target_func.rules]]
@@ -76,7 +74,7 @@ exclude = false
 - 声明函数、无基本块函数、指令数超过 `skip_total_insts` 的函数；
 - 含不可达基本块的函数（避免 RAUW 后在不可达块的非 PHI 指令中残留未解码的编码值）；
 - 含 `naked` / `returns_twice` 属性、`rust_eh_personality`、EH/funclet/`musttail`/受限终结符或 operand bundle 调用的函数；
-- 位宽不在 `min_bitwidth..=64` 的标量整数指令；
+- 位宽不在 `2..=64` 的标量整数指令；
 - 向量、指针、浮点、`i1` 值（`i1` 比较结果保持明文）；
 - 带 `nsw` / `nuw` 标志的加减乘、移位与 `trunc` 指令（保持原指令并按边界解码操作数）；`trunc` 若保留原有标志作用在编码操作数上会错误引入 poison；
 - 带 `samesign` 标志的 `icmp`（保持原指令与标志，按边界解码操作数，避免编码改变符号位后产生错误 poison）；

@@ -2230,7 +2230,6 @@ mod tests {
                 skip_total_insts = 0,
                 max_replaced_insts = 0,
                 inst_pct = 150,
-                min_bitwidth = 1,
                 simd_enabled = false,
                 poison_refinement_enabled = false,
             } }
@@ -2254,7 +2253,6 @@ mod tests {
         assert_eq!(resolved.skip_total_insts, 0);
         assert_eq!(resolved.max_replaced_insts, 0);
         assert_eq!(resolved.inst_pct, 150);
-        assert_eq!(resolved.min_bitwidth, 1);
         assert!(!resolved.simd_enabled);
         assert!(!resolved.poison_refinement_enabled);
 
@@ -2267,7 +2265,6 @@ mod tests {
         assert_eq!(rule_cfg.skip_total_insts, Some(0));
         assert_eq!(rule_cfg.max_replaced_insts, Some(1));
         assert_eq!(rule_cfg.inst_pct, Some(100));
-        assert_eq!(rule_cfg.min_bitwidth, Some(2));
         assert_eq!(rule_cfg.simd_enabled, Some(false));
         assert_eq!(rule_cfg.poison_refinement_enabled, Some(false));
 
@@ -2284,7 +2281,6 @@ mod tests {
             passes = { affine_encoding = {
                 skip_total_insts = 0,
                 max_replaced_insts = 0,
-                min_bitwidth = 1,
                 encode_pct = 150,
                 rekey_pct = 120,
             } }
@@ -2306,7 +2302,6 @@ mod tests {
         let resolved = rule_cfg.resolve(&base);
         assert_eq!(resolved.skip_total_insts, 0);
         assert_eq!(resolved.max_replaced_insts, 0);
-        assert_eq!(resolved.min_bitwidth, 1);
         assert_eq!(resolved.encode_pct, 150);
         assert_eq!(resolved.rekey_pct, 120);
 
@@ -2318,7 +2313,6 @@ mod tests {
             .expect("存在 affine_encoding 规则");
         assert_eq!(rule_cfg.skip_total_insts, Some(0));
         assert_eq!(rule_cfg.max_replaced_insts, Some(1));
-        assert_eq!(rule_cfg.min_bitwidth, Some(2));
         assert_eq!(rule_cfg.encode_pct, Some(100));
         assert_eq!(rule_cfg.rekey_pct, Some(100));
 

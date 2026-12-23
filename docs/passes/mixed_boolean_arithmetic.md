@@ -15,7 +15,6 @@ other_pct = 55
 skip_total_insts = 20000
 max_replaced_insts = 4096
 inst_pct = 80
-min_bitwidth = 8
 simd_enabled = true
 poison_refinement_enabled = true
 ```
@@ -27,7 +26,6 @@ poison_refinement_enabled = true
 | `skip_total_insts` | `usize` | `20000` | 函数原始指令总数超过该值时整函数跳过（安全阀）；`0` 表示跳过所有非空函数 |
 | `max_replaced_insts` | `usize` | `4096` | 单函数最多成功替换的原始候选指令数（安全阀）；达到后剩余候选不再替换；`0` 修正为 `1` |
 | `inst_pct` | `u8` | `80` | 候选二元/比较指令被替换的概率（`0..=100`，越界截断）；一条向量指令按 1 个候选抽样，不按 lane 拆分 |
-| `min_bitwidth` | `usize` | `8` | 参与替换的最小整数位宽；下限 `2`，上限 `64`（越界截断并告警）；向量按元素位宽判断 |
 | `simd_enabled` | `bool` | `true` | 是否启用整数向量（SIMD）指令的 MBA 替换；关闭时仅处理标量整数 |
 | `poison_refinement_enabled` | `bool` | `true` | 是否允许将带 `nsw` / `nuw` 的 `add` / `sub` 与带 `disjoint` 的 `or` 通过无 flag 包裹算术替换（合法 poison refinement）；关闭时跳过这些带标志指令 |
 
@@ -45,7 +43,7 @@ poison_refinement_enabled = true
 - 显式包含：强制替换匹配函数（绕过 `other_pct`）；
 - `exclude = true`：跳过匹配函数；
 - 未命中规则（`Abstain`）：按 `other_pct` 抽样；
-- 规则内可覆盖 `skip_total_insts`、`max_replaced_insts`、`inst_pct`、`min_bitwidth`、`simd_enabled`、`poison_refinement_enabled`；`enabled` 与 `other_pct` 只能放在全局 `[mixed_boolean_arithmetic]`。
+- 规则内可覆盖 `skip_total_insts`、`max_replaced_insts`、`inst_pct`、`simd_enabled`、`poison_refinement_enabled`；`enabled` 与 `other_pct` 只能放在全局 `[mixed_boolean_arithmetic]`。
 
 ```toml
 [[target_func.rules]]
@@ -56,7 +54,7 @@ exclude = false
 
 ## 变换语义
 
-- **二元运算**：处理标量整数与整数向量（固定宽度及可扩展向量）的 `add/sub/xor/and/or`，元素类型必须为整数且元素位宽不小于 `min_bitwidth`；`simd_enabled = false` 时整数向量全部跳过；同一 opcode 的 MBA 变体在内部等概率随机选择。
+- **二元运算**：处理标量整数与整数向量（固定宽度及可扩展向量）的 `add/sub/xor/and/or`，元素类型必须为整数，覆盖全部整数位宽；`simd_enabled = false` 时整数向量全部跳过；同一 opcode 的 MBA 变体在内部等概率随机选择。
 - **比较运算**：处理标量整数与整数向量上的 `icmp eq` / `icmp ne`，改写为 `(A ^ B) == 0` / `!= 0`；标量结果为 `i1`，固定向量结果为 `<N x i1>`，可扩展向量结果为 `<vscale x N x i1>`。
 - 替换后的指令保留原指令名；中间指令使用 `mba.*` 命名，便于日志与测试定位。
 - 替换生成的 `freeze`、MBA 中间指令与最终结果继承原指令的 debug location（原指令无 `!dbg` 时不设置）。
@@ -69,7 +67,7 @@ exclude = false
 
 - 声明函数、无基本块函数、指令数超过 `skip_total_insts` 的函数；
 - 带 `naked` 属性的函数；
-- 非整数类型（指针、浮点等）、非整数元素向量（浮点 / 指针向量）或元素位宽小于 `min_bitwidth` 的指令；
+- 非整数类型（指针、浮点等）或非整数元素向量（浮点 / 指针向量）；
 - `simd_enabled = false` 时的所有整数向量指令；
 - `poison_refinement_enabled = false` 时带 `nsw` / `nuw` 的 `add` / `sub` 与带 `disjoint` 的 `or`（保持原指令与标志）；
 - `icmp samesign` 比较（始终跳过，不受 `poison_refinement_enabled` 影响）；

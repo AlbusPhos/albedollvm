@@ -29,7 +29,6 @@ fn run() {
         other_pct = 100
         skip_total_insts = 20000
         max_replaced_insts = 4096
-        min_bitwidth = 8
         encode_pct = 100
         rekey_pct = 100
     "#;
@@ -69,10 +68,7 @@ fn run() {
     assert!(phi_loop.contains("ae."), "循环算术应编码/解码:\n{phi_loop}");
 
     let gated = func_region(&ir, "i32", "gated_ops");
-    assert!(
-        gated.contains("%narrow = add i4"),
-        "窄位宽加法不应被编码:\n{gated}"
-    );
+    assert!(gated.contains("ae.addsub"), "i4 加法应被编码:\n{gated}");
     assert!(
         gated.contains("%vadd = add <2 x i32>"),
         "向量加法不应被编码:\n{gated}"

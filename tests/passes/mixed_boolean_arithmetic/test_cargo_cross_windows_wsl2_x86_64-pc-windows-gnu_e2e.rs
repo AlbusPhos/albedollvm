@@ -25,7 +25,6 @@ fn run() {
         enabled = true
         other_pct = 0
         inst_pct = 100
-        min_bitwidth = 8
 
         [[target_func.rules]]
         path = ["demo"]

@@ -24,7 +24,6 @@ fn run() {
         [affine_encoding]
         enabled = true
         other_pct = 0
-        min_bitwidth = 8
         encode_pct = 100
         rekey_pct = 100
 

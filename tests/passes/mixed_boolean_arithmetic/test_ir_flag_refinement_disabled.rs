@@ -31,7 +31,6 @@ fn run() {
         enabled = true
         other_pct = 100
         inst_pct = 100
-        min_bitwidth = 8
         poison_refinement_enabled = false
     "#;
 

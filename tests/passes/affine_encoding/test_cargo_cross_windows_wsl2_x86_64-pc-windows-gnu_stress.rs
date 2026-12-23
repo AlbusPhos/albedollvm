@@ -26,7 +26,6 @@ fn run() {
         other_pct = 0
         skip_total_insts = 20000
         max_replaced_insts = 512
-        min_bitwidth = 8
         encode_pct = 100
         rekey_pct = 50
 

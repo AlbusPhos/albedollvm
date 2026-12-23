@@ -99,8 +99,8 @@ fn int_type_info<'ctx>(raw: LLVMValueRef) -> Option<(IntType<'ctx>, u32)> {
     Some((unsafe { IntType::new(ty) }, width))
 }
 
-fn is_eligible_width(width: u32, cfg: &AffineEncodingConfig) -> bool {
-    (2..=MAX_AFFINE_BIT_WIDTH).contains(&width) && (width as usize) >= cfg.min_bitwidth
+fn is_eligible_width(width: u32) -> bool {
+    (2..=MAX_AFFINE_BIT_WIDTH).contains(&width)
 }
 
 fn constant_int_value(raw: LLVMValueRef, width: u32) -> Option<u64> {
@@ -622,7 +622,7 @@ impl<'a, 'ctx> FunctionRewriter<'a, 'ctx> {
         if !pct_hit(self.cfg.rekey_pct) {
             for &op in operands {
                 if let Some(&key) = self.encoded.get(&raw_key(op))
-                    && is_eligible_width(width, self.cfg)
+                    && is_eligible_width(width)
                 {
                     return key;
                 }
@@ -947,7 +947,7 @@ impl<'a, 'ctx> FunctionRewriter<'a, 'ctx> {
         let Some((_, src_width)) = int_type_info(src) else {
             return false;
         };
-        if !is_eligible_width(src_width, self.cfg) || src_width <= result_width {
+        if !is_eligible_width(src_width) || src_width <= result_width {
             return false;
         }
         if is_constant(src) {
@@ -1002,7 +1002,7 @@ impl<'a, 'ctx> FunctionRewriter<'a, 'ctx> {
             self.decode_operands_boundary(raw);
             return;
         };
-        if width1 != width || !is_eligible_width(width, self.cfg) {
+        if width1 != width || !is_eligible_width(width) {
             self.decode_operands_boundary(raw);
             return;
         }
@@ -1050,7 +1050,7 @@ impl<'a, 'ctx> FunctionRewriter<'a, 'ctx> {
         }
         let result_info = int_type_info(raw);
         if let Some((ty, width)) = result_info
-            && is_eligible_width(width, self.cfg)
+            && is_eligible_width(width)
         {
             let eligible_op = matches!(
                 opcode,

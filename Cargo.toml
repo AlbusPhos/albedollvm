@@ -721,10 +721,6 @@ name = "mixed_boolean_arithmetic_ir_target_func_max_insts"
 path = "tests/passes/mixed_boolean_arithmetic/test_ir_target_func_max_insts.rs"
 
 [[test]]
-name = "mixed_boolean_arithmetic_ir_target_func_min_bitwidth"
-path = "tests/passes/mixed_boolean_arithmetic/test_ir_target_func_min_bitwidth.rs"
-
-[[test]]
 name = "mixed_boolean_arithmetic_cargo_e2e"
 path = "tests/passes/mixed_boolean_arithmetic/test_cargo_e2e.rs"
 

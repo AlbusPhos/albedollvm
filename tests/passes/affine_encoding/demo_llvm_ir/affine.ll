@@ -5,7 +5,7 @@
 ; - trunc_flow: 编码域 trunc 与后续算术/比较；
 ; - boundary: and/or/xor/lshr/icmp ult 边界解码；
 ; - phi_loop: PHI 保持明文并由入边解码；
-; - gated_ops: 窄位宽、向量与非 eq/ne 比较保持原样；
+; - gated_ops: i4 加法应被编码，向量与非 eq/ne 比较保持原样；
 ; - naked_fn: naked 函数整函数跳过；
 ; - decl_wrapper: 声明函数不编码。
 
