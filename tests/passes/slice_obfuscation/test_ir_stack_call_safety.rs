@@ -10,7 +10,8 @@
 
 //
 // 场景：栈模式调用安全判定——声明的 `llvm.memcpy.*` 参数可安全栈解密；
-// `musttail` 调用与带 operand bundle 的调用必须拒绝栈模式并回退 Lazy。
+// 不捕获缓冲区指针的 operand bundle 允许栈模式；
+// `musttail` 调用本身仍拒绝栈模式，但不影响函数内其它无关候选的栈解密。
 
 #[path = "../../common/mod.rs"]
 mod common;
@@ -58,8 +59,8 @@ fn run() {
         "候选数量不匹配，日志:\n{logs}"
     );
     assert!(
-        logs.contains("其中 1 个计划启用非 Lazy 栈解密"),
-        "仅声明式 memcpy 调用应通过栈模式初筛，日志:\n{logs}"
+        logs.contains("其中 3 个计划启用非 Lazy 栈解密"),
+        "memcpy、非捕获 bundle 与无关 musttail 候选应通过栈模式初筛，日志:\n{logs}"
     );
     assert!(
         logs.contains("成功替换 4 处指令引用"),
@@ -83,8 +84,8 @@ fn run() {
         "operand bundle 应保留：\n{bundle_body}"
     );
     assert!(
-        !bundle_body.contains("= alloca ["),
-        "带 operand bundle 的调用必须回退 Lazy 而非栈模式：\n{bundle_body}"
+        bundle_body.contains("= alloca ["),
+        "不捕获缓冲区指针的 operand bundle 不应阻止栈模式：\n{bundle_body}"
     );
 
     let musttail_body = func_region(&ir, "use_musttail");
@@ -103,7 +104,18 @@ fn run() {
         "无关 musttail 调用应保留：\n{unrelated_body}"
     );
     assert!(
-        !unrelated_body.contains("= alloca ["),
-        "含 musttail 调用的函数必须回退 Lazy，避免在 ret 前插入擦除破坏约束：\n{unrelated_body}"
+        unrelated_body.contains("= alloca ["),
+        "无关 musttail 调用不应阻止该候选使用栈模式：\n{unrelated_body}"
+    );
+    // 不能紧邻 musttail 与 ret 插入擦除，因此该 ret 前跳过收尾 memset。
+    let tail_pos = unrelated_body
+        .find("%r = musttail call")
+        .expect("musttail 调用应保留");
+    let ret_pos = unrelated_body[tail_pos..]
+        .find("ret i8 %r")
+        .expect("ret 应保留");
+    assert!(
+        !unrelated_body[tail_pos..tail_pos + ret_pos].contains("memset"),
+        "musttail 与 ret 之间不得插入 memset：\n{unrelated_body}"
     );
 }

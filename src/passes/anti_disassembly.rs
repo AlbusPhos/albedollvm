@@ -18,11 +18,14 @@ use std::ffi::c_char;
 use lib_unknown::rand::core::{random_range, shuffle};
 use llvm_pass::inkwell::attributes::{Attribute, AttributeLoc};
 use llvm_pass::inkwell::basic_block::BasicBlock;
+use llvm_pass::inkwell::context::ContextRef;
+use llvm_pass::inkwell::memory_buffer::MemoryBuffer;
 use llvm_pass::inkwell::module::{Linkage, Module};
-use llvm_pass::inkwell::values::{AsValueRef, FunctionValue};
+use llvm_pass::inkwell::values::{AsValueRef, CallSiteValue, FunctionValue, InstructionValue};
 use llvm_pass::llvm_sys::core::{
-    LLVMAliasGetAliasee, LLVMGetInstructionOpcode, LLVMGetNamedGlobalAlias, LLVMGetTailCallKind,
-    LLVMGetTypeKind, LLVMIsAFunction, LLVMSetLinkage, LLVMTypeOf,
+    LLVMAliasGetAliasee, LLVMGetCalledValue, LLVMGetInstructionOpcode, LLVMGetModuleContext,
+    LLVMGetNamedGlobalAlias, LLVMGetTailCallKind, LLVMGetTypeKind, LLVMIsAFunction,
+    LLVMIsAInlineAsm, LLVMSetLinkage, LLVMTypeOf,
 };
 use llvm_pass::llvm_sys::prelude::LLVMValueRef;
 use llvm_pass::llvm_sys::{LLVMLinkage, LLVMOpcode, LLVMTailCallKind, LLVMTypeKind};
@@ -32,14 +35,17 @@ use crate::utils::conf::CONFIG;
 use crate::utils::conf::anti_disassembly::AntiDisassemblyConfig;
 use crate::utils::conf::target_func::{FuncSymbol, PassRule, TargetDecision};
 use crate::utils::ir_utils::{
-    LinkOptions, anti_disassembly_markers_ir, instruction_has_token, link_ir_to_module,
-    rs2ir_effective_target,
+    FuncletCache, LinkOptions, anti_disassembly_markers_ir, build_funclet_call,
+    instruction_has_token, link_ir_to_module, rs2ir_effective_target,
 };
 use crate::{pdebug, perror, pinfo, pwarn};
 
 pub const PASS_NAME: &str = "AntiDisassembly";
 /// `target_func` 规则键统一 snake_case；与日志展示用 [`PASS_NAME`] 解耦。
 const RULE_NAME: &str = "anti_disassembly";
+/// 模块级模板池上限：相同 (asm_count, asm_garbage) 的注入点复用同一份模板，
+/// 避免每站点独立编译临时函数导致编译时间与代码体积线性膨胀。
+const MAX_TEMPLATE_POOL: usize = 16;
 
 struct PlannedSite {
     /// 直接持有规划期函数原始句柄，避免非 UTF-8 符号名经 lossy 转换后回查失败或误命中；
@@ -70,10 +76,21 @@ fn target_arch_matches(module_arch: &str, effective_target: Option<&str>) -> boo
 
 fn arch_from_triple(triple: &str) -> Option<&'static str> {
     match triple.split('-').next().unwrap_or("") {
-        "x86_64" => Some("x86_64"),
+        // x86_64h 是 Apple Haswell 微架构名，ISA 与 x86_64 相同。
+        "x86_64" | "x86_64h" => Some("x86_64"),
         "x86" | "i386" | "i486" | "i586" | "i686" => Some("x86"),
         // LLVM 在 Apple 平台使用 `arm64-*` 三元组别名表示 AArch64。
         "aarch64" | "arm64" => Some("aarch64"),
+        _ => None,
+    }
+}
+
+/// 已知但无法安全归一化的架构别名及原因；保留拒绝而不是静默映射。
+fn arch_reject_reason(triple: &str) -> Option<&'static str> {
+    match triple.split('-').next().unwrap_or("") {
+        "aarch64_be" => Some("大端 AArch64 的字节序与模板生成的汇编不一致"),
+        "arm64e" => Some("arm64e 使用指针认证 (PAC) ABI，模板未经验证"),
+        "arm64_32" => Some("arm64_32 为 ILP32 ABI，指针宽度与模板不一致"),
         _ => None,
     }
 }
@@ -88,9 +105,8 @@ enum InjectionSiteKind {
 enum BlockRejectReason {
     EmptyBlock,
     MissingTerminator,
-    HasLandingPad,
+    EntryLandingPad,
     TokenValue,
-    MustTailInMiddle,
     UnsupportedTerminator(&'static str),
 }
 
@@ -99,9 +115,8 @@ impl BlockRejectReason {
         match self {
             Self::EmptyBlock => "入口/基本块为空",
             Self::MissingTerminator => "基本块缺少终结符",
-            Self::HasLandingPad => "包含 landingpad",
+            Self::EntryLandingPad => "入口块包含 landingpad",
             Self::TokenValue => "包含 token 型指令",
-            Self::MustTailInMiddle => "中间块包含 musttail 调用",
             Self::UnsupportedTerminator(name) => name,
         }
     }
@@ -123,8 +138,8 @@ fn unsupported_terminator_name(opcode: LLVMOpcode) -> Option<&'static str> {
 ///
 /// `invoke` 允许作为终结符：入口注入与中间注入都位于 `invoke` 之前，
 /// 且插入的模板调用在调用点与模板函数上都强制 `nounwind`，不会改变异常边。
-/// `musttail` 仅允许入口注入（位于 musttail 调用之前），中间注入会插到
-/// musttail 调用与紧邻 `ret` 之间，因此必须拒绝。
+/// 中间注入允许 `landingpad` 块（插在其后）、`musttail`（插在其前）以及
+/// `indirectbr` / `callbr` 终结符（插在其前）；入口注入仍保守拒绝后两者。
 fn check_block_for_injection(
     bb: BasicBlock<'_>,
     kind: InjectionSiteKind,
@@ -138,32 +153,46 @@ fn check_block_for_injection(
         // SAFETY: inst 是当前基本块内的存活指令。
         let opcode = unsafe { LLVMGetInstructionOpcode(raw) };
         // landingpad 允许前导 PHI，必须扫描块内所有指令而非只看首条。
-        if opcode == LLVMOpcode::LLVMLandingPad {
-            return Err(BlockRejectReason::HasLandingPad);
+        if opcode == LLVMOpcode::LLVMLandingPad && kind == InjectionSiteKind::Entry {
+            return Err(BlockRejectReason::EntryLandingPad);
         }
         if unsafe { LLVMGetTypeKind(LLVMTypeOf(raw)) } == LLVMTypeKind::LLVMTokenTypeKind
             || instruction_has_token(inst)
         {
             return Err(BlockRejectReason::TokenValue);
         }
-        // SAFETY: 同上；中间注入位于终结符之前，不能插到 musttail 与 ret 之间。
-        if kind == InjectionSiteKind::Middle
-            && opcode == LLVMOpcode::LLVMCall
-            && unsafe { LLVMGetTailCallKind(raw) } == LLVMTailCallKind::LLVMTailCallKindMustTail
-        {
-            return Err(BlockRejectReason::MustTailInMiddle);
-        }
     }
 
     let Some(terminator) = bb.get_terminator() else {
         return Err(BlockRejectReason::MissingTerminator);
     };
-    if let Some(name) =
-        unsupported_terminator_name(unsafe { LLVMGetInstructionOpcode(terminator.as_value_ref()) })
-    {
-        return Err(BlockRejectReason::UnsupportedTerminator(name));
+    // SAFETY: terminator 是当前基本块的存活终结符。
+    let opcode = unsafe { LLVMGetInstructionOpcode(terminator.as_value_ref()) };
+    match opcode {
+        LLVMOpcode::LLVMIndirectBr | LLVMOpcode::LLVMCallBr if kind == InjectionSiteKind::Entry => {
+            Err(BlockRejectReason::UnsupportedTerminator(
+                unsupported_terminator_name(opcode).unwrap_or("unsupported terminator"),
+            ))
+        }
+        _ => match unsupported_terminator_name(opcode) {
+            Some(name) => Err(BlockRejectReason::UnsupportedTerminator(name)),
+            None => Ok(()),
+        },
     }
-    Ok(())
+}
+
+/// 中间注入点：`musttail` 调用之前（保持其与 `ret` 相邻），否则终结符之前。
+fn middle_insert_before(bb: BasicBlock<'_>) -> Option<InstructionValue<'_>> {
+    for inst in bb.get_instructions() {
+        let raw = inst.as_value_ref();
+        // SAFETY: inst 是当前基本块内的存活指令。
+        if unsafe { LLVMGetInstructionOpcode(raw) } == LLVMOpcode::LLVMCall
+            && unsafe { LLVMGetTailCallKind(raw) } == LLVMTailCallKind::LLVMTailCallKindMustTail
+        {
+            return Some(inst);
+        }
+    }
+    bb.get_terminator()
 }
 
 fn function_has_enum_attribute(func: FunctionValue<'_>, name: &str) -> bool {
@@ -217,6 +246,36 @@ fn internalize_marker_alias(module: &Module<'_>, name: &str) {
     }
 }
 
+/// 解析模板 IR 并结构化检查是否真的包含内联汇编调用。
+///
+/// 不能依赖 IR 文本片段（如 "asm sideeffect"）：不同 LLVM 版本的打印格式
+/// 可能变化，而 `InlineAsm` 被调值是稳定的结构特征。
+fn marker_ir_contains_inline_asm(context: &ContextRef<'_>, marker_ir: &str) -> bool {
+    let buffer = MemoryBuffer::create_from_memory_range_copy(
+        marker_ir.as_bytes(),
+        "anti_disassembly_markers",
+    );
+    let Ok(marker_module) = context.create_module_from_ir(buffer) else {
+        return false;
+    };
+    for func in marker_module.get_functions() {
+        for bb in func.get_basic_blocks() {
+            for inst in bb.get_instructions() {
+                let raw = inst.as_value_ref();
+                // SAFETY: inst 是解析出的模板模块内的存活指令。
+                unsafe {
+                    if LLVMGetInstructionOpcode(raw) == LLVMOpcode::LLVMCall
+                        && !LLVMIsAInlineAsm(LLVMGetCalledValue(raw)).is_null()
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 pub struct AntiDisassemblyPass;
 
 impl ModulePass for AntiDisassemblyPass {
@@ -241,12 +300,21 @@ impl ModulePass for AntiDisassemblyPass {
             (triple_str, arch)
         };
         let Some(arch) = arch else {
-            pwarn!(
-                tag,
-                module,
-                "目标架构 '{}' 不支持 anti-disassembly 注入，跳过。",
-                triple_str
-            );
+            match arch_reject_reason(&triple_str) {
+                Some(reason) => pwarn!(
+                    tag,
+                    module,
+                    "目标架构 '{}' 无法归一化为受支持架构（{}），跳过 anti-disassembly 注入。",
+                    triple_str,
+                    reason
+                ),
+                None => pwarn!(
+                    tag,
+                    module,
+                    "目标架构 '{}' 不支持 anti-disassembly 注入，跳过。",
+                    triple_str
+                ),
+            }
             return PreservedAnalyses::All;
         };
         let effective_target = rs2ir_effective_target();
@@ -303,28 +371,38 @@ impl ModulePass for AntiDisassemblyPass {
                 let Some(entry_block) = blocks.first().copied() else {
                     continue;
                 };
-                if let Err(reason) =
-                    check_block_for_injection(entry_block, InjectionSiteKind::Entry)
-                {
-                    *entry_reject_counts.entry(reason.label()).or_default() += 1;
-                    pwarn!(
-                        tag,
-                        module,
-                        "函数 {} 的入口块不满足 anti-disassembly 注入安全条件，已跳过整函数（原因：{}）。",
-                        func_name,
-                        reason.label()
-                    );
-                    continue;
+                match check_block_for_injection(entry_block, InjectionSiteKind::Entry) {
+                    Ok(()) => {
+                        // 被选中的函数入口始终注入，不受 insert_count_max / insert_pct 影响。
+                        sites.push(PlannedSite {
+                            func_ref: func.as_value_ref(),
+                            block_index: 0,
+                            func_name: func_name.clone(),
+                            is_entry: true,
+                        });
+                        marker_specs.push((effective_cfg.asm_count, effective_cfg.asm_garbage));
+                    }
+                    Err(reason) => {
+                        *entry_reject_counts.entry(reason.label()).or_default() += 1;
+                        if effective_cfg.entry_required {
+                            pwarn!(
+                                tag,
+                                module,
+                                "函数 {} 的入口块不满足 anti-disassembly 注入安全条件，已跳过整函数（原因：{}）。",
+                                func_name,
+                                reason.label()
+                            );
+                            continue;
+                        }
+                        pdebug!(
+                            tag,
+                            module,
+                            "函数 {} 的入口块不满足注入条件（原因：{}），entry_required = false：无入口保护，仅尝试中间注入。",
+                            func_name,
+                            reason.label()
+                        );
+                    }
                 }
-
-                // 被选中的函数入口始终注入，不受 insert_count_max / insert_pct 影响。
-                sites.push(PlannedSite {
-                    func_ref: func.as_value_ref(),
-                    block_index: 0,
-                    func_name: func_name.clone(),
-                    is_entry: true,
-                });
-                marker_specs.push((effective_cfg.asm_count, effective_cfg.asm_garbage));
 
                 // 入口之外的中间注入点按概率与数量预算追加。
                 if effective_cfg.insert_count_max > 0
@@ -369,14 +447,42 @@ impl ModulePass for AntiDisassemblyPass {
             return PreservedAnalyses::All;
         }
 
-        let (marker_ir, marker_names) = match anti_disassembly_markers_ir(arch, &marker_specs) {
+        // 模板池：相同 (asm_count, asm_garbage) 复用同一份模板，超出模块预算的规格
+        // 确定性回退到池内已有模板（只影响 gadget 规模，不影响注入位置）。
+        let mut template_pool: Vec<(u8, u8)> = Vec::new();
+        for spec in &marker_specs {
+            if !template_pool.contains(spec) {
+                if template_pool.len() >= MAX_TEMPLATE_POOL {
+                    break;
+                }
+                template_pool.push(*spec);
+            }
+        }
+        let site_template_indices: Vec<usize> = marker_specs
+            .iter()
+            .map(|spec| {
+                template_pool
+                    .iter()
+                    .position(|s| s == spec)
+                    .unwrap_or_else(|| {
+                        (usize::from(spec.0) * 31 + usize::from(spec.1)) % template_pool.len()
+                    })
+            })
+            .collect();
+
+        let (marker_ir, marker_names) = match anti_disassembly_markers_ir(arch, &template_pool) {
             Ok(result) => result,
             Err(err) => {
                 perror!(tag, module, "生成 anti-disassembly 模板失败: {}", err);
                 return PreservedAnalyses::All;
             }
         };
-        if !marker_ir.contains("asm sideeffect") {
+        let has_inline_asm = {
+            let inkwell_module = module.as_inkwell();
+            let m = &*inkwell_module;
+            marker_ir_contains_inline_asm(&m.get_context(), &marker_ir)
+        };
+        if !has_inline_asm {
             perror!(
                 tag,
                 module,
@@ -384,6 +490,13 @@ impl ModulePass for AntiDisassemblyPass {
             );
             return PreservedAnalyses::All;
         }
+        pdebug!(
+            tag,
+            module,
+            "anti-disassembly 模板池：{} 份模板覆盖 {} 个注入点。",
+            template_pool.len(),
+            marker_specs.len()
+        );
 
         {
             let inkwell_module = module.as_inkwell();
@@ -437,10 +550,12 @@ impl ModulePass for AntiDisassemblyPass {
             let inkwell_module = module.as_inkwell();
             let m = &*inkwell_module;
             let ctx = m.get_context();
-            let builder = ctx.create_builder();
             let call_nounwind =
                 ctx.create_enum_attribute(Attribute::get_named_enum_kind_id("nounwind"), 0);
-            for (site, marker_name) in sites.iter().zip(marker_names.iter()) {
+            // SAFETY: m 是当前存活的宿主模块；只读获取其上下文指针。
+            let ctx_ref = unsafe { LLVMGetModuleContext(m.as_mut_ptr()) };
+            let mut funclet_cache = FuncletCache::default();
+            for (site, &template_index) in sites.iter().zip(site_template_indices.iter()) {
                 // SAFETY: func_ref 来自本模块规划期存活函数，模板链接不会销毁既有 Function。
                 let Some(func) = (unsafe { FunctionValue::new(site.func_ref) }) else {
                     perror!(tag, module, "目标函数句柄失效，跳过该注入点");
@@ -457,6 +572,15 @@ impl ModulePass for AntiDisassemblyPass {
                     );
                     continue;
                 };
+                let Some(marker_name) = marker_names.get(template_index) else {
+                    perror!(
+                        tag,
+                        module,
+                        "模板索引 {} 越界，跳过该注入点",
+                        template_index
+                    );
+                    continue;
+                };
                 let Some(marker) = resolve_marker_function(m, marker_name) else {
                     perror!(
                         tag,
@@ -466,34 +590,37 @@ impl ModulePass for AntiDisassemblyPass {
                     );
                     continue;
                 };
-                if site.is_entry {
+                let insert_before = if site.is_entry {
                     // 入口注入到入口块开头（跳过 PHI 与前导静态 alloca）。
-                    let Some(insert_before) = block.get_instructions().find(|inst| {
+                    block.get_instructions().find(|inst| {
                         let opcode = unsafe { LLVMGetInstructionOpcode(inst.as_value_ref()) };
                         !matches!(opcode, LLVMOpcode::LLVMPHI | LLVMOpcode::LLVMAlloca)
-                    }) else {
-                        perror!(
-                            tag,
-                            module,
-                            "目标函数 {} 入口块没有可插入指令，跳过该注入点",
-                            site.func_name
-                        );
-                        continue;
-                    };
-                    builder.position_before(&insert_before);
+                    })
                 } else {
-                    let Some(terminator) = block.get_terminator() else {
-                        perror!(
-                            tag,
-                            module,
-                            "目标函数 {} 基本块缺少终结符，跳过该注入点",
-                            site.func_name
-                        );
-                        continue;
-                    };
-                    builder.position_before(&terminator);
-                }
-                let Ok(call) = builder.build_call(marker, &[], "") else {
+                    middle_insert_before(block)
+                };
+                let Some(insert_before) = insert_before else {
+                    perror!(
+                        tag,
+                        module,
+                        "目标函数 {} 基本块没有可插入指令，跳过该注入点",
+                        site.func_name
+                    );
+                    continue;
+                };
+                // funclet 内的调用必须携带 "funclet" operand bundle，否则 IR 非法；
+                // build_funclet_call 按块所属 pad 自动补齐。
+                // SAFETY: marker 与 insert_before 均为当前模块内存活值，block 属于同一函数。
+                let Some(call_ref) = (unsafe {
+                    build_funclet_call(
+                        ctx_ref,
+                        marker.as_value_ref(),
+                        insert_before.as_value_ref(),
+                        block.as_mut_ptr(),
+                        &mut funclet_cache,
+                        c"anti_disassembly",
+                    )
+                }) else {
                     perror!(
                         tag,
                         module,
@@ -502,7 +629,9 @@ impl ModulePass for AntiDisassemblyPass {
                     );
                     continue;
                 };
-                call.add_attribute(AttributeLoc::Function, call_nounwind);
+                // SAFETY: call_ref 是刚插入的存活调用指令。
+                let call_site = unsafe { CallSiteValue::new(call_ref) };
+                call_site.add_attribute(AttributeLoc::Function, call_nounwind);
             }
         }
 
@@ -531,7 +660,7 @@ impl ModulePass for AntiDisassemblyPass {
 
 #[cfg(test)]
 mod tests {
-    use super::arch_from_triple;
+    use super::{arch_from_triple, arch_reject_reason};
 
     #[test]
     fn arch_from_triple_maps_supported_arches() {
@@ -542,6 +671,15 @@ mod tests {
             Some("aarch64")
         );
         assert_eq!(arch_from_triple("arm64-apple-darwin"), Some("aarch64"));
+        assert_eq!(arch_from_triple("x86_64h-apple-darwin"), Some("x86_64"));
         assert_eq!(arch_from_triple("riscv64-unknown-linux-gnu"), None);
+        // 字节序 / PAC / ILP32 别名不能静默归一化。
+        assert_eq!(arch_from_triple("aarch64_be-unknown-linux-gnu"), None);
+        assert_eq!(arch_from_triple("arm64e-apple-darwin"), None);
+        assert_eq!(arch_from_triple("arm64_32-apple-watchos"), None);
+        assert_eq!(
+            arch_reject_reason("aarch64_be-unknown-linux-gnu"),
+            Some("大端 AArch64 的字节序与模板生成的汇编不一致")
+        );
     }
 }

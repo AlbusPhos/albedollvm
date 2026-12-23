@@ -71,6 +71,14 @@ pub struct SliceObfuscationConfig {
     /// 未命中规则的 8-bit 字节串抽样概率 (0..=100)。
     #[serde(deserialize_with = "crate::utils::conf::clamped_de::u8")]
     pub other_pct: u8,
+    /// 未命中规则时 16/32/64/128-bit 元素的抽样概率 (0..=100)；默认 0 保持
+    /// 仅对 8-bit 字节串抽样。
+    #[serde(deserialize_with = "crate::utils::conf::clamped_de::u8")]
+    pub other_pct_wide: u8,
+    /// 单个常量参与混淆的最大字节数（0 表示不限制）；规则可用 `max_bytes` 覆盖。
+    /// 默认值较小以避免对超大只读数据段做无意义的解密展开。
+    #[serde(deserialize_with = "crate::utils::conf::clamped_de::usize")]
+    pub max_bytes: usize,
     /// `other_pct` 命中时使用的等级。
     #[serde(deserialize_with = "crate::utils::conf::clamped_de::u8")]
     pub other_level: u8,
@@ -84,6 +92,8 @@ impl Default for SliceObfuscationConfig {
             enabled: true,
             stack_budget: DEFAULT_STACK_BUDGET,
             other_pct: 20,
+            other_pct_wide: 0,
+            max_bytes: 4096,
             other_level: default_level(),
             rules: Vec::new(),
         }
@@ -119,6 +129,9 @@ pub struct SliceRuleConfig {
     pub exclude: bool,
     #[serde(deserialize_with = "crate::utils::conf::clamped_de::u8")]
     pub level: u8,
+    /// 覆盖全局 `max_bytes`；`0` 表示该规则不限制长度。
+    #[serde(deserialize_with = "crate::utils::conf::clamped_de::opt_usize")]
+    pub max_bytes: Option<usize>,
 
     #[serde(skip)]
     effective_min_len: usize,
@@ -146,6 +159,7 @@ impl Default for SliceRuleConfig {
             with_nul: false,
             exclude: false,
             level: default_level(),
+            max_bytes: None,
             effective_min_len: 0,
             effective_max_len: None,
             compiled_subbytes: Vec::new(),
@@ -169,13 +183,25 @@ impl SliceObfuscationConfig {
             );
             self.stack_budget = MAX_STACK_BUDGET;
         }
-        if self.other_pct > 100 {
-            pwarn!(
-                TAG,
-                "[slice_obfuscation] other_pct = {} 超出 0..=100 范围，已截断为 100。",
+        for field in ["other_pct", "other_pct_wide"] {
+            let value = if field == "other_pct" {
                 self.other_pct
-            );
-            self.other_pct = 100;
+            } else {
+                self.other_pct_wide
+            };
+            if value > 100 {
+                pwarn!(
+                    TAG,
+                    "[slice_obfuscation] {} = {} 超出 0..=100 范围，已截断为 100。",
+                    field,
+                    value
+                );
+                if field == "other_pct" {
+                    self.other_pct = 100;
+                } else {
+                    self.other_pct_wide = 100;
+                }
+            }
         }
         self.other_level = clamp_level("[slice_obfuscation] other_level", self.other_level);
 
@@ -230,6 +256,19 @@ impl SliceObfuscationConfig {
         }
 
         if let Some((idx, rule)) = matched_include {
+            let limit = rule.max_bytes.unwrap_or(self.max_bytes);
+            if limit != 0 && raw_bytes.len() > limit {
+                pdebug!(
+                    TAG,
+                    "[slice_obfuscation] 常量数组 (width={}, bytes={}) 命中规则 #{} ({})，但超过 max_bytes = {}，跳过。",
+                    bit_width,
+                    raw_bytes.len(),
+                    idx,
+                    rule.name,
+                    limit
+                );
+                return None;
+            }
             pdebug!(
                 TAG,
                 "[slice_obfuscation] 常量数组 (width={}, bytes={}, module={:?}) 命中启用规则 #{} ({})，level = {}。",
@@ -243,17 +282,27 @@ impl SliceObfuscationConfig {
             return Some(rule.level);
         }
 
-        // 未命中显式规则时，other_pct 仅对 8-bit 字节串抽样
-        if bit_width != DEFAULT_BIT_WIDTH || self.other_pct == 0 {
+        // 未命中显式规则时按元素位宽选择抽样概率（8-bit 用 other_pct，
+        // 其余宽度用 other_pct_wide，默认 0 保持旧行为）。
+        let sampling_pct = if bit_width == DEFAULT_BIT_WIDTH {
+            self.other_pct
+        } else {
+            self.other_pct_wide
+        };
+        if sampling_pct == 0 {
             return None;
         }
-        if random_range(1..=100u8) <= self.other_pct {
+        if self.max_bytes != 0 && raw_bytes.len() > self.max_bytes {
+            return None;
+        }
+        if random_range(1..=100u8) <= sampling_pct {
             pdebug!(
                 TAG,
-                "[slice_obfuscation] 字节串 (bytes={}, module={:?}) 命中 other_pct ({}%) 概率抽样，level = {}。",
+                "[slice_obfuscation] 常量数组 (width={}, bytes={}, module={:?}) 命中 other_pct 概率抽样 ({}%)，level = {}。",
+                bit_width,
                 raw_bytes.len(),
                 module,
-                self.other_pct,
+                sampling_pct,
                 self.other_level
             );
             Some(self.other_level)
@@ -809,6 +858,41 @@ mod tests {
         // 6. level = 0 不改变宽元素匹配，只改变后续生成后端
         let legacy_wide: Vec<u16> = "prefix-obf0-value".encode_utf16().collect();
         assert_eq!(cfg.decide(&legacy_wide, None), Some(0));
+    }
+
+    #[test]
+    fn test_max_bytes_and_wide_sampling() {
+        let toml_str = r#"
+            other_pct = 0
+            other_pct_wide = 100
+            other_level = 2
+            max_bytes = 8
+        "#;
+        let mut cfg: SliceObfuscationConfig = toml::from_str(toml_str).unwrap();
+        cfg.finalize();
+        // 16-bit 元素 4 个 = 8 字节，命中 other_pct_wide。
+        assert_eq!(cfg.decide(&[0u16; 4], None), Some(2));
+        // 超过 max_bytes 的常量不参与抽样。
+        assert_eq!(cfg.decide(&[0u16; 5], None), None);
+        // 8-bit 仍只看 other_pct（为 0）。
+        assert_eq!(cfg.decide(b"12345678", None), None);
+
+        let override_toml = r#"
+            other_pct = 0
+            max_bytes = 8
+            [[rules]]
+            name = "BigRule"
+            substr = ["ABC"]
+            max_bytes = 0
+            level = 3
+        "#;
+        let mut override_cfg: SliceObfuscationConfig = toml::from_str(override_toml).unwrap();
+        override_cfg.finalize();
+        assert_eq!(
+            override_cfg.decide(b"ABC0123456789abcdef", None),
+            Some(3),
+            "规则级 max_bytes = 0 应覆盖全局上限"
+        );
     }
 
     #[test]

@@ -8,10 +8,11 @@
 
 // src/passes/mixed_boolean_arithmetic.rs
 
-//! 纯 MBA 指令替换：按 `inst_pct` 抽样整数标量/向量二元运算与 eq/ne 比较；
-//! 二元运算在同一 opcode 的 MBA 变体中随机选择，`icmp eq/ne` 归一为
-//! `(a ^ b) == 0/!= 0`。函数选择复用 `target_func`（规则键
-//! `mixed_boolean_arithmetic`），配置见 `[mixed_boolean_arithmetic]`。
+//! 纯 MBA 指令替换：按 `inst_pct` 抽样整数标量/向量二元运算、eq/ne 比较与
+//! `select`；二元运算在同一 opcode 的 MBA 变体中随机选择，`icmp eq/ne` 归一为
+//! `(a ^ b) == 0/!= 0`，`select c, a, b` 展开为 `b ^ ((a ^ b) & sext(c))`。
+//! 函数选择复用 `target_func`（规则键 `mixed_boolean_arithmetic`），
+//! 配置见 `[mixed_boolean_arithmetic]`。
 
 use lib_unknown::rand::core::random_range;
 use llvm_pass::inkwell::IntPredicate;
@@ -23,9 +24,9 @@ use llvm_pass::inkwell::values::{
 };
 use llvm_pass::llvm_sys::core::{
     LLVMBuildFreeze, LLVMGetElementType, LLVMGetICmpPredicate, LLVMGetICmpSameSign,
-    LLVMGetInstructionOpcode, LLVMGetIsDisjoint, LLVMGetNSW, LLVMGetNUW, LLVMGetOperand,
-    LLVMGetTypeKind, LLVMIsAConstantFP, LLVMIsAConstantInt, LLVMIsAConstantPointerNull,
-    LLVMIsAGlobalValue, LLVMReplaceAllUsesWith, LLVMTypeOf,
+    LLVMGetInstructionOpcode, LLVMGetIntTypeWidth, LLVMGetIsDisjoint, LLVMGetNSW, LLVMGetNUW,
+    LLVMGetOperand, LLVMGetTypeKind, LLVMIsAConstantFP, LLVMIsAConstantInt,
+    LLVMIsAConstantPointerNull, LLVMIsAGlobalValue, LLVMReplaceAllUsesWith, LLVMTypeOf,
 };
 use llvm_pass::llvm_sys::prelude::LLVMValueRef;
 use llvm_pass::llvm_sys::{LLVMIntPredicate, LLVMOpcode, LLVMTypeKind};
@@ -98,6 +99,8 @@ fn variants_for_binop(kind: BinOpKind) -> &'static [SubstVariant] {
 trait MbaIntValue<'ctx>: IntMathValue<'ctx> + Copy {
     fn zero_like(self) -> Self;
 
+    fn self_type(self) -> Self::BaseType;
+
     fn freeze_if_needed(self, builder: &Builder<'ctx>, name: &str) -> Option<Self>;
 
     fn compare_into_basic(
@@ -114,6 +117,10 @@ macro_rules! impl_mba_int_value {
         impl<'ctx> MbaIntValue<'ctx> for $value<'ctx> {
             fn zero_like(self) -> Self {
                 self.get_type().const_zero()
+            }
+
+            fn self_type(self) -> Self::BaseType {
+                self.get_type()
             }
 
             fn freeze_if_needed(self, builder: &Builder<'ctx>, name: &str) -> Option<Self> {
@@ -395,10 +402,46 @@ fn build_icmp_value<'ctx>(
     MbaValue::from_basic(result)
 }
 
+fn build_select_mask<'ctx, T: MbaIntValue<'ctx>>(
+    builder: &Builder<'ctx>,
+    cond: T,
+    a: T,
+    b: T,
+) -> Option<T> {
+    // sext i1 mask 到值位宽后按位选择：c ? a : b == b ^ ((a ^ b) & sext(c))。
+    let mask = builder
+        .build_int_s_extend(cond, a.self_type(), "mba.select.mask")
+        .ok()?;
+    let x = builder.build_xor(a, b, "mba.select.xor").ok()?;
+    let and = builder.build_and(x, mask, "mba.select.and").ok()?;
+    builder.build_xor(b, and, "mba.select.res").ok()
+}
+
+fn build_select_value<'ctx>(
+    builder: &Builder<'ctx>,
+    cond: MbaValue<'ctx>,
+    a: MbaValue<'ctx>,
+    b: MbaValue<'ctx>,
+) -> Option<MbaValue<'ctx>> {
+    match (cond, a, b) {
+        (MbaValue::Scalar(c), MbaValue::Scalar(a), MbaValue::Scalar(b)) => {
+            build_select_mask(builder, c, a, b).map(MbaValue::Scalar)
+        }
+        (MbaValue::Vector(c), MbaValue::Vector(a), MbaValue::Vector(b)) => {
+            build_select_mask(builder, c, a, b).map(MbaValue::Vector)
+        }
+        (MbaValue::ScalableVector(c), MbaValue::ScalableVector(a), MbaValue::ScalableVector(b)) => {
+            build_select_mask(builder, c, a, b).map(MbaValue::ScalableVector)
+        }
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 enum CandidateKind {
     Bin(BinOpKind),
     ICmp(IntPredicate),
+    Select,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -439,20 +482,34 @@ fn is_eligible_integer_value(raw: LLVMValueRef, cfg: &MixedBooleanArithmeticConf
     // SAFETY: raw 是当前基本块/操作数中的有效 LLVM 值；此处只读取类型信息。
     unsafe {
         let ty = LLVMTypeOf(raw);
-        let is_simd = match LLVMGetTypeKind(ty) {
-            LLVMTypeKind::LLVMIntegerTypeKind => false,
+        match LLVMGetTypeKind(ty) {
+            LLVMTypeKind::LLVMIntegerTypeKind => true,
             LLVMTypeKind::LLVMVectorTypeKind | LLVMTypeKind::LLVMScalableVectorTypeKind => {
                 let elem_ty = LLVMGetElementType(ty);
-                if elem_ty.is_null()
-                    || LLVMGetTypeKind(elem_ty) != LLVMTypeKind::LLVMIntegerTypeKind
-                {
-                    return false;
-                }
-                true
+                !elem_ty.is_null()
+                    && LLVMGetTypeKind(elem_ty) == LLVMTypeKind::LLVMIntegerTypeKind
+                    && cfg.simd_enabled
             }
-            _ => return false,
-        };
-        !is_simd || cfg.simd_enabled
+            _ => false,
+        }
+    }
+}
+
+/// 判断值是否为 `i1` 标量或 `i1` 元素向量（`select` 条件）。
+fn is_mask_value(raw: LLVMValueRef) -> bool {
+    // SAFETY: raw 是当前基本块中的有效 LLVM 值；只读取类型信息。
+    unsafe {
+        let ty = LLVMTypeOf(raw);
+        match LLVMGetTypeKind(ty) {
+            LLVMTypeKind::LLVMIntegerTypeKind => LLVMGetIntTypeWidth(ty) == 1,
+            LLVMTypeKind::LLVMVectorTypeKind | LLVMTypeKind::LLVMScalableVectorTypeKind => {
+                let elem_ty = LLVMGetElementType(ty);
+                !elem_ty.is_null()
+                    && LLVMGetTypeKind(elem_ty) == LLVMTypeKind::LLVMIntegerTypeKind
+                    && LLVMGetIntTypeWidth(elem_ty) == 1
+            }
+            _ => false,
+        }
     }
 }
 
@@ -482,6 +539,14 @@ fn collect_binop_candidates<'ctx>(
                         None
                     } else {
                         Some(CandidateKind::Bin(kind))
+                    }
+                } else if opcode == LLVMOpcode::LLVMSelect {
+                    let cond = LLVMGetOperand(raw, 0);
+                    if !cond.is_null() && is_mask_value(cond) && is_eligible_integer_value(raw, cfg)
+                    {
+                        Some(CandidateKind::Select)
+                    } else {
+                        None
                     }
                 } else if opcode == LLVMOpcode::LLVMICmp {
                     let pred = match LLVMGetICmpPredicate(raw) {
@@ -531,9 +596,16 @@ fn substitute_bin_ops<'ctx>(
             continue;
         }
         let inst = cand.inst;
-        let (Some(Operand::Value(a_raw)), Some(Operand::Value(b_raw))) =
-            (inst.get_operand(0), inst.get_operand(1))
-        else {
+        // select 的第 0 个操作数是 i1 掩码，其余候选从操作数 0/1 取两个整数。
+        let (cond_op, a_op, b_op) = match cand.kind {
+            CandidateKind::Select => (
+                inst.get_operand(0),
+                inst.get_operand(1),
+                inst.get_operand(2),
+            ),
+            _ => (None, inst.get_operand(0), inst.get_operand(1)),
+        };
+        let (Some(Operand::Value(a_raw)), Some(Operand::Value(b_raw))) = (a_op, b_op) else {
             continue;
         };
         let (Some(a), Some(b)) = (MbaValue::from_basic(a_raw), MbaValue::from_basic(b_raw)) else {
@@ -556,6 +628,12 @@ fn substitute_bin_ops<'ctx>(
             (Some(a), Some(b)) => match cand.kind {
                 CandidateKind::Bin(kind) => pick_and_build_value(builder, kind, a, b),
                 CandidateKind::ICmp(pred) => build_icmp_value(builder, pred, a, b),
+                CandidateKind::Select => match cond_op {
+                    Some(Operand::Value(c_raw)) => MbaValue::from_basic(c_raw)
+                        .and_then(|c| c.freeze_if_needed(builder, "mba.freeze.c"))
+                        .and_then(|c| build_select_value(builder, c, a, b)),
+                    _ => None,
+                },
             },
             _ => None,
         };

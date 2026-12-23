@@ -8,9 +8,22 @@
 
 // src/passes/remove_leak.rs
 
+//! 字符串常量擦除：递归遍历全局初始化器与指令内联常量树，按规则擦除 i8
+//! 字节串、ASCII 可映射的宽字符（UTF-16/32）序列中的敏感内容。
+//! 元数据（`source_filename`、`MDString`、debug info）不在本 Pass 的改写范围。
+
 use lib_unknown::rand::core::fill_bytes;
-use llvm_pass::inkwell::values::{AsValueRef, BasicValueEnum};
-use llvm_pass::llvm_sys::core::LLVMIsAConstantDataArray;
+use llvm_pass::inkwell::values::AsValueRef;
+use llvm_pass::llvm_sys::LLVMTypeKind;
+use llvm_pass::llvm_sys::core::{
+    LLVMConstArray2, LLVMConstInt, LLVMConstIntGetZExtValue, LLVMConstStringInContext2,
+    LLVMConstStructInContext, LLVMConstVector, LLVMCountStructElementTypes,
+    LLVMGetAggregateElement, LLVMGetArrayLength2, LLVMGetElementType, LLVMGetInitializer,
+    LLVMGetIntTypeWidth, LLVMGetModuleContext, LLVMGetNumOperands, LLVMGetOperand, LLVMGetTypeKind,
+    LLVMGetVectorSize, LLVMIsAConstant, LLVMIsAConstantAggregateZero, LLVMIsAConstantInt,
+    LLVMIsAUndefValue, LLVMIsPackedStruct, LLVMSetInitializer, LLVMSetOperand, LLVMTypeOf,
+};
+use llvm_pass::llvm_sys::prelude::{LLVMContextRef, LLVMTypeRef, LLVMValueRef};
 use llvm_pass::{ModulePass, ModuleRef, PreservedAnalyses};
 
 use crate::utils::conf::{CONFIG, remove_leak::RemoveLeakConfig};
@@ -60,18 +73,28 @@ fn scrub_bytes<'a>(
             };
 
             let match_pos = found.start();
-            let match_end = found.end();
+            let mut match_end = found.end();
 
             if match_pos == match_end {
                 search_offset = match_pos.saturating_add(1);
                 continue;
             }
 
-            let match_len = match_end - match_pos;
-            if !rule.match_len_in_range(match_len) {
-                // 长度不满足时前移一位继续寻找下一处匹配，避免漏掉更短的匹配。
-                search_offset = match_pos.saturating_add(1);
-                continue;
+            if !rule.match_len_in_range(match_end - match_pos) {
+                // 贪婪尾部可能让同一起点的匹配超出 max_len；在截断窗口内重匹配，
+                // 若能得到仍从起点开始且落在区间内的更短匹配则采用，否则前移一位
+                // 继续寻找（允许与本次被拒匹配重叠）。
+                let shorter = rule
+                    .max_len
+                    .and_then(|max_len| rule.find_prefix_within(current_bytes, match_pos, max_len))
+                    .filter(|&(start, end)| rule.match_len_in_range(end - start));
+                match shorter {
+                    Some((_, end)) => match_end = end,
+                    None => {
+                        search_offset = match_pos.saturating_add(1);
+                        continue;
+                    }
+                }
             }
 
             if !modified {
@@ -106,13 +129,201 @@ fn scrub_bytes<'a>(
                 target[pos] = 0;
             }
 
-            search_offset = match_end;
+            // 配置了 max_len 的规则允许重叠匹配：从起点后一位继续，保证偏移严格
+            // 递增而终止；无上限的规则保持跳过错开匹配的整段已擦除区间，避免对
+            // 宽泛短正则（如 `[a-z]{5}`）产生二次方级重扫描。
+            search_offset = if rule.max_len.is_some() {
+                match_pos.saturating_add(1)
+            } else {
+                match_end
+            };
         }
     }
 
     if modified {
         Some(scratch_buf.as_slice())
     } else {
+        None
+    }
+}
+
+/// 聚合常量（数组 / 结构体 / 向量）的元素个数；非聚合返回 0。
+#[inline]
+unsafe fn aggregate_len(ty: LLVMTypeRef, ty_kind: LLVMTypeKind) -> usize {
+    unsafe {
+        match ty_kind {
+            LLVMTypeKind::LLVMArrayTypeKind => LLVMGetArrayLength2(ty) as usize,
+            LLVMTypeKind::LLVMVectorTypeKind | LLVMTypeKind::LLVMScalableVectorTypeKind => {
+                LLVMGetVectorSize(ty) as usize
+            }
+            LLVMTypeKind::LLVMStructTypeKind => LLVMCountStructElementTypes(ty) as usize,
+            _ => 0,
+        }
+    }
+}
+
+/// 用给定元素重建同类型聚合常量。
+unsafe fn rebuild_aggregate(
+    ctx_ref: LLVMContextRef,
+    ty: LLVMTypeRef,
+    ty_kind: LLVMTypeKind,
+    mut elems: Vec<LLVMValueRef>,
+) -> LLVMValueRef {
+    unsafe {
+        match ty_kind {
+            LLVMTypeKind::LLVMArrayTypeKind => LLVMConstArray2(
+                LLVMGetElementType(ty),
+                elems.as_mut_ptr(),
+                elems.len() as u64,
+            ),
+            LLVMTypeKind::LLVMStructTypeKind => LLVMConstStructInContext(
+                ctx_ref,
+                elems.as_mut_ptr(),
+                elems.len() as std::ffi::c_uint,
+                LLVMIsPackedStruct(ty),
+            ),
+            LLVMTypeKind::LLVMVectorTypeKind | LLVMTypeKind::LLVMScalableVectorTypeKind => {
+                LLVMConstVector(elems.as_mut_ptr(), elems.len() as std::ffi::c_uint)
+            }
+            _ => std::ptr::null_mut(),
+        }
+    }
+}
+
+/// 递归擦除常量子树中的敏感字节；返回 `Some(新常量)` 表示子树发生变化。
+///
+/// - i8 数组 / 向量按字节串擦除，数组保持 `ConstantDataArray` 形态；
+/// - 16/32/64 位整数聚合仅当所有元素的高字节为 0（ASCII 可映射宽字符串）时
+///   按低字节擦除，非 ASCII 元素整体跳过；
+/// - 结构体 / 嵌套数组 / 向量逐元素递归，仅在子元素变化时重建。
+unsafe fn scrub_constant(
+    ctx_ref: LLVMContextRef,
+    value: LLVMValueRef,
+    cfg: &RemoveLeakConfig,
+    scratch_buf: &mut Vec<u8>,
+    tag: &str,
+    module: &ModuleRef<'_>,
+) -> Option<LLVMValueRef> {
+    unsafe {
+        let ty = LLVMTypeOf(value);
+        if ty.is_null() {
+            return None;
+        }
+        // zeroinitializer / undef 没有可读的字节内容，保持原样（文档契约）。
+        if !LLVMIsAConstantAggregateZero(value).is_null() || !LLVMIsAUndefValue(value).is_null() {
+            return None;
+        }
+        let ty_kind = LLVMGetTypeKind(ty);
+        let is_seq = matches!(
+            ty_kind,
+            LLVMTypeKind::LLVMArrayTypeKind
+                | LLVMTypeKind::LLVMVectorTypeKind
+                | LLVMTypeKind::LLVMScalableVectorTypeKind
+        );
+        let elem_ty = if is_seq {
+            LLVMGetElementType(ty)
+        } else {
+            std::ptr::null_mut()
+        };
+
+        // 1. i8 字节序列：直接按字节串擦除。
+        if !elem_ty.is_null()
+            && LLVMGetTypeKind(elem_ty) == LLVMTypeKind::LLVMIntegerTypeKind
+            && LLVMGetIntTypeWidth(elem_ty) == 8
+        {
+            let count = aggregate_len(ty, ty_kind);
+            let mut elems = Vec::with_capacity(count);
+            let mut bytes = Vec::with_capacity(count);
+            let mut all_int = true;
+            for idx in 0..count {
+                let elem = LLVMGetAggregateElement(value, idx as std::ffi::c_uint);
+                if elem.is_null() || LLVMIsAConstantInt(elem).is_null() {
+                    all_int = false;
+                    break;
+                }
+                elems.push(elem);
+                bytes.push(LLVMConstIntGetZExtValue(elem) as u8);
+            }
+            if all_int {
+                let scrubbed = scrub_bytes(&bytes, scratch_buf, cfg, tag, module)?;
+                let new_elems: Vec<LLVMValueRef> = scrubbed
+                    .iter()
+                    .map(|&b| LLVMConstInt(elem_ty, u64::from(b), 0))
+                    .collect();
+                return if ty_kind == LLVMTypeKind::LLVMArrayTypeKind {
+                    // 保持 ConstantDataArray 形态，避免初始化器打印形态从 c"..." 变为 [i8 ...]。
+                    Some(LLVMConstStringInContext2(
+                        ctx_ref,
+                        scrubbed.as_ptr() as *const std::ffi::c_char,
+                        scrubbed.len(),
+                        1,
+                    ))
+                } else {
+                    Some(rebuild_aggregate(ctx_ref, ty, ty_kind, new_elems))
+                };
+            }
+        }
+
+        // 2. 宽字符序列（UTF-16/32 等）：仅在整段可映射为 ASCII 低字节时处理。
+        if !elem_ty.is_null() && LLVMGetTypeKind(elem_ty) == LLVMTypeKind::LLVMIntegerTypeKind {
+            let width = LLVMGetIntTypeWidth(elem_ty);
+            if matches!(width, 16 | 32 | 64) {
+                let count = aggregate_len(ty, ty_kind);
+                let mut low_bytes = Vec::with_capacity(count);
+                let mut ascii_only = true;
+                for idx in 0..count {
+                    let elem = LLVMGetAggregateElement(value, idx as std::ffi::c_uint);
+                    if elem.is_null() || LLVMIsAConstantInt(elem).is_null() {
+                        ascii_only = false;
+                        break;
+                    }
+                    let v = LLVMConstIntGetZExtValue(elem);
+                    if v > 0xFF {
+                        ascii_only = false;
+                        break;
+                    }
+                    low_bytes.push(v as u8);
+                }
+                if ascii_only {
+                    let scrubbed = scrub_bytes(&low_bytes, scratch_buf, cfg, tag, module)?;
+                    let new_elems: Vec<LLVMValueRef> = scrubbed
+                        .iter()
+                        .map(|&b| LLVMConstInt(elem_ty, u64::from(b), 0))
+                        .collect();
+                    return Some(rebuild_aggregate(ctx_ref, ty, ty_kind, new_elems));
+                }
+            }
+        }
+
+        // 3. 其它聚合：逐元素递归，仅在子元素变化时重建。
+        if matches!(
+            ty_kind,
+            LLVMTypeKind::LLVMArrayTypeKind
+                | LLVMTypeKind::LLVMStructTypeKind
+                | LLVMTypeKind::LLVMVectorTypeKind
+                | LLVMTypeKind::LLVMScalableVectorTypeKind
+        ) {
+            let count = aggregate_len(ty, ty_kind);
+            let mut new_elems = Vec::with_capacity(count);
+            let mut changed = false;
+            for idx in 0..count {
+                let elem = LLVMGetAggregateElement(value, idx as std::ffi::c_uint);
+                if elem.is_null() {
+                    return None;
+                }
+                match scrub_constant(ctx_ref, elem, cfg, scratch_buf, tag, module) {
+                    Some(new_elem) => {
+                        new_elems.push(new_elem);
+                        changed = true;
+                    }
+                    None => new_elems.push(elem),
+                }
+            }
+            if changed {
+                return Some(rebuild_aggregate(ctx_ref, ty, ty_kind, new_elems));
+            }
+        }
+
         None
     }
 }
@@ -139,45 +350,84 @@ impl ModulePass for RemoveLeakPass {
         }
 
         let inkwell_module = module.as_inkwell();
-        let m = &*inkwell_module;
-        let context = m.get_context();
+        // SAFETY: inkwell_module 是当前 Pass 持有的存活模块；只读获取其上下文指针。
+        let ctx_ref = unsafe { LLVMGetModuleContext(inkwell_module.as_mut_ptr()) };
 
         let mut scratch_buf = Vec::with_capacity(256);
         let mut scrubbed_globals = 0usize;
+        let mut scrubbed_operands = 0usize;
 
-        for global in m.get_globals() {
-            let Some(BasicValueEnum::ArrayValue(array)) = global.get_initializer() else {
-                continue;
-            };
-
-            // 先排除非 `ConstantDataArray`，再确认元素为 i8；
-            // 避免对非字符串常量调用底层 API 的断言/UB 与写出类型不匹配初始化器。
-            // SAFETY: array 是当前模块全局初始化器持有的存活常量值，此查询只读值类别。
-            if unsafe { LLVMIsAConstantDataArray(array.as_value_ref()).is_null() }
-                || !array.is_const_string()
-            {
+        for global in inkwell_module.get_globals() {
+            let global_ref = global.as_value_ref();
+            // 直接使用裸 API：inkwell 的 get_initializer 会用 BasicValueEnum::new
+            // 转换，遇到 token / target ext 等非基本类型初始化器会 panic。
+            // SAFETY: global_ref 是当前模块中的存活全局量；读取其初始化器只读。
+            let initializer = unsafe { LLVMGetInitializer(global_ref) };
+            if initializer.is_null() {
                 continue;
             }
-
-            let Some(raw_bytes) = array.as_const_string() else {
-                continue;
-            };
-
-            if let Some(scrubbed) = scrub_bytes(raw_bytes, &mut scratch_buf, cfg, tag, module) {
-                let new_constant = context.const_string(scrubbed, false);
-                global.set_initializer(&new_constant);
+            // SAFETY: initializer 是当前模块全局初始化器持有的存活常量值；
+            // scrub_constant 只读原常量并通过常量池构造新常量，不改写旧常量。
+            let rewritten =
+                unsafe { scrub_constant(ctx_ref, initializer, cfg, &mut scratch_buf, tag, module) };
+            if let Some(new_ref) = rewritten {
+                // SAFETY: new_ref 由同一上下文常量池构造，类型与原初始化器一致。
+                unsafe { LLVMSetInitializer(global_ref, new_ref) };
                 scrubbed_globals += 1;
             }
         }
 
-        if scrubbed_globals > 0 {
+        // 指令操作数中的内联常量（如 `call void @f([N x i8] c"...")`）不在全局列表中，
+        // 需要单独遍历指令并就地替换操作数。
+        for func in inkwell_module.get_functions() {
+            if func.count_basic_blocks() == 0 {
+                continue;
+            }
+            for bb in func.get_basic_blocks() {
+                for inst in bb.get_instructions() {
+                    let inst_ref = inst.as_value_ref();
+                    // 裸 API 遍历：inkwell 的操作数迭代器会对 token 等非基本类型
+                    // 构造 BasicValueEnum 而 panic，这里只需常量判定。
+                    // SAFETY: inst_ref 是当前块内的存活指令，索引在合法范围内。
+                    let num_ops = unsafe { LLVMGetNumOperands(inst_ref) } as u32;
+                    for idx in 0..num_ops {
+                        // SAFETY: 同上；只读读取操作数。
+                        let op_ref = unsafe { LLVMGetOperand(inst_ref, idx) };
+                        if op_ref.is_null() {
+                            continue;
+                        }
+                        // SAFETY: op_ref 是当前指令的存活操作数；只读判断常量类别。
+                        if unsafe { LLVMIsAConstant(op_ref) }.is_null() {
+                            continue;
+                        }
+                        // SAFETY: 同上；常量池新建值类型与原操作数一致，才写回操作数。
+                        let rewritten = unsafe {
+                            scrub_constant(ctx_ref, op_ref, cfg, &mut scratch_buf, tag, module)
+                        };
+                        if let Some(new_ref) = rewritten {
+                            // SAFETY: new_ref 与 op_ref 类型相同（重建保持聚合类型）。
+                            unsafe { LLVMSetOperand(inst_ref, idx, new_ref) };
+                            scrubbed_operands += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        if scrubbed_globals > 0 || scrubbed_operands > 0 {
             pinfo!(
                 tag,
                 module,
                 "已清理 {} 个敏感字符串常量。",
                 scrubbed_globals
             );
-            // 全局初始化器已改写，下游可能基于旧常量缓存分析结果，不能保留函数/全局分析。
+            pdebug!(
+                tag,
+                module,
+                "已清理 {} 处指令内联敏感常量。",
+                scrubbed_operands
+            );
+            // 全局初始化器/指令操作数已改写，下游可能基于旧常量缓存分析结果，不能保留函数/全局分析。
             PreservedAnalyses::None
         } else {
             pdebug!(tag, module, "当前模块没有需要清理的字符串。");

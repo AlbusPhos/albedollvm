@@ -15,17 +15,20 @@ use llvm_pass::inkwell::values::{
     ArrayValue, AsValueRef, BasicValue, BasicValueEnum, GlobalValue, InstructionValue,
 };
 use llvm_pass::llvm_sys::core::{
-    LLVMBuildMemSet, LLVMConstInt, LLVMConstIntGetZExtValue, LLVMCountBasicBlocks,
-    LLVMCountIncoming, LLVMCreateBuilderInContext, LLVMDeleteGlobal, LLVMDisposeBuilder,
-    LLVMDisposeMessage, LLVMGetAggregateElement, LLVMGetAlignment, LLVMGetBasicBlockParent,
-    LLVMGetCallSiteEnumAttribute, LLVMGetCalledValue, LLVMGetElementType, LLVMGetEntryBasicBlock,
-    LLVMGetEnumAttributeAtIndex, LLVMGetEnumAttributeKindForName, LLVMGetEnumAttributeValue,
-    LLVMGetFirstBasicBlock, LLVMGetFirstInstruction, LLVMGetFirstUse, LLVMGetIncomingValue,
-    LLVMGetInstructionOpcode, LLVMGetInstructionParent, LLVMGetIntTypeWidth, LLVMGetModuleContext,
-    LLVMGetNextBasicBlock, LLVMGetNextInstruction, LLVMGetNextUse, LLVMGetNumArgOperands,
-    LLVMGetNumOperandBundles, LLVMGetNumOperands, LLVMGetOperand, LLVMGetPointerAddressSpace,
-    LLVMGetTailCallKind, LLVMGetTypeKind, LLVMGetUser, LLVMGetValueName2, LLVMInt1TypeInContext,
-    LLVMInt8TypeInContext, LLVMIsAConstantArray, LLVMIsAConstantDataArray, LLVMIsAConstantExpr,
+    LLVMBuildMemSet, LLVMConstBitCast, LLVMConstInt, LLVMConstIntGetZExtValue,
+    LLVMCountBasicBlocks, LLVMCountIncoming, LLVMCreateBuilderInContext, LLVMDeleteGlobal,
+    LLVMDisposeBuilder, LLVMDisposeMessage, LLVMDisposeOperandBundle, LLVMGetAggregateElement,
+    LLVMGetAlignment, LLVMGetBasicBlockParent, LLVMGetCallSiteEnumAttribute, LLVMGetCalledValue,
+    LLVMGetElementType, LLVMGetEntryBasicBlock, LLVMGetEnumAttributeAtIndex,
+    LLVMGetEnumAttributeKindForName, LLVMGetEnumAttributeValue, LLVMGetFirstBasicBlock,
+    LLVMGetFirstInstruction, LLVMGetFirstUse, LLVMGetIncomingValue, LLVMGetInstructionOpcode,
+    LLVMGetInstructionParent, LLVMGetIntTypeWidth, LLVMGetModuleContext, LLVMGetNextBasicBlock,
+    LLVMGetNextInstruction, LLVMGetNextUse, LLVMGetNumArgOperands, LLVMGetNumOperandBundleArgs,
+    LLVMGetNumOperandBundles, LLVMGetNumOperands, LLVMGetOperand, LLVMGetOperandBundleArgAtIndex,
+    LLVMGetOperandBundleAtIndex, LLVMGetPointerAddressSpace, LLVMGetPreviousInstruction,
+    LLVMGetTailCallKind, LLVMGetTypeContext, LLVMGetTypeKind, LLVMGetUser, LLVMGetValueName2,
+    LLVMInt1TypeInContext, LLVMInt8TypeInContext, LLVMIntTypeInContext, LLVMIsAConstant,
+    LLVMIsAConstantArray, LLVMIsAConstantDataArray, LLVMIsAConstantExpr, LLVMIsAConstantFP,
     LLVMIsAConstantInt, LLVMIsAFunction, LLVMIsAInstruction, LLVMIsATerminatorInst,
     LLVMPositionBuilderBefore, LLVMPrintValueToString, LLVMRemoveCallSiteEnumAttribute,
     LLVMRemoveEnumAttributeAtIndex, LLVMSetAlignment, LLVMSetOperand, LLVMTypeOf,
@@ -101,17 +104,29 @@ fn extract_const_data_array(array: ArrayValue<'_>) -> Option<(Vec<u8>, u8)> {
     }
 
     let elem_ty = unsafe { LLVMGetElementType(LLVMTypeOf(array_ref)) };
-    if elem_ty.is_null() || unsafe { LLVMGetTypeKind(elem_ty) } != LLVMTypeKind::LLVMIntegerTypeKind
-    {
+    if elem_ty.is_null() {
         return None;
     }
-
-    let bit_width: u8 = match unsafe { LLVMGetIntTypeWidth(elem_ty) } {
-        8 => 8,
-        16 => 16,
-        32 => 32,
-        64 => 64,
-        128 => 128,
+    let elem_kind = unsafe { LLVMGetTypeKind(elem_ty) };
+    let is_fp = matches!(
+        elem_kind,
+        LLVMTypeKind::LLVMFloatTypeKind
+            | LLVMTypeKind::LLVMHalfTypeKind
+            | LLVMTypeKind::LLVMDoubleTypeKind
+    );
+    let bit_width: u8 = match elem_kind {
+        LLVMTypeKind::LLVMIntegerTypeKind => match unsafe { LLVMGetIntTypeWidth(elem_ty) } {
+            8 => 8,
+            16 => 16,
+            32 => 32,
+            64 => 64,
+            128 => 128,
+            _ => return None,
+        },
+        // 浮点元素按其位模式视为同宽整数载荷；使用方按原类型读取，位模式不变。
+        LLVMTypeKind::LLVMHalfTypeKind => 16,
+        LLVMTypeKind::LLVMFloatTypeKind => 32,
+        LLVMTypeKind::LLVMDoubleTypeKind => 64,
         _ => return None,
     };
 
@@ -133,9 +148,23 @@ fn extract_const_data_array(array: ArrayValue<'_>) -> Option<(Vec<u8>, u8)> {
     unsafe {
         for idx in 0..elem_count {
             let elem_val = LLVMGetAggregateElement(array_ref, idx as c_uint);
-            if elem_val.is_null() || LLVMIsAConstantInt(elem_val).is_null() {
+            if elem_val.is_null() {
                 return None;
             }
+            // 浮点元素先按位转换为同宽整数，再走统一的位模式读取。
+            let elem_val = if is_fp {
+                if LLVMIsAConstantFP(elem_val).is_null() {
+                    return None;
+                }
+                LLVMConstBitCast(
+                    elem_val,
+                    LLVMIntTypeInContext(LLVMGetTypeContext(elem_ty), u32::from(bit_width)),
+                )
+            } else if LLVMIsAConstantInt(elem_val).is_null() {
+                return None;
+            } else {
+                elem_val
+            };
             match bit_width {
                 8 => raw_bytes
                     .extend_from_slice(&(LLVMConstIntGetZExtValue(elem_val) as u8).to_ne_bytes()),
@@ -404,15 +433,17 @@ unsafe fn downgrade_call_arg_alignment(
     }
 }
 
-/// 沿 GEP/PHI/select 等指针派生链，降级所有超自然对齐的 Load/Store align 及
+/// 沿 GEP/PHI/select 等指针派生链，降级所有超自然对齐的内存访问 align 及
 /// 调用参数 align 属性，避免对仅自然对齐的 Lazy 堆缓冲区提出高对齐假设。
+///
+/// 仅用 `visited` 防环，不限制链深度：深层 GEP/select/phi 链上的高对齐访问
+/// 与浅层同样会产生未对齐访问 UB。
 unsafe fn downgrade_pointer_alignment(
     value_ref: LLVMValueRef,
     natural_align: u32,
     visited: &mut FxHashSet<usize>,
-    depth: usize,
 ) {
-    if depth > MAX_GEP_ESCAPE_DEPTH || !visited.insert(value_ref as usize) {
+    if !visited.insert(value_ref as usize) {
         return;
     }
     let mut users = Vec::new();
@@ -424,12 +455,19 @@ unsafe fn downgrade_pointer_alignment(
         });
         for user in users {
             match LLVMGetInstructionOpcode(user) {
-                LLVMOpcode::LLVMLoad | LLVMOpcode::LLVMStore => {
+                // `LLVMGetAlignment` / `LLVMSetAlignment` 对 load/store、
+                // atomicrmw/cmpxchg 读取/改写各自的 align 字段。
+                LLVMOpcode::LLVMLoad
+                | LLVMOpcode::LLVMStore
+                | LLVMOpcode::LLVMAtomicRMW
+                | LLVMOpcode::LLVMAtomicCmpXchg => {
                     if LLVMGetAlignment(user) > natural_align {
                         LLVMSetAlignment(user, natural_align as c_uint);
                     }
                 }
                 LLVMOpcode::LLVMCall | LLVMOpcode::LLVMInvoke => {
+                    // memcpy/memset 的 align 是实参上的参数属性（C API 不支持对其
+                    // 使用 LLVMGetAlignment），与普通调用参数属性一并降级。
                     downgrade_call_arg_alignment(user, value_ref, natural_align);
                 }
                 LLVMOpcode::LLVMGetElementPtr
@@ -441,7 +479,7 @@ unsafe fn downgrade_pointer_alignment(
                 | LLVMOpcode::LLVMFreeze => {
                     let ty = LLVMTypeOf(user);
                     if !ty.is_null() && LLVMGetTypeKind(ty) == LLVMTypeKind::LLVMPointerTypeKind {
-                        downgrade_pointer_alignment(user, natural_align, visited, depth + 1);
+                        downgrade_pointer_alignment(user, natural_align, visited);
                     }
                 }
                 _ => {}
@@ -533,22 +571,98 @@ unsafe fn is_supported_mem_intrinsic_decl(callee_fn: LLVMValueRef) -> bool {
     }
 }
 
-/// 函数内存在 `musttail` 调用时禁止栈模式：`musttail` 必须紧邻 `ret`，
-/// 返回前插入擦除指令会破坏该约束。
-unsafe fn function_has_musttail_call(func_ref: LLVMValueRef) -> bool {
+/// `ret` 前是否紧邻 `musttail` 调用（允许中间隔一条 bitcast）。
+///
+/// `musttail` 必须紧邻 `ret`，返回前插入擦除指令会破坏该约束，因此这类 `ret`
+/// 跳过收尾擦除；函数内其它 `ret` 不受影响。
+unsafe fn ret_is_musttail_adjacent(ret_inst: LLVMValueRef) -> bool {
     unsafe {
-        let mut bb = LLVMGetFirstBasicBlock(func_ref);
-        while !bb.is_null() {
-            let mut inst = LLVMGetFirstInstruction(bb);
-            while !inst.is_null() {
-                if LLVMGetInstructionOpcode(inst) == LLVMOpcode::LLVMCall
-                    && LLVMGetTailCallKind(inst) == LLVMTailCallKind::LLVMTailCallKindMustTail
-                {
-                    return true;
-                }
-                inst = LLVMGetNextInstruction(inst);
+        let mut prev = LLVMGetPreviousInstruction(ret_inst);
+        for _ in 0..2 {
+            if prev.is_null() {
+                return false;
             }
-            bb = LLVMGetNextBasicBlock(bb);
+            match LLVMGetInstructionOpcode(prev) {
+                LLVMOpcode::LLVMCall => {
+                    return LLVMGetTailCallKind(prev) == LLVMTailCallKind::LLVMTailCallKindMustTail;
+                }
+                LLVMOpcode::LLVMBitCast => prev = LLVMGetPreviousInstruction(prev),
+                _ => return false,
+            }
+        }
+        false
+    }
+}
+
+/// 指针参数“不捕获”属性：兼容 LLVM 21/22 的 `nocapture` 与 LLVM 23 起的
+/// `captures(none)`（位掩码为 0）。
+///
+/// 返回 `Some(true)` 表示明确不捕获，`Some(false)` 表示明确存在捕获成分，
+/// `None` 表示未声明。
+unsafe fn param_nocapture(value: LLVMValueRef, attr_idx: LLVMAttributeIndex) -> Option<bool> {
+    unsafe {
+        let legacy = LLVMGetEnumAttributeKindForName(b"nocapture".as_ptr() as *const c_char, 9);
+        if legacy != 0 {
+            let attr = LLVMGetEnumAttributeAtIndex(value, attr_idx, legacy);
+            return (!attr.is_null()).then_some(true);
+        }
+        let captures = LLVMGetEnumAttributeKindForName(b"captures".as_ptr() as *const c_char, 8);
+        if captures == 0 {
+            return None;
+        }
+        let attr = LLVMGetEnumAttributeAtIndex(value, attr_idx, captures);
+        if attr.is_null() {
+            return None;
+        }
+        Some(LLVMGetEnumAttributeValue(attr) == 0)
+    }
+}
+
+/// 调用点版本的 [`param_nocapture`]：`LLVMGetEnumAttributeAtIndex` 只接受
+/// Function，调用点必须走 `LLVMGetCallSiteEnumAttribute`。
+unsafe fn callsite_param_nocapture(
+    call_inst: LLVMValueRef,
+    attr_idx: LLVMAttributeIndex,
+) -> Option<bool> {
+    unsafe {
+        let legacy = LLVMGetEnumAttributeKindForName(b"nocapture".as_ptr() as *const c_char, 9);
+        if legacy != 0 {
+            return (!LLVMGetCallSiteEnumAttribute(call_inst, attr_idx, legacy).is_null())
+                .then_some(true);
+        }
+        let captures = LLVMGetEnumAttributeKindForName(b"captures".as_ptr() as *const c_char, 8);
+        if captures == 0 {
+            return None;
+        }
+        let attr = LLVMGetCallSiteEnumAttribute(call_inst, attr_idx, captures);
+        if attr.is_null() {
+            return None;
+        }
+        Some(LLVMGetEnumAttributeValue(attr) == 0)
+    }
+}
+
+/// `value` 是否等于 `target` 或经操作数链（常量表达式 / 聚合常量 / 指令操作数）派生自它。
+///
+/// 深度受限且不追踪内存，用于 operand bundle 捕获检查；宁可保守拒绝也不放过
+/// 间接携带缓冲区指针的 bundle。
+unsafe fn value_derives_from(value: LLVMValueRef, target: LLVMValueRef, depth: usize) -> bool {
+    if value == target {
+        return true;
+    }
+    if depth >= 8 || value.is_null() {
+        return false;
+    }
+    unsafe {
+        if LLVMIsAConstant(value).is_null() && LLVMIsAInstruction(value).is_null() {
+            return false;
+        }
+        let num_ops = LLVMGetNumOperands(value);
+        for idx in 0..num_ops {
+            let op = LLVMGetOperand(value, idx as c_uint);
+            if !op.is_null() && value_derives_from(op, target, depth + 1) {
+                return true;
+            }
         }
         false
     }
@@ -565,9 +679,26 @@ unsafe fn is_call_safe_for_stack_decryption(
         if LLVMGetTailCallKind(call_inst) == LLVMTailCallKind::LLVMTailCallKindMustTail {
             return false;
         }
-        // operand bundle 可携带任意 SSA 值（例如 deopt 捕获指针），保守拒绝栈模式。
-        if LLVMGetNumOperandBundles(call_inst) != 0 {
-            return false;
+        // operand bundle 可携带任意 SSA 值（例如 deopt 捕获指针）：逐个输入检查是否
+        // 等于或派生自目标指针，只有真正捕获缓冲区指针时才拒绝。
+        let bundle_count = LLVMGetNumOperandBundles(call_inst);
+        for bundle_idx in 0..bundle_count {
+            let bundle = LLVMGetOperandBundleAtIndex(call_inst, bundle_idx);
+            if bundle.is_null() {
+                return false;
+            }
+            let mut captures = false;
+            for arg_idx in 0..LLVMGetNumOperandBundleArgs(bundle) {
+                let arg = LLVMGetOperandBundleArgAtIndex(bundle, arg_idx);
+                if !arg.is_null() && value_derives_from(arg, ptr_val, 0) {
+                    captures = true;
+                    break;
+                }
+            }
+            LLVMDisposeOperandBundle(bundle);
+            if captures {
+                return false;
+            }
         }
 
         let num_args = LLVMGetNumArgOperands(call_inst);
@@ -598,9 +729,6 @@ unsafe fn is_call_safe_for_stack_decryption(
         let is_readonly_mem_intrinsic =
             !callee_fn.is_null() && is_supported_mem_intrinsic_decl(callee_fn);
 
-        let nocapture_kind =
-            LLVMGetEnumAttributeKindForName(b"nocapture".as_ptr() as *const c_char, 9);
-
         for arg_idx in 0..num_args {
             let arg = LLVMGetOperand(call_inst, arg_idx);
             if arg != ptr_val {
@@ -609,16 +737,18 @@ unsafe fn is_call_safe_for_stack_decryption(
             if is_readonly_mem_intrinsic && arg_idx == 1 {
                 continue;
             }
-            if nocapture_kind == 0 {
-                return false;
-            }
             let attr_idx = (arg_idx + 1) as LLVMAttributeIndex;
-            let has_callsite_nocapture =
-                !LLVMGetCallSiteEnumAttribute(call_inst, attr_idx, nocapture_kind).is_null();
-            let has_fn_nocapture = !callee_fn.is_null()
-                && !LLVMGetEnumAttributeAtIndex(callee_fn, attr_idx, nocapture_kind).is_null();
-
-            if !has_callsite_nocapture && !has_fn_nocapture {
+            let callsite = callsite_param_nocapture(call_inst, attr_idx);
+            let callee = if callee_fn.is_null() {
+                None
+            } else {
+                param_nocapture(callee_fn, attr_idx)
+            };
+            // 任一处明确声明了捕获成分即拒绝；否则要求至少一处明确 nocapture。
+            if callsite == Some(false)
+                || callee == Some(false)
+                || (callsite != Some(true) && callee != Some(true))
+            {
                 return false;
             }
         }
@@ -644,9 +774,6 @@ unsafe fn is_user_safe_for_stack_decryption(
         }
         let function = LLVMGetBasicBlockParent(block);
         if function.is_null() {
-            return false;
-        }
-        if function_has_musttail_call(function) {
             return false;
         }
         let num_ops = LLVMGetNumOperands(user);
@@ -826,6 +953,11 @@ unsafe fn wipe_stack_buffers_before_rets(
                 bb = LLVMGetNextBasicBlock(bb);
             }
             for ret_inst in rets {
+                // musttail 必须紧邻 ret；在其间插入 memset 会让 IR 非法，故跳过该 ret
+                // 的收尾擦除（栈帧随尾调用释放，仅放弃该路径的防御性清零）。
+                if ret_is_musttail_adjacent(ret_inst) {
+                    continue;
+                }
                 for record in stack_buffers
                     .iter()
                     .filter(|record| record.func_ref == func_ref)
@@ -899,6 +1031,39 @@ impl ModulePass for SliceObfuscationPass {
                 }
                 _ => continue,
             };
+            // 明确记录不支持的元素形态，避免静默跳过。
+            unsafe {
+                let elem_ty = LLVMGetElementType(LLVMTypeOf(array.as_value_ref()));
+                if !elem_ty.is_null() {
+                    match LLVMGetTypeKind(elem_ty) {
+                        LLVMTypeKind::LLVMIntegerTypeKind => {
+                            let width = LLVMGetIntTypeWidth(elem_ty);
+                            if !matches!(width, 8 | 16 | 32 | 64 | 128) {
+                                pdebug!(
+                                    tag,
+                                    module,
+                                    "常量 {} 跳过：不支持的元素位宽 i{}（仅支持 8/16/32/64/128 整数或 half/float/double 位模式）。",
+                                    g_name_ref,
+                                    width
+                                );
+                                continue;
+                            }
+                        }
+                        LLVMTypeKind::LLVMHalfTypeKind
+                        | LLVMTypeKind::LLVMFloatTypeKind
+                        | LLVMTypeKind::LLVMDoubleTypeKind => {}
+                        _ => {
+                            pdebug!(
+                                tag,
+                                module,
+                                "常量 {} 跳过：不支持的元素类型（仅支持整数或 half/float/double）。",
+                                g_name_ref
+                            );
+                            continue;
+                        }
+                    }
+                }
+            }
             let Some((raw_bytes, bit_width)) = extract_const_data_array(array) else {
                 continue;
             };
@@ -1158,7 +1323,13 @@ impl ModulePass for SliceObfuscationPass {
                     }
                 }
             } else {
-                let natural_align = (elem_bytes as u32).max(1);
+                // level 0 Lazy 桩返回 `repr(C, align(16))` 结构体内的数据指针，可保留
+                // 16 字节对齐；obfstr2 HeapBuffer 仅保证元素自然对齐。
+                let natural_align = if c.level == 0 {
+                    16u32.max(elem_bytes as u32)
+                } else {
+                    (elem_bytes as u32).max(1)
+                };
                 let const_exprs = unsafe { collect_const_expr_users(global_ref) };
                 let seen_exprs: FxHashSet<usize> =
                     const_exprs.iter().map(|&expr| expr as usize).collect();
@@ -1244,7 +1415,6 @@ impl ModulePass for SliceObfuscationPass {
                                     call_val_ref,
                                     natural_align,
                                     &mut align_visited,
-                                    0,
                                 );
                             }
                         } else {
@@ -1283,7 +1453,6 @@ impl ModulePass for SliceObfuscationPass {
                                     call_val_ref,
                                     natural_align,
                                     &mut align_visited,
-                                    0,
                                 );
                             }
                         }

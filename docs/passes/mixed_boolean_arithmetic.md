@@ -1,6 +1,6 @@
 # MixedBooleanArithmetic (`mba`)
 
-纯 MBA（Mixed Boolean-Arithmetic）指令替换：把整数标量/整数向量（固定宽度 `<N x iM>` 与可扩展 `<vscale x N x iM>`）的 `add` / `sub` / `xor` / `and` / `or` 二元运算与 `icmp eq` / `icmp ne` 比较替换为语义等价的混合布尔算术表达式；每个候选按概率抽样，再从该 opcode 的内部变体表中完全随机选择一种。向量运算保持按 lane 并行展开，不拆分为标量。
+纯 MBA（Mixed Boolean-Arithmetic）指令替换：把整数标量/整数向量（固定宽度 `<N x iM>` 与可扩展 `<vscale x N x iM>`）的 `add` / `sub` / `xor` / `and` / `or` 二元运算、`icmp eq` / `icmp ne` 比较与 `select` 替换为语义等价的混合布尔算术表达式；每个候选按概率抽样，再从该 opcode 的内部变体表中完全随机选择一种。向量运算保持按 lane 并行展开，不拆分为标量。
 
 本 Pass 只做 MBA 等价改写，不引入常量分裂或噪音池。
 
@@ -25,7 +25,7 @@ poison_refinement_enabled = true
 | `other_pct` | `u8` | `55` | 未命中 `target_func` 规则的函数参与替换的概率（`0..=100`，越界截断） |
 | `skip_total_insts` | `usize` | `20000` | 函数原始指令总数超过该值时整函数跳过（安全阀）；`0` 表示跳过所有非空函数 |
 | `max_replaced_insts` | `usize` | `4096` | 单函数最多成功替换的原始候选指令数（安全阀）；达到后剩余候选不再替换；`0` 修正为 `1` |
-| `inst_pct` | `u8` | `80` | 候选二元/比较指令被替换的概率（`0..=100`，越界截断）；一条向量指令按 1 个候选抽样，不按 lane 拆分 |
+| `inst_pct` | `u8` | `80` | 候选二元/比较/`select` 指令被替换的概率（`0..=100`，越界截断）；一条向量指令按 1 个候选抽样，不按 lane 拆分 |
 | `simd_enabled` | `bool` | `true` | 是否启用整数向量（SIMD）指令的 MBA 替换；关闭时仅处理标量整数 |
 | `poison_refinement_enabled` | `bool` | `true` | 是否允许将带 `nsw` / `nuw` 的 `add` / `sub` 与带 `disjoint` 的 `or` 通过无 flag 包裹算术替换（合法 poison refinement）；关闭时跳过这些带标志指令 |
 
@@ -36,6 +36,7 @@ poison_refinement_enabled = true
 - Xor：`(A|B) - (A&B)` 或 `(A+B) - 2*(A&B)`
 - And：`(A|B) - (A^B)` 或 `~(~A | ~B)`
 - Or：`(A&B) + (A^B)` 或 `~(~A & ~B)`
+- Select：`c ? A : B` → `B ^ ((A ^ B) & sext(c))`（`sext` 将 `i1` 掩码扩展到值位宽，向量与可扩展向量按 lane 并行）
 
 ## 与 `target_func` 的配合
 
@@ -56,6 +57,7 @@ exclude = false
 
 - **二元运算**：处理标量整数与整数向量（固定宽度及可扩展向量）的 `add/sub/xor/and/or`，元素类型必须为整数，覆盖全部整数位宽；`simd_enabled = false` 时整数向量全部跳过；同一 opcode 的 MBA 变体在内部等概率随机选择。
 - **比较运算**：处理标量整数与整数向量上的 `icmp eq` / `icmp ne`，改写为 `(A ^ B) == 0` / `!= 0`；标量结果为 `i1`，固定向量结果为 `<N x i1>`，可扩展向量结果为 `<vscale x N x i1>`。
+- **select**：处理条件为 `i1` 标量或 `i1` 元素向量、且两个分支为同型整数（标量/定长/可扩展向量）的 `select`，改写为 `B ^ ((A ^ B) & sext(c))`；条件与分支形状由原指令合法性保证。
 - 替换后的指令保留原指令名；中间指令使用 `mba.*` 命名，便于日志与测试定位。
 - 替换生成的 `freeze`、MBA 中间指令与最终结果继承原指令的 debug location（原指令无 `!dbg` 时不设置）。
 - 候选在阶段开始时一次性收集，逐条在原指令之前构建等价表达式，随后 `RAUW` 并删除原指令；同一函数内后续候选重新读取操作数，正确处理前序替换带来的更新。
@@ -67,7 +69,7 @@ exclude = false
 
 - 声明函数、无基本块函数、指令数超过 `skip_total_insts` 的函数；
 - 带 `naked` 属性的函数；
-- 非整数类型（指针、浮点等）或非整数元素向量（浮点 / 指针向量）；
+- 非整数类型（指针、浮点等）或非整数元素向量（浮点 / 指针向量），以及分支非整数的 `select`；
 - `simd_enabled = false` 时的所有整数向量指令；
 - `poison_refinement_enabled = false` 时带 `nsw` / `nuw` 的 `add` / `sub` 与带 `disjoint` 的 `or`（保持原指令与标志）；
 - `icmp samesign` 比较（始终跳过，不受 `poison_refinement_enabled` 影响）；

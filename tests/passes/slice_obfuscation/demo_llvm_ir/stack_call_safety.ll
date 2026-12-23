@@ -1,4 +1,7 @@
 ; ModuleID = 'stack_call_safety.ll'
+;
+; 用例覆盖：声明式 memcpy 参数、不捕获指针的 operand bundle、
+; musttail 调用本身、以及函数内无关的 musttail 调用。
 source_filename = "stack_call_safety.ll"
 
 @secret_mem = internal constant [16 x i8] c"sk-live-mem-000\00", align 1

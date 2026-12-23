@@ -57,6 +57,10 @@ codegen-units = 1
 # ---- remove_leak ----
 
 [[test]]
+name = "remove_leak_ir_nested_constants"
+path = "tests/passes/remove_leak/test_ir_nested_constants.rs"
+
+[[test]]
 name = "remove_leak_ir_scrub"
 path = "tests/passes/remove_leak/test_ir_scrub.rs"
 
@@ -261,6 +265,14 @@ path = "tests/passes/slice_obfuscation/test_ir_const_expr.rs"
 [[test]]
 name = "slice_obfuscation_ir_lazy_alignment"
 path = "tests/passes/slice_obfuscation/test_ir_lazy_alignment.rs"
+
+[[test]]
+name = "slice_obfuscation_ir_lazy_alignment_deep_chain"
+path = "tests/passes/slice_obfuscation/test_ir_lazy_alignment_deep_chain.rs"
+
+[[test]]
+name = "slice_obfuscation_ir_element_types"
+path = "tests/passes/slice_obfuscation/test_ir_element_types.rs"
 
 [[test]]
 name = "slice_obfuscation_ir_cross_target"
@@ -495,6 +507,14 @@ name = "control_flow_entanglement_cargo_cross_windows_wsl2_x86_64_pc_windows_gnu
 path = "tests/passes/control_flow_entanglement/test_cargo_cross_windows_wsl2_x86_64-pc-windows-gnu_stress.rs"
 
 # ---- anti_disassembly ----
+
+[[test]]
+name = "anti_disassembly_ir_funclet"
+path = "tests/passes/anti_disassembly/test_ir_funclet.rs"
+
+[[test]]
+name = "anti_disassembly_ir_entry_optional"
+path = "tests/passes/anti_disassembly/test_ir_entry_optional.rs"
 [[test]]
 name = "anti_disassembly_ir_non_utf8_name"
 path = "tests/passes/anti_disassembly/test_ir_non_utf8_name.rs"
@@ -707,6 +727,10 @@ path = "tests/passes/affine_encoding/test_cargo_cross_windows_wsl2_x86_64-pc-win
 [[test]]
 name = "mixed_boolean_arithmetic_ir_freezes_derived_undef"
 path = "tests/passes/mixed_boolean_arithmetic/test_ir_freezes_derived_undef.rs"
+
+[[test]]
+name = "mixed_boolean_arithmetic_ir_select"
+path = "tests/passes/mixed_boolean_arithmetic/test_ir_select.rs"
 
 [[test]]
 name = "mixed_boolean_arithmetic_ir_mba"
