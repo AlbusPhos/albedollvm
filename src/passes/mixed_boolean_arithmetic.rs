@@ -486,12 +486,8 @@ fn is_eligible_integer_value(raw: LLVMValueRef, cfg: &MixedBooleanArithmeticConf
             LLVMTypeKind::LLVMIntegerTypeKind => false,
             LLVMTypeKind::LLVMVectorTypeKind | LLVMTypeKind::LLVMScalableVectorTypeKind => {
                 let elem_ty = LLVMGetElementType(ty);
-                if elem_ty.is_null()
-                    || LLVMGetTypeKind(elem_ty) != LLVMTypeKind::LLVMIntegerTypeKind
-                {
-                    return false;
-                }
-                true
+                !(elem_ty.is_null()
+                    || LLVMGetTypeKind(elem_ty) != LLVMTypeKind::LLVMIntegerTypeKind)
             }
             _ => return false,
         };

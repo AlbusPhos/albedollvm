@@ -467,6 +467,14 @@ name = "control_flow_entanglement_cargo_cross_windows_wsl2_x86_64_pc_windows_gnu
 path = "tests/passes/control_flow_entanglement/test_cargo_cross_windows_wsl2_x86_64-pc-windows-gnu_stress.rs"
 
 # ---- anti_disassembly ----
+
+[[test]]
+name = "anti_disassembly_ir_funclet"
+path = "tests/passes/anti_disassembly/test_ir_funclet.rs"
+
+[[test]]
+name = "anti_disassembly_ir_entry_optional"
+path = "tests/passes/anti_disassembly/test_ir_entry_optional.rs"
 [[test]]
 name = "anti_disassembly_ir_non_utf8_name"
 path = "tests/passes/anti_disassembly/test_ir_non_utf8_name.rs"

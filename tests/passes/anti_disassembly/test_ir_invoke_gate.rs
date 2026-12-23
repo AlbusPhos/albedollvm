@@ -34,7 +34,7 @@ fn run() {
         [anti_disassembly]
         enabled = true
         other_pct = 100
-        insert_count_max = 2
+        insert_count_max = 3
         insert_pct = 100
         asm_count = 1
         asm_garbage = 8
@@ -42,7 +42,7 @@ fn run() {
 
     let (ir, logs) = common::run_opt("anti_disassembly", "anti_invoke.ll", "ad,verify", toml);
     assert!(
-        logs.contains("已向 3 个函数注入 6 处 anti-disassembly 模板"),
+        logs.contains("已向 4 个函数注入 11 处 anti-disassembly 模板"),
         "日志注入数量不符合预期:\n{logs}"
     );
     assert!(
@@ -76,29 +76,35 @@ fn run() {
     assert_eq!(
         middle_fn.matches("asm sideeffect").count(),
         3,
-        "入口 + middle + ok 共 3 处注入:\n{middle_fn}"
+        "入口 + middle + ok 共 3 处注入（含入口）:\n{middle_fn}"
     );
 
-    // musttail 中间块仍跳过：仅入口处有 1 处注入，tail 块内没有汇编。
+    // musttail 中间块允许注入，但必须位于 musttail 调用之前、与 ret 保持相邻。
     let musttail_fn = func_region(&ir, "musttail_middle_fn");
     assert_eq!(
         musttail_fn.matches("asm sideeffect").count(),
-        1,
-        "musttail_middle_fn 应仅注入入口:\n{musttail_fn}"
+        2,
+        "musttail_middle_fn 应注入入口与 tail 块:\n{musttail_fn}"
     );
-    let musttail_asm = musttail_fn
-        .find("asm sideeffect")
-        .expect("musttail_middle_fn 入口应注入");
     let tail_label = musttail_fn.find("tail:").expect("存在 tail 标签");
     let musttail_call = musttail_fn
         .find("musttail call i32 @sink")
         .expect("存在 musttail 调用");
     assert!(
-        musttail_asm < tail_label,
-        "入口注入应位于 br 之前的入口块:\n{musttail_fn}"
+        musttail_fn[tail_label..musttail_call].contains("asm sideeffect"),
+        "tail 块应在 musttail 调用之前注入:\n{musttail_fn}"
     );
+
+    // 以 br 终结的 landingpad 块允许在 landingpad 之后注入。
+    let lpad_br_fn = func_region(&ir, "landingpad_br_fn");
+    let lp_start = lpad_br_fn.find("lp:").expect("存在 lp 块");
+    let lp = &lpad_br_fn[lp_start..];
+    let lp_end = lp.find("handler:").unwrap_or(lp.len());
+    let lp = &lp[..lp_end];
+    let landingpad_pos = lp.find("landingpad").expect("lp 块应保留 landingpad");
+    let asm_pos = lp.find("asm sideeffect").expect("lp 块应允许注入");
     assert!(
-        !musttail_fn[tail_label..musttail_call].contains("asm sideeffect"),
-        "musttail 中间块不应注入:\n{musttail_fn}"
+        asm_pos > landingpad_pos,
+        "注入必须位于 landingpad 之后:\n{lp}"
     );
 }

@@ -3,7 +3,7 @@
 通过 [`anti-disassembly`](https://crates.io/crates/anti-disassembly) 过程宏编译反反汇编内联汇编模板函数，并在选定函数的入口块及可选中间基本块中注入对模板函数的调用；随后由原生 LLVM `AlwaysInlinerPass` 将模板内联到调用点，再由 `GlobalDCEPass` 清理已无引用的 internal 模板函数。
 
 > [!IMPORTANT]
-> 本 Pass 支持 `x86_64`、`x86` 与 `aarch64` 目标架构（LLVM 的 `arm64-*` 三元组别名也映射为 `aarch64`）；其他架构会记录警告并跳过，不修改 IR。
+> 本 Pass 支持 `x86_64`、`x86` 与 `aarch64` 目标架构：`arm64-*` 三元组别名映射为 `aarch64`，`x86_64h-*` 映射为 `x86_64`；`aarch64_be-*`（大端）、`arm64e-*`（PAC ABI）与 `arm64_32-*`（ILP32）因字节序 / ABI 未验证而保持拒绝。其他架构会记录警告并跳过，不修改 IR。
 
 ## 效果展示
 
@@ -32,6 +32,7 @@ insert_count_max = 5
 insert_pct = 50
 asm_count = 2
 asm_garbage = 12
+entry_required = true
 ```
 
 | 字段 | 类型 | 默认值 | 说明 |
@@ -42,6 +43,7 @@ asm_garbage = 12
 | `insert_pct` | `u8` | `50` | 已选中的函数追加中间注入点的概率（`0..=100`，越界截断）；仅 `insert_count_max > 0` 时生效 |
 | `asm_count` | `u8` | `2` | 传给 `anti_disassembly!(count = ...)` 的每个注入点 gadget 数量，允许范围 `1..=8` |
 | `asm_garbage` | `u8` | `12` | 传给 `anti_disassembly!(garbage = ...)` 的垃圾字节基准大小，允许范围 `1..=64` |
+| `entry_required` | `bool` | `true` | 入口块不满足注入条件时是否跳过整函数；`false` 时记录“无入口保护”并继续尝试中间注入点 |
 
 `red-zone-safety` 是临时模板工程的固定编译特性，不能通过配置关闭（在 `x86_64` 目标上保护 red zone，对其他架构无影响）。
 
@@ -86,16 +88,16 @@ asm_garbage = 16
 
 - 只处理函数定义，跳过声明函数；
 - 跳过带 `naked`、`returns_twice` 属性的函数；
-- **入口必注**：函数被选中（规则显式包含或 `other_pct` 抽样命中）后，先检查入口块是否满足安全条件；
+- **入口注入**：函数被选中（规则显式包含或 `other_pct` 抽样命中）后，先检查入口块是否满足安全条件；
   - 满足时无条件在入口块开头（首个非 PHI、非前导 `alloca` 指令之前）插入一个模板调用；
-  - 不满足时跳过整函数并记录告警，不会降级为仅中间注入；
-- **额外中间注入点**：仅当 `insert_count_max > 0` 且按 `insert_pct` 概率命中时，从除入口块外的安全基本块中均匀随机抽取至多 `insert_count_max` 个，插入到各基本块终结符之前；
+  - 不满足时默认（`entry_required = true`）跳过整函数并记录告警；配置 `entry_required = false` 时记录“无入口保护”并继续尝试中间注入点；
+- **额外中间注入点**：仅当 `insert_count_max > 0` 且按 `insert_pct` 概率命中时，从除入口块外的安全基本块中均匀随机抽取至多 `insert_count_max` 个；插入位置优先于块内 `musttail` 调用之前（保持其紧邻 `ret`），否则为终结符之前；`landingpad` 块（插在其后）以及 `indirectbr` / `callbr` 终结符之前均允许插入；
 - 允许以 `invoke` 终结的块参与入口与中间注入（插入点位于 `invoke` 之前）；模板函数与插入调用均显式标记 `nounwind`，不改变异常边；
-- `musttail` 调用：入口注入可正常进行（位于 `musttail call` 之前，不破坏与 `ret` 的相邻关系）；包含 `musttail` 的中间块仍跳过；
-- 跳过含 `landingpad`（允许前导 PHI）或含 token 型指令（结果或操作数）的块；
-- 跳过以 `catchswitch` / `cleanupret` / `catchret` / `resume` / `indirectbr` / `callbr` 终结的块；
-- 每个注入点对应一次独立的 `anti_disassembly!` 宏展开模板，避免所有位置复用同一份随机汇编；模板编译按目标三元组传入 `arch = "x86" | "x86_64" | "aarch64"`，`arm64-*` 三元组归一为 `aarch64`；
-- 注入前校验模块目标架构与 rs2ir 实际编译目标（`OLLVM_TEST_TARGET` 优先于 `[rust_toolchain].target`，缺省为宿主）一致，且生成的模板 IR 必须包含内联汇编；不一致或模板为空时报错并跳过注入，不修改 IR；
+- `musttail` 调用：入口注入可正常进行（位于 `musttail call` 之前）；中间注入插入到 `musttail call` 之前而不是其与 `ret` 之间；
+- WinEH funclet 内的普通块允许注入：调用通过 funclet pad 自动附带 `"funclet"` operand bundle，避免在 funclet 中插入裸调用导致 IR 非法；含 token 型指令（结果或操作数，如 catchpad / cleanuppad 本身）的块仍跳过；
+- 入口块跳过含 `landingpad` 的块；入口块跳过以 `catchswitch` / `cleanupret` / `catchret` / `resume` / `indirectbr` / `callbr` 终结的块，中间块仅跳过前四类；
+- 模板按 `(asm_count, asm_garbage)` 池化复用（模块级最多 16 份），相同规格的注入点共享同一份随机汇编模板，避免每站点独立编译临时函数；模板编译按目标三元组传入 `arch = "x86" | "x86_64" | "aarch64"`；
+- 注入前校验模块目标架构与 rs2ir 实际编译目标（`OLLVM_TEST_TARGET` 优先于 `[rust_toolchain].target`，缺省为宿主）一致，且生成的模板 IR 必须包含内联汇编（解析 IR 后结构化检查是否存在 `InlineAsm` 被调值，而不是依赖文本片段）；不一致或模板为空时报错并跳过注入，不修改 IR；
 - 模板函数链接后设为 `internal`，清除 `noinline` 并显式设置 `alwaysinline` 与 `nounwind`，同时移除临时函数自带的 `target-cpu` / `target-features` / `tune-cpu` 字符串属性，避免与宿主函数的属性不兼容导致 `AlwaysInliner` 拒绝内联；
 - 当前验证范围为 x86 / x86_64 / AArch64；Windows GNU x86_64 交叉编译可用，Windows MSVC 与 Windows ARM64 未验证。交叉编译步骤见 [Windows 交叉编译指南](../cross-compile-windows.md)。
 
@@ -116,7 +118,7 @@ AntiDisassemblyPass
 - 支持 `x86` / `x86_64` / `aarch64` 目标架构，RISC-V、ARM32 等其他架构会跳过；
 - `anti_disassembly!` 会真实执行栈操作与内联汇编，固定使用 `red-zone-safety`（`x86_64` red zone 保护）；
 - 入口注入发生在 LLVM IR 入口块；最终机器码中编译器仍可能在最前面生成函数 prologue，但注入会稳定位于入口区域、首条业务分支之前；
-- 入口块不满足安全条件（如 `landingpad` / token / `indirectbr` / `callbr` 入口）时整函数不注入，以保证“有注入即有关键入口保护”；`invoke` 与 `musttail` 入口已支持注入；
-- 模板函数按注入点数量在编译期生成，注入点较多时会增加编译时间与代码体积，建议通过 `insert_count_max`、`insert_pct` 与 `other_pct` 控制规模；
+- 入口块不满足安全条件（如 `landingpad` / token / `indirectbr` / `callbr` 入口）时，默认整函数不注入以保证“有注入即有关键入口保护”；`entry_required = false` 可放宽为仅中间注入（无入口保护）；`invoke` 与 `musttail` 入口已支持注入；
+- 模板函数按不同 `(asm_count, asm_garbage)` 规格池化生成（上限 16 份），注入点较多时不会线性增加临时函数数量；仍建议通过 `insert_count_max`、`insert_pct` 与 `other_pct` 控制规模；
 - 反反汇编垃圾代码主要干扰线性反汇编与简单静态分析，不能替代完整的多层混淆或安全防护；
 - `asm_count` 与 `asm_garbage` 是编译期宏参数，会改变生成模板的规模和内容。

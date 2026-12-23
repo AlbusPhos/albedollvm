@@ -133,6 +133,9 @@ pub struct AntiDisassemblyConfig {
     /// 传给 `anti_disassembly!(garbage = ...)` 的垃圾字节基准大小。
     #[serde(deserialize_with = "crate::utils::conf::clamped_de::u8")]
     pub asm_garbage: u8,
+    /// 入口块不满足注入条件时是否跳过整函数（默认 `true`；`false` 时仅放弃入口
+    /// 注入并继续尝试中间注入点）。
+    pub entry_required: bool,
 }
 
 impl Default for AntiDisassemblyConfig {
@@ -144,6 +147,7 @@ impl Default for AntiDisassemblyConfig {
             insert_pct: 50,
             asm_count: 2,
             asm_garbage: 12,
+            entry_required: true,
         }
     }
 }
