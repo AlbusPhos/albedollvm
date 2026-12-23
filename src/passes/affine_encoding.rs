@@ -22,14 +22,16 @@ use llvm_pass::inkwell::types::IntType;
 use llvm_pass::inkwell::values::{AsValueRef, FunctionValue, InstructionValue, IntValue};
 use llvm_pass::llvm_sys::LLVMTypeKind;
 use llvm_pass::llvm_sys::core::{
-    LLVMBuildFreeze, LLVMConstIntGetZExtValue, LLVMCountIncoming, LLVMGetBasicBlockTerminator,
-    LLVMGetEntryBasicBlock, LLVMGetFirstInstruction, LLVMGetICmpPredicate, LLVMGetICmpSameSign,
-    LLVMGetIncomingBlock, LLVMGetIncomingValue, LLVMGetInstructionOpcode, LLVMGetInstructionParent,
-    LLVMGetIntTypeWidth, LLVMGetNSW, LLVMGetNUW, LLVMGetNextInstruction, LLVMGetNumOperandBundles,
-    LLVMGetNumOperands, LLVMGetNumSuccessors, LLVMGetOperand, LLVMGetPreviousInstruction,
-    LLVMGetSuccessor, LLVMGetTailCallKind, LLVMGetTypeKind, LLVMIsAArgument, LLVMIsAConstant,
-    LLVMIsAConstantInt, LLVMIsAInstruction, LLVMReplaceAllUsesWith, LLVMSetICmpSameSign,
-    LLVMSetNSW, LLVMSetNUW, LLVMSetOperand, LLVMTypeOf,
+    LLVMBuildFreeze, LLVMConstInt, LLVMConstIntGetZExtValue, LLVMConstSub, LLVMConstTrunc,
+    LLVMCountIncoming, LLVMGetBasicBlockTerminator, LLVMGetEntryBasicBlock,
+    LLVMGetFirstInstruction, LLVMGetICmpPredicate, LLVMGetICmpSameSign, LLVMGetIncomingBlock,
+    LLVMGetIncomingValue, LLVMGetInstructionOpcode, LLVMGetInstructionParent, LLVMGetIntTypeWidth,
+    LLVMGetNSW, LLVMGetNUW, LLVMGetNextInstruction, LLVMGetNumOperandBundles, LLVMGetNumOperands,
+    LLVMGetNumSuccessors, LLVMGetOperand, LLVMGetPreviousInstruction, LLVMGetSuccessor,
+    LLVMGetTailCallKind, LLVMGetTypeContext, LLVMGetTypeKind, LLVMInt64TypeInContext,
+    LLVMIsAArgument, LLVMIsAConstant, LLVMIsAConstantInt, LLVMIsAInstruction,
+    LLVMReplaceAllUsesWith, LLVMSetICmpSameSign, LLVMSetNSW, LLVMSetNUW, LLVMSetOperand,
+    LLVMTypeOf,
 };
 use llvm_pass::llvm_sys::prelude::{LLVMBasicBlockRef, LLVMValueRef};
 use llvm_pass::llvm_sys::{LLVMIntPredicate, LLVMOpcode, LLVMTailCallKind};
@@ -105,11 +107,27 @@ fn is_eligible_width(width: u32) -> bool {
     (2..=MAX_AFFINE_BIT_WIDTH).contains(&width)
 }
 
-fn constant_int_value(raw: LLVMValueRef, width: u32) -> Option<u64> {
+/// 读取整数常量；宽于 64 位的常量按 `x - zext(trunc(x))` 拆分高低 64 位，
+/// 避免 [`LLVMConstIntGetZExtValue`] 在活跃位超过 64 时断言。
+fn constant_int_value(raw: LLVMValueRef, width: u32) -> Option<u128> {
     if unsafe { LLVMIsAConstantInt(raw) }.is_null() {
         return None;
     }
-    Some(unsafe { LLVMConstIntGetZExtValue(raw) } & width_mask(width))
+    if width <= 64 {
+        return Some((unsafe { LLVMConstIntGetZExtValue(raw) } as u128) & width_mask(width));
+    }
+    // SAFETY: raw 已确认是整数常量；对同上下文类型做的常量运算只读。
+    unsafe {
+        let ty = LLVMTypeOf(raw);
+        let ctx = LLVMGetTypeContext(ty);
+        let i64_ty = LLVMInt64TypeInContext(ctx);
+        let low64 = LLVMConstIntGetZExtValue(LLVMConstTrunc(raw, i64_ty));
+        let low = low64 as u128;
+        // raw - zext(low) 只保留高 64 位，trunc 回 i64 即得高位。
+        let high_part = LLVMConstSub(raw, LLVMConstInt(ty, low64, 0));
+        let high = LLVMConstIntGetZExtValue(LLVMConstTrunc(high_part, i64_ty)) as u128;
+        Some((low | (high << 64)) & width_mask(width))
+    }
 }
 
 fn has_overflow_flags(raw: LLVMValueRef) -> bool {
@@ -208,7 +226,7 @@ fn compute_rpo(func: FunctionValue<'_>) -> Vec<llvm_pass::inkwell::basic_block::
 
 #[derive(Debug, Clone, Copy)]
 enum EncOperand<'ctx> {
-    Const(u64),
+    Const(u128),
     Var {
         value: IntValue<'ctx>,
         key: AffineKey,
@@ -256,8 +274,13 @@ impl<'a, 'ctx> FunctionRewriter<'a, 'ctx> {
         }
     }
 
-    fn const_int(&self, ty: IntType<'ctx>, value: u64, width: u32) -> IntValue<'ctx> {
-        ty.const_int(value & width_mask(width), false)
+    fn const_int(&self, ty: IntType<'ctx>, value: u128, width: u32) -> IntValue<'ctx> {
+        let value = value & width_mask(width);
+        if width <= 64 {
+            ty.const_int(value as u64, false)
+        } else {
+            ty.const_int_arbitrary_precision(&[value as u64, (value >> 64) as u64])
+        }
     }
 
     fn int_value(&self, raw: LLVMValueRef) -> IntValue<'ctx> {
@@ -383,7 +406,7 @@ impl<'a, 'ctx> FunctionRewriter<'a, 'ctx> {
     fn build_mul_const(
         &self,
         value: IntValue<'ctx>,
-        coeff: u64,
+        coeff: u128,
         width: u32,
         name: &str,
     ) -> Option<IntValue<'ctx>> {
@@ -401,7 +424,7 @@ impl<'a, 'ctx> FunctionRewriter<'a, 'ctx> {
     fn build_add_const(
         &self,
         value: IntValue<'ctx>,
-        offset: u64,
+        offset: u128,
         width: u32,
         name: &str,
     ) -> Option<IntValue<'ctx>> {
@@ -416,7 +439,7 @@ impl<'a, 'ctx> FunctionRewriter<'a, 'ctx> {
     fn build_sub_const(
         &self,
         value: IntValue<'ctx>,
-        offset: u64,
+        offset: u128,
         width: u32,
         name: &str,
     ) -> Option<IntValue<'ctx>> {
@@ -433,8 +456,8 @@ impl<'a, 'ctx> FunctionRewriter<'a, 'ctx> {
         &self,
         ty: IntType<'ctx>,
         width: u32,
-        terms: &[(IntValue<'ctx>, u64)],
-        offset: u64,
+        terms: &[(IntValue<'ctx>, u128)],
+        offset: u128,
         name: &str,
     ) -> Option<IntValue<'ctx>> {
         let mask = width_mask(width);
@@ -756,8 +779,8 @@ impl<'a, 'ctx> FunctionRewriter<'a, 'ctx> {
         if matches!(op0_rep, EncOperand::Const(_)) && matches!(op1_rep, EncOperand::Const(_)) {
             return false;
         }
-        let signs = if is_sub { [1i64, -1] } else { [1i64, 1] };
-        let mut terms: Vec<(IntValue<'ctx>, u64)> = Vec::new();
+        let signs: [i64; 2] = if is_sub { [1, -1] } else { [1, 1] };
+        let mut terms: Vec<(IntValue<'ctx>, u128)> = Vec::new();
         let mut offset = out_key.b;
         for (rep, sign) in [(op0_rep, signs[0]), (op1_rep, signs[1])] {
             match rep {
@@ -801,7 +824,7 @@ impl<'a, 'ctx> FunctionRewriter<'a, 'ctx> {
         width: u32,
         ty: IntType<'ctx>,
         var_raw: LLVMValueRef,
-        c: u64,
+        c: u128,
     ) -> bool {
         let c = c & width_mask(width);
         if c == 0 || is_constant(var_raw) {
@@ -1130,9 +1153,9 @@ impl<'a, 'ctx> FunctionRewriter<'a, 'ctx> {
                         let op1 = unsafe { LLVMGetOperand(raw, 1) };
                         let shift = constant_int_value(op1, width);
                         match shift {
-                            Some(shift) if shift < u64::from(width) => {
+                            Some(shift) if shift < u128::from(width) => {
                                 let shift = shift as u32;
-                                let coeff = (1u64 << shift) & width_mask(width);
+                                let coeff = (1u128 << shift) & width_mask(width);
                                 let op0 = unsafe { LLVMGetOperand(raw, 0) };
                                 let Some((_, w0)) = int_type_info(op0) else {
                                     return self.decode_operands_boundary(raw);

@@ -75,7 +75,7 @@ exclude = false
 
 - 声明函数、无基本块函数、指令数超过 `skip_total_insts` 的函数；
 - 含 `naked` / `returns_twice` 属性或 `rust_eh_personality` 的函数；
-- 位宽不在 `2..=64` 的标量整数指令；
+- 位宽不在 `2..=128` 的标量整数指令（`i128` 的密钥与模逆使用 `u128` 计算）；
 - 向量、指针、浮点、`i1` 值（`i1` 比较结果保持明文）；
 - 带 `nsw` / `nuw` 标志的加减乘、移位与 `trunc` 指令（`poison_refinement_enabled = false` 时保持原指令并按边界解码操作数；`trunc` 若保留原有标志作用在编码操作数上会错误引入 poison）；
 - 带 `samesign` 标志的 `icmp`（`poison_refinement_enabled = false` 或非 `eq/ne` 时保持原指令与标志，按边界解码操作数，避免编码改变符号位后产生错误 poison）；
