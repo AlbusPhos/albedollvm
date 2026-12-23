@@ -16,6 +16,7 @@
 use std::ffi::c_uint;
 
 use lib_unknown::rand::core::random_range;
+use llvm_pass::inkwell::basic_block::BasicBlock;
 use llvm_pass::inkwell::builder::Builder;
 use llvm_pass::inkwell::types::IntType;
 use llvm_pass::inkwell::values::{AsValueRef, FunctionValue, InstructionValue, IntValue};
@@ -25,12 +26,12 @@ use llvm_pass::llvm_sys::core::{
     LLVMGetEntryBasicBlock, LLVMGetFirstInstruction, LLVMGetICmpPredicate, LLVMGetICmpSameSign,
     LLVMGetIncomingBlock, LLVMGetIncomingValue, LLVMGetInstructionOpcode, LLVMGetInstructionParent,
     LLVMGetIntTypeWidth, LLVMGetNSW, LLVMGetNUW, LLVMGetNextInstruction, LLVMGetNumOperandBundles,
-    LLVMGetNumOperands, LLVMGetNumSuccessors, LLVMGetOperand, LLVMGetSuccessor, LLVMGetTypeKind,
-    LLVMIsAArgument, LLVMIsAConstant, LLVMIsAConstantInt, LLVMIsAInstruction,
-    LLVMReplaceAllUsesWith, LLVMSetOperand, LLVMTypeOf,
+    LLVMGetNumOperands, LLVMGetNumSuccessors, LLVMGetOperand, LLVMGetPreviousInstruction,
+    LLVMGetSuccessor, LLVMGetTailCallKind, LLVMGetTypeKind, LLVMIsAArgument, LLVMIsAConstant,
+    LLVMIsAConstantInt, LLVMIsAInstruction, LLVMReplaceAllUsesWith, LLVMSetOperand, LLVMTypeOf,
 };
 use llvm_pass::llvm_sys::prelude::{LLVMBasicBlockRef, LLVMValueRef};
-use llvm_pass::llvm_sys::{LLVMIntPredicate, LLVMOpcode};
+use llvm_pass::llvm_sys::{LLVMIntPredicate, LLVMOpcode, LLVMTailCallKind};
 use llvm_pass::{InstructionExt, ModulePass, ModuleRef, PreservedAnalyses};
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -39,8 +40,8 @@ use crate::utils::conf::affine_encoding::AffineEncodingConfig;
 use crate::utils::conf::target_func::{FuncSymbol, PassRule, TargetDecision};
 use crate::utils::ir_utils::{
     AffineKey, MAX_AFFINE_BIT_WIDTH, block_has_token, block_is_blocked,
-    function_has_enum_attribute, is_blocking_terminator, is_landing_pad_block, mod_add, mod_mul,
-    mod_neg, mod_sub, width_mask,
+    function_has_enum_attribute, is_landing_pad_block, is_non_insertable_eh_opcode, mod_add,
+    mod_mul, mod_neg, mod_sub, width_mask,
 };
 use crate::{pdebug, pinfo};
 
@@ -114,7 +115,8 @@ fn has_overflow_flags(raw: LLVMValueRef) -> bool {
     unsafe { LLVMGetNUW(raw) != 0 || LLVMGetNSW(raw) != 0 }
 }
 
-/// 仅保留函数自身的可改写性判定；被跳过的函数不做任何修改。
+/// 仅保留函数自身的可改写性判定；块级形态（EH/token/musttail/bundle/不可达块）
+/// 由 [`rewrite_function`] 分类处理，被跳过的函数不做任何修改。
 fn should_skip_function(tag: &str, func: FunctionValue<'_>, func_name: &str) -> bool {
     if func.as_global_value().is_declaration() {
         pdebug!(tag, "函数 {} 跳过: 只有声明, 没有函数体", func_name);
@@ -134,33 +136,15 @@ fn should_skip_function(tag: &str, func: FunctionValue<'_>, func_name: &str) -> 
         pdebug!(tag, "函数 {} 跳过: 没有任何基本块", func_name);
         return true;
     }
-    for bb in func.get_basic_blocks() {
-        if is_landing_pad_block(bb) || block_has_token(bb) || block_is_blocked(bb) {
-            pdebug!(
-                tag,
-                "函数 {} 跳过: 含 EH/funclet/musttail/受限终结符",
-                func_name
-            );
-            return true;
-        }
-        for inst in bb.get_instructions() {
-            if unsafe { LLVMGetNumOperandBundles(inst.as_value_ref()) } != 0 {
-                pdebug!(
-                    tag,
-                    "函数 {} 跳过: 含 operand bundle 调用（边界改写风险）",
-                    func_name
-                );
-                return true;
-            }
-        }
-    }
-    // 不可达块中的非 PHI 指令不参与编码改写（compute_rpo 不遍历），
-    // 若被 RAUW 引用编码值会留下未解码使用，保守整函数跳过。
-    let block_count = func.count_basic_blocks() as usize;
-    let Some(entry) = func.get_first_basic_block() else {
-        return true;
-    };
+    false
+}
+
+/// 从入口块出发的可达块集合（键为块指针）。
+fn reachable_blocks(func: FunctionValue<'_>) -> FxHashSet<usize> {
     let mut reachable: FxHashSet<usize> = FxHashSet::default();
+    let Some(entry) = func.get_first_basic_block() else {
+        return reachable;
+    };
     let mut stack = vec![entry];
     while let Some(bb) = stack.pop() {
         if !reachable.insert(bb.as_mut_ptr() as usize) {
@@ -176,16 +160,15 @@ fn should_skip_function(tag: &str, func: FunctionValue<'_>, func_name: &str) -> 
             }
         }
     }
-    if reachable.len() != block_count {
-        pdebug!(
-            tag,
-            "函数 {} 跳过: 存在 {} 个不可达基本块",
-            func_name,
-            block_count - reachable.len()
-        );
-        return true;
-    }
-    false
+    reachable
+}
+
+/// 块内是否含带 operand bundle 的指令（bundle 语义对插入指令敏感）。
+fn block_has_operand_bundle(bb: BasicBlock<'_>) -> bool {
+    bb.get_instructions().any(|inst| {
+        // SAFETY: inst 是块内存活指令，读取 bundle 数量只读。
+        (unsafe { LLVMGetNumOperandBundles(inst.as_value_ref()) }) != 0
+    })
 }
 
 fn compute_rpo(func: FunctionValue<'_>) -> Vec<llvm_pass::inkwell::basic_block::BasicBlock<'_>> {
@@ -235,6 +218,10 @@ struct FunctionRewriter<'a, 'ctx> {
     builder: &'a Builder<'ctx>,
     func: FunctionValue<'ctx>,
     cfg: &'a AffineEncodingConfig,
+    /// 仅做边界解码的块：EH pad/token、musttail/受限终结符、operand bundle、不可达块。
+    boundary_blocks: FxHashSet<usize>,
+    /// 其中的值永不进入编码域：EH pad/token 块（不得在其前后插入指令）与不可达块。
+    opaque_source_blocks: FxHashSet<usize>,
     encoded: FxHashMap<usize, AffineKey>,
     decode_cache: FxHashMap<usize, LLVMValueRef>,
     encode_cache: FxHashMap<(usize, AffineKey), LLVMValueRef>,
@@ -249,11 +236,15 @@ impl<'a, 'ctx> FunctionRewriter<'a, 'ctx> {
         builder: &'a Builder<'ctx>,
         func: FunctionValue<'ctx>,
         cfg: &'a AffineEncodingConfig,
+        boundary_blocks: FxHashSet<usize>,
+        opaque_source_blocks: FxHashSet<usize>,
     ) -> Self {
         Self {
             builder,
             func,
             cfg,
+            boundary_blocks,
+            opaque_source_blocks,
             encoded: FxHashMap::default(),
             decode_cache: FxHashMap::default(),
             encode_cache: FxHashMap::default(),
@@ -282,9 +273,43 @@ impl<'a, 'ctx> FunctionRewriter<'a, 'ctx> {
         if anchor.is_null() || !is_instruction(anchor) {
             return false;
         }
+        if !Self::anchor_is_insertable(anchor) {
+            return false;
+        }
         let inst = Self::raw_inst(anchor);
         self.builder.position_before(&inst);
         true
+    }
+
+    /// 插入点是否安全：不在 EH pad / `catchswitch` 之前，也不插进 `musttail` 与 `ret` 之间。
+    fn anchor_is_insertable(anchor: LLVMValueRef) -> bool {
+        let opcode = unsafe { LLVMGetInstructionOpcode(anchor) };
+        if is_non_insertable_eh_opcode(opcode) {
+            return false;
+        }
+        if opcode == LLVMOpcode::LLVMRet {
+            let prev = unsafe { LLVMGetPreviousInstruction(anchor) };
+            if !prev.is_null()
+                && unsafe { LLVMGetInstructionOpcode(prev) } == LLVMOpcode::LLVMCall
+                && unsafe { LLVMGetTailCallKind(prev) }
+                    == LLVMTailCallKind::LLVMTailCallKindMustTail
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// 值所属块是否只做边界解码。
+    fn in_boundary_block(&self, raw: LLVMValueRef) -> bool {
+        let bb = unsafe { LLVMGetInstructionParent(raw) };
+        !bb.is_null() && self.boundary_blocks.contains(&(bb as usize))
+    }
+
+    /// 值所属块是否禁止把其值带入编码域。
+    fn in_opaque_block(&self, raw: LLVMValueRef) -> bool {
+        let bb = unsafe { LLVMGetInstructionParent(raw) };
+        !bb.is_null() && self.opaque_source_blocks.contains(&(bb as usize))
     }
 
     fn first_after_phis(bb: LLVMBasicBlockRef) -> LLVMValueRef {
@@ -442,7 +467,7 @@ impl<'a, 'ctx> FunctionRewriter<'a, 'ctx> {
         width: u32,
         fallback_before: LLVMValueRef,
     ) -> Option<LLVMValueRef> {
-        if raw.is_null() || is_constant(raw) {
+        if raw.is_null() || is_constant(raw) || self.in_opaque_block(raw) {
             return None;
         }
         if self
@@ -456,9 +481,18 @@ impl<'a, 'ctx> FunctionRewriter<'a, 'ctx> {
         if let Some(&cached) = self.encode_cache.get(&cache_key) {
             return Some(cached);
         }
-        let anchor = self
-            .anchor_after_value(raw)
-            .or_else(|| Self::fallback_anchor(fallback_before))?;
+        let anchor = if self.in_boundary_block(raw) {
+            // 边界块（invoke/musttail/bundle）中的值：只有紧跟定义且锚点可插入时才可用，
+            // 不退回调用点，避免把编码指令放进终结符之后。
+            let anchor = self.anchor_after_value(raw)?;
+            if !Self::anchor_is_insertable(anchor) {
+                return None;
+            }
+            anchor
+        } else {
+            self.anchor_after_value(raw)
+                .or_else(|| Self::fallback_anchor(fallback_before))?
+        };
         if !self.position_before_raw(anchor) {
             return None;
         }
@@ -1152,14 +1186,33 @@ fn rewrite_function<'ctx>(
     cfg: &AffineEncodingConfig,
     builder: &Builder<'ctx>,
 ) -> (bool, usize) {
+    let reachable = reachable_blocks(func);
     let blocks = compute_rpo(func);
+    // 边界块：EH pad/token、musttail/受限终结符、operand bundle 与不可达块。
+    // 这些块内不建立新的编码域，只把已编码操作数解码回明文。
+    let mut boundary_blocks: FxHashSet<usize> = FxHashSet::default();
+    let mut opaque_source_blocks: FxHashSet<usize> = FxHashSet::default();
+    for bb in func.get_basic_blocks() {
+        let key = bb.as_mut_ptr() as usize;
+        let unreachable = !reachable.contains(&key);
+        let pad_or_token = is_landing_pad_block(bb) || block_has_token(bb);
+        if unreachable || pad_or_token || block_is_blocked(bb) || block_has_operand_bundle(bb) {
+            boundary_blocks.insert(key);
+        }
+        if unreachable || pad_or_token {
+            opaque_source_blocks.insert(key);
+        }
+    }
+
     let mut original_insts: Vec<LLVMValueRef> = Vec::new();
     let mut phi_insts: Vec<LLVMValueRef> = Vec::new();
     for bb in &blocks {
-        for inst in bb.get_instructions() {
-            let raw = inst.as_value_ref();
-            if unsafe { LLVMGetInstructionOpcode(raw) } != LLVMOpcode::LLVMPHI {
-                original_insts.push(raw);
+        if !boundary_blocks.contains(&(bb.as_mut_ptr() as usize)) {
+            for inst in bb.get_instructions() {
+                let raw = inst.as_value_ref();
+                if unsafe { LLVMGetInstructionOpcode(raw) } != LLVMOpcode::LLVMPHI {
+                    original_insts.push(raw);
+                }
             }
         }
     }
@@ -1177,9 +1230,25 @@ fn rewrite_function<'ctx>(
         return (false, 0);
     }
 
-    let mut rewriter = FunctionRewriter::new(builder, func, cfg);
+    let mut rewriter =
+        FunctionRewriter::new(builder, func, cfg, boundary_blocks, opaque_source_blocks);
     for raw in original_insts {
         rewriter.process_instruction(raw);
+    }
+    // 边界块放在全部正常块之后处理，确保编码映射已完整建立；可达块按 RPO，
+    // 不可达块按函数内块序，保证遍历顺序确定。
+    let mut seen: FxHashSet<usize> = FxHashSet::default();
+    for bb in blocks.iter().chain(func.get_basic_blocks().iter()) {
+        let key = bb.as_mut_ptr() as usize;
+        if !rewriter.boundary_blocks.contains(&key) || !seen.insert(key) {
+            continue;
+        }
+        for inst in bb.get_instructions() {
+            let raw = inst.as_value_ref();
+            if unsafe { LLVMGetInstructionOpcode(raw) } != LLVMOpcode::LLVMPHI {
+                rewriter.decode_operands_boundary(raw);
+            }
+        }
     }
     rewriter.fix_phi_incoming(&phi_insts);
 

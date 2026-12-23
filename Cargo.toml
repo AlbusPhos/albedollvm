@@ -611,6 +611,10 @@ path = "tests/passes/control_flow_flattening/test_cargo_cross_windows_wsl2_x86_6
 
 # ---- affine_encoding ----
 [[test]]
+name = "affine_encoding_ir_eh_boundary"
+path = "tests/passes/affine_encoding/test_ir_eh_boundary.rs"
+
+[[test]]
 name = "affine_encoding_ir_shl_large_shift"
 path = "tests/passes/affine_encoding/test_ir_shl_large_shift.rs"
 
