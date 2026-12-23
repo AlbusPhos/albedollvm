@@ -15,7 +15,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{Context, Result, bail, ensure};
 
-/// 单个数据源允许跳过的最大文件数；解析失败不受此阈值豁免。
+/// 单个数据源默认允许跳过的最大文件数；解析失败不受此阈值豁免。
+/// 每类数据源的实际情况不同，可由 `cargo xtask symbols fetch --max-skipped-files` 覆盖。
 pub(crate) const MAX_SKIPPED_FILES: usize = 64;
 
 /// 单个数据源扫描 / 解析统计。
@@ -45,7 +46,7 @@ impl ScanStats {
     }
 
     /// 解析失败必须报错；跳过文件超过阈值同样报错，避免产出残缺白名单。
-    pub(crate) fn ensure_acceptable(&self, label: &str) -> Result<()> {
+    pub(crate) fn ensure_acceptable(&self, label: &str, max_skipped: usize) -> Result<()> {
         if self.parse_failures > 0 {
             bail!(
                 "{label}: {} 个文件解析失败（{}），拒绝产出残缺白名单",
@@ -54,10 +55,10 @@ impl ScanStats {
             );
         }
         ensure!(
-            self.skipped <= MAX_SKIPPED_FILES,
-            "{label}: 跳过文件 {} 超过阈值 {}（{}），拒绝产出残缺白名单",
+            self.skipped <= max_skipped,
+            "{label}: 跳过文件 {} 超过阈值 {}（{}），拒绝产出残缺白名单；确属正常时可调高 --max-skipped-files",
             self.skipped,
-            MAX_SKIPPED_FILES,
+            max_skipped,
             self.summary()
         );
         Ok(())
@@ -75,8 +76,9 @@ pub(crate) fn finish_collected(
     label: &str,
     symbols: BTreeSet<String>,
     stats: ScanStats,
+    max_skipped: usize,
 ) -> Result<CollectedSymbols> {
-    stats.ensure_acceptable(label)?;
+    stats.ensure_acceptable(label, max_skipped)?;
     Ok(CollectedSymbols { symbols, stats })
 }
 
@@ -261,12 +263,18 @@ mod tests {
             parse_failures: 0,
             skipped_symbols: 0,
         };
-        assert!(stats.ensure_acceptable("test").is_ok());
+        assert!(stats.ensure_acceptable("test", MAX_SKIPPED_FILES).is_ok());
         stats.parse_failures = 1;
-        assert!(stats.ensure_acceptable("test").is_err());
+        assert!(stats.ensure_acceptable("test", MAX_SKIPPED_FILES).is_err());
         stats.parse_failures = 0;
         stats.skipped = MAX_SKIPPED_FILES + 1;
-        assert!(stats.ensure_acceptable("test").is_err());
+        assert!(stats.ensure_acceptable("test", MAX_SKIPPED_FILES).is_err());
+        // 阈值可调：更高的上限接受同样的跳过数。
+        assert!(
+            stats
+                .ensure_acceptable("test", MAX_SKIPPED_FILES + 1)
+                .is_ok()
+        );
     }
 
     #[test]

@@ -16,23 +16,21 @@ use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// 合法工具链名：`(stable|beta|nightly)[-YYYY-MM-DD]` 或 `1.98[.0]`。
+/// 合法工具链名：安全字符集 `[A-Za-z0-9._-]{1,64}`，首字符不得为 `-` / `+`。
+///
+/// 允许自定义工具链名（如 `my-toolchain`），因此不再限定 `stable` / `nightly-日期` /
+/// `X.Y[.Z]` 形式；是否存在该工具链由 `rustup` / `rustc` 在运行期裁决。字符集与长度
+/// 限制保证名称可作为单个 argv 传给 `cargo +<toolchain>`，不会引入空白、控制字符或选项前缀。
 static TOOLCHAIN_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(?:(?:stable|beta|nightly)(?:-\d{4}-\d{2}-\d{2})?|\d+\.\d+(?:\.\d+)?)$")
-        .expect("内置 TOOLCHAIN_REGEX 正则编译失败")
+    Regex::new(r"^[A-Za-z0-9._][A-Za-z0-9._-]{0,63}$").expect("内置 TOOLCHAIN_REGEX 正则编译失败")
 });
 
 /// 合法 Target Triple（2~4 段，如 `x86_64-unknown-linux-gnu`）。
+///
+/// 架构段允许 `.`（`thumbv8m.main` / `thumbv8m.base`）；路径分隔符不在字符集内。
 static TARGET_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^[a-zA-Z][a-zA-Z0-9_]*-[a-zA-Z][a-zA-Z0-9_]*(?:-[a-zA-Z][a-zA-Z0-9_.]*){0,2}$")
+    Regex::new(r"^[a-zA-Z][a-zA-Z0-9_.]*(?:-[a-zA-Z][a-zA-Z0-9_.]*){1,3}$")
         .expect("内置 TARGET_REGEX 正则编译失败")
-});
-
-/// POSIX / Windows 绝对路径中的单个路径段。
-static TARGET_DIR_SEGMENT_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-    // `~` 用于 Windows 8.3 短路径（如 `RUNNER~1`），作为参数传递不会触发 shell 展开。
-    Regex::new(r"^[a-zA-Z0-9_.~][a-zA-Z0-9_.\-~]*$")
-        .expect("内置 TARGET_DIR_SEGMENT_REGEX 正则编译失败")
 });
 
 /// `[rust_toolchain]` 顶层配置。
@@ -44,8 +42,8 @@ pub struct RustToolchainConfig {
     pub toolchain: String,
     /// 可选：目标平台三元组（`--target`）
     pub target: Option<String>,
-    /// 必须是当前宿主平台支持的绝对路径（非 Windows 仅 POSIX；Windows 额外支持盘符 / UNC）；
-    /// 路径段仅允许 ASCII 字母数字与 `_.-~`（`-` 不可作首字符），禁止 `.` / `..`；
+    /// 必须是当前宿主平台支持的绝对路径（非 Windows 仅 POSIX；Windows 额外支持盘符 / UNC），
+    /// 不得包含 NUL、空段或 `.` / `..` 段；空格、非 ASCII 与 `+` / `@` 等普通字符允许；
     /// 非法时回退默认临时目录（`/tmp/albedollvm/...` 或 `C:\albedollvm\...`），
     /// 默认是临时目录下的 `albedollvm/target_YYYY_MM_DD`
     #[serde(alias = "build_dir")]
@@ -95,7 +93,7 @@ impl RustToolchainConfig {
             let fallback = "stable".to_owned();
             pwarn!(
                 TAG,
-                "[rust_toolchain] toolchain（长度 {} 字节）未通过版本正则校验（请勿混入 target 后缀），已回退为 '{}'。",
+                "[rust_toolchain] toolchain（长度 {} 字节）未通过工具链名校验（允许 [A-Za-z0-9._-]，最长 64 字节，首字符不得为 `-` / `+`），已回退为 '{}'。",
                 self.toolchain.len(),
                 fallback
             );
@@ -132,7 +130,7 @@ impl RustToolchainConfig {
             if !trimmed_dir.is_empty() {
                 pwarn!(
                     TAG,
-                    "[rust_toolchain] target_dir（长度 {} 字节）未通过构建目录安全校验（须为当前宿主平台支持的绝对路径，路径段仅允许 ASCII 字母数字与 `_.-~` 且不得为 `.` / `..`），已回退为默认临时目录。",
+                    "[rust_toolchain] target_dir（长度 {} 字节）未通过构建目录安全校验（须为当前宿主平台支持的绝对路径，不得包含 NUL、空段或 `.` / `..` 段），已回退为默认临时目录。",
                     self.target_dir.len()
                 );
             }
@@ -193,32 +191,35 @@ impl RustToolchainConfig {
         format!("+{}", self.toolchain)
     }
 
-    /// 校验是否为纯工具链版本/通道名
+    /// 校验是否为合法工具链名（安全字符集，1~64 字节）
     #[inline]
     pub fn is_valid_toolchain(s: &str) -> bool {
         TOOLCHAIN_REGEX.is_match(s)
     }
 
-    /// 校验是否为合法的 Target Triple（严格排除通道名前缀）
+    /// 校验是否为合法的 Target Triple（严格排除通道名前缀，且不含整体 `.` / `..` 段）
     #[inline]
     pub fn is_valid_target(s: &str) -> bool {
         !s.starts_with("stable-")
             && !s.starts_with("beta-")
             && !s.starts_with("nightly-")
             && TARGET_REGEX.is_match(s)
+            && s.split('-')
+                .all(|segment| segment != "." && segment != "..")
     }
 
-    /// 校验是否为当前宿主平台支持的绝对路径（非 Windows 仅 POSIX；Windows 额外支持盘符 / UNC），
-    /// 路径段仅允许 ASCII 字母数字与 `_.-~`（`-` 不可作首字符）且禁止 `.` / `..`。
+    /// 校验是否为当前宿主平台支持的绝对路径（非 Windows 仅 POSIX；Windows 额外支持盘符 / UNC）。
+    ///
+    /// 按 [`Path`] 语义判定绝对性，并要求根之下至少一个路径段，且不含 NUL、空段与 `.` / `..` 段；
+    /// 空格、非 ASCII 等普通字符不再受限。
     #[inline]
     pub fn is_valid_target_dir(s: &str) -> bool {
-        let Some(segments) = absolute_target_dir_segments(s) else {
-            return false;
-        };
-        !segments.is_empty()
-            && segments.iter().all(|segment| {
-                *segment != "." && *segment != ".." && TARGET_DIR_SEGMENT_REGEX.is_match(segment)
-            })
+        target_dir_segments(s).is_some_and(|segments| {
+            !segments.is_empty()
+                && segments
+                    .iter()
+                    .all(|segment| !segment.is_empty() && *segment != "." && *segment != "..")
+        })
     }
 
     /// 校验是否为合法的分配器选项（`"talc"` | `"libc"` | `"std"`）
@@ -267,76 +268,71 @@ fn default_target_dir() -> String {
     }
 }
 
-/// 去除绝对路径末尾的一个平台分隔符；根路径本身保持不变。
-fn normalize_absolute_target_dir(path: &str) -> Option<String> {
-    absolute_target_dir_segments(path)?;
-    let separator = if path.contains('\\') && !path.contains('/') {
-        '\\'
-    } else {
-        '/'
-    };
-    let root = if separator == '\\' {
-        if let Some(rest) = path.strip_prefix(r"\\") {
-            rest.find('\\').map(|share_end| &path[..=share_end + 2])
-        } else {
-            path.get(..3)
-        }
-    } else {
-        Some("/")
-    };
-    let normalized = path.strip_suffix(separator).unwrap_or(path);
-    if root.is_some_and(|root| normalized.len() < root.len()) {
-        Some(path.to_owned())
-    } else {
-        Some(normalized.to_owned())
+/// 绝对路径根前缀（POSIX `/`、Windows 盘符 `C:\` 或 UNC `\\server\share\`）的字节长度；
+/// 非绝对路径返回 `None`。
+fn target_dir_root_len(path: &str) -> Option<usize> {
+    if !Path::new(path).is_absolute() {
+        return None;
     }
+    Some(
+        Path::new(path)
+            .components()
+            .take_while(|component| {
+                matches!(
+                    component,
+                    std::path::Component::Prefix(_) | std::path::Component::RootDir
+                )
+            })
+            .map(|component| component.as_os_str().len())
+            .sum(),
+    )
 }
 
-/// 返回绝对路径的普通路径段；无法识别为受支持的绝对路径时返回 `None`。
-fn absolute_target_dir_segments(path: &str) -> Option<Vec<&str>> {
-    if path.starts_with('/') && !path.contains('\\') {
-        return Some(path.split('/').skip(1).collect());
-    }
-
-    // Windows 盘符 / UNC 在非 Windows 宿主上会被当作相对路径，必须拒绝。
-    if !cfg!(windows) {
+/// 去除绝对路径末尾的一个平台分隔符；根路径本身保持不变。
+fn normalize_absolute_target_dir(path: &str) -> Option<String> {
+    let root_len = target_dir_root_len(path)?;
+    if !RustToolchainConfig::is_valid_target_dir(path) {
         return None;
     }
-
-    let bytes = path.as_bytes();
-    if bytes.len() >= 3
-        && bytes[0].is_ascii_alphabetic()
-        && bytes[1] == b':'
-        && matches!(bytes[2], b'\\' | b'/')
-    {
-        let separator = bytes[2] as char;
-        if path
-            .chars()
-            .any(|ch| matches!(ch, '\\' | '/') && ch != separator)
-        {
-            return None;
+    let is_separator = |ch: char| {
+        if cfg!(windows) {
+            matches!(ch, '/' | '\\')
+        } else {
+            ch == '/'
         }
-        return Some(path[3..].split(separator).collect());
+    };
+    let mut end = path.len();
+    while end > root_len {
+        let last = path[..end].chars().next_back()?;
+        if !is_separator(last) {
+            break;
+        }
+        end -= last.len_utf8();
     }
+    Some(path[..end].to_owned())
+}
 
-    let unc_prefix = path
-        .strip_prefix(r"\\?\UNC\")
-        .or_else(|| path.strip_prefix(r"\\"))
-        .map(|rest| (rest, '\\'))?;
-    let (rest, separator) = unc_prefix;
-    if rest
-        .chars()
-        .any(|ch| matches!(ch, '\\' | '/') && ch != separator)
-    {
+/// 返回绝对路径根之后的普通路径段（保留空段与 `.` / `..`，交由调用方校验）；
+/// 含 NUL 或无法识别为受支持的绝对路径时返回 `None`。
+fn target_dir_segments(path: &str) -> Option<Vec<&str>> {
+    if path.is_empty() || path.contains('\0') {
         return None;
     }
-    let mut segments = rest.split(separator);
-    let server = segments.next()?;
-    let share = segments.next()?;
-    if server.is_empty() || share.is_empty() {
-        return None;
+    let root_len = target_dir_root_len(path)?;
+    let rest = &path[root_len..];
+    let is_separator = |ch: char| {
+        if cfg!(windows) {
+            matches!(ch, '/' | '\\')
+        } else {
+            ch == '/'
+        }
+    };
+    let mut segments: Vec<&str> = rest.split(is_separator).collect();
+    // 末尾单个分隔符表示目录本身，不算空段；中间空段（`a//b`）保留给调用方拒绝。
+    if segments.last() == Some(&"") {
+        segments.pop();
     }
-    Some(segments.collect())
+    Some(segments)
 }
 
 #[cfg(test)]
@@ -354,6 +350,10 @@ mod tests {
             "nightly",
             "nightly-2026-04-02",
             "+nightly-2026-04-02",
+            // 自定义工具链名：只要满足安全字符集即可，存在性由 rustup 运行期裁决。
+            "custom_arbitrary_name",
+            "my-toolchain",
+            "nightly-2026-04-2",
         ];
         for case in valid_cases {
             let mut cfg = RustToolchainConfig {
@@ -368,6 +368,16 @@ mod tests {
                 RustToolchainConfig::DEFAULT_TALC_HEAP_SIZE
             );
         }
+
+        // 长度上限 64 字节：64 合法，65 回退 stable。
+        let max_len = "a".repeat(64);
+        assert!(RustToolchainConfig::is_valid_toolchain(&max_len));
+        let mut cfg = RustToolchainConfig {
+            toolchain: "a".repeat(65),
+            ..Default::default()
+        };
+        cfg.finalize();
+        assert_eq!(cfg.toolchain(), "stable");
     }
 
     #[test]
@@ -381,6 +391,9 @@ mod tests {
             "wasm32-wasip1",
             "riscv64gc-unknown-none-elf",
             "thumbv7em-none-eabihf",
+            // 架构段内的 `.` 是合法字符（Cortex-M 的 main / base 子架构）。
+            "thumbv8m.main-none-eabi",
+            "thumbv8m.base-none-eabi",
         ];
         for t in valid_targets {
             let mut cfg = RustToolchainConfig {
@@ -391,6 +404,22 @@ mod tests {
             cfg.finalize();
             assert_eq!(cfg.target(), Some(t));
         }
+
+        // 整体 `.` / `..` 段与路径分隔符仍被拒绝。
+        for invalid in [
+            "x86_64-..-gnu",
+            "x86_64-.-gnu",
+            "..-linux-gnu",
+            "x86_64-unknown-linux-gnu/../evil",
+            "x86_64-unknown-linux-gnu\\evil",
+            "thumbv8m.main-",
+            "-thumbv8m.main-none",
+        ] {
+            assert!(
+                !RustToolchainConfig::is_valid_target(invalid),
+                "应当拒绝非法 target: {invalid}"
+            );
+        }
     }
 
     #[test]
@@ -398,6 +427,13 @@ mod tests {
         let valid_dirs = [
             ("/var/cache/albedollvm", "/var/cache/albedollvm"),
             ("/var/cache/albedollvm/", "/var/cache/albedollvm"),
+            // Path 语义下空格、非 ASCII 与 `+` / `@` 都是合法文件名字符。
+            ("/var/cache/albedollvm build", "/var/cache/albedollvm build"),
+            (
+                "/var/cache/albedollvm+cache@1",
+                "/var/cache/albedollvm+cache@1",
+            ),
+            ("/var/cache/缓存目录", "/var/cache/缓存目录"),
         ];
         for (input, expected) in valid_dirs {
             let mut cfg = RustToolchainConfig {
@@ -455,6 +491,8 @@ mod tests {
             "/tmp/.",
             "/var/cache/../outside",
             "/../outside",
+            "/tmp//sub",
+            "/tmp/\0sub",
             r"C:\cache\..\outside",
             "C:/cache/./outside",
             r"\\server\share\..\outside",
@@ -564,20 +602,13 @@ mod tests {
             "wasm32-wasip1",
         ] {
             assert!(RustToolchainConfig::is_valid_target(target));
-            assert!(
-                !RustToolchainConfig::is_valid_toolchain(target),
-                "target '{target}' 不应通过 toolchain 校验"
-            );
         }
+        // 通道名 + target 的混合串可以当作自定义工具链名，但绝不能通过 target 校验。
         for mixed in [
             "stable-x86_64-unknown-linux-gnu",
             "1.98.0-x86_64-pc-windows-msvc",
             "nightly-2026-04-02-aarch64-apple-darwin",
         ] {
-            assert!(
-                !RustToolchainConfig::is_valid_toolchain(mixed),
-                "混合串 '{mixed}' 不应通过 toolchain 校验"
-            );
             assert!(
                 !RustToolchainConfig::is_valid_target(mixed),
                 "混合串 '{mixed}' 不应通过 target 校验"
@@ -597,8 +628,12 @@ mod tests {
             "--target=x86_64-unknown-linux-gnu",
             "-C",
             "../my-toolchain",
-            "nightly-2026-04-2", // 日期格式错误
-            "custom_arbitrary_name",
+            // 空白 / 控制字符与选项前缀仍被拒绝。
+            "toolchain with space",
+            "toolchain\twith\ttab",
+            "-leading-dash",
+            "+leading-plus",
+            "custom/arbitrary",
         ];
         for bad in malicious_cases {
             assert!(
@@ -634,13 +669,20 @@ mod tests {
             ".cache/rs2ir_target",
             r"C:relative\cache",
             r"\\server",
-            r"\\server\\cache",
-            "C:/cache\\mixed",
         ];
         for bad_dir in malicious_dirs {
             assert!(
                 !RustToolchainConfig::is_valid_target_dir(bad_dir),
                 "应当拦截非法 target_dir 输入: {bad_dir}"
+            );
+        }
+
+        // 两种分隔符混用在 Windows 上是合法 Path，在非 Windows 宿主上则不是绝对路径。
+        for mixed in [r"\\server\\cache", "C:/cache\\mixed"] {
+            assert_eq!(
+                RustToolchainConfig::is_valid_target_dir(mixed),
+                cfg!(windows),
+                "混合分隔符路径 {mixed:?} 仅在 Windows 宿主上合法"
             );
         }
         let absolute = "/var/cache/albedollvm";

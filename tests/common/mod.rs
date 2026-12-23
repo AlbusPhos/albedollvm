@@ -125,7 +125,27 @@ pub fn cargo_demo_nostartfiles(pass: &str) -> PathBuf {
     pass_dir(pass).join("demo_cargo_nostartfiles")
 }
 
+/// 宿主默认目标三元组。
+///
+/// 优先读取 `rustc -vV` 的 `host:` 行：musl 发行版、自定义 rustc 等环境无法用
+/// `cfg!` 穷举。rustc 不可用时退回按 `cfg!` 推导。
 pub fn default_target() -> &'static str {
+    static HOST: LazyLock<Option<String>> = LazyLock::new(|| {
+        let output = Command::new("rustc").arg("-vV").output().ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        text.lines().find_map(|line| {
+            let host = line.strip_prefix("host: ")?.trim();
+            (!host.is_empty() && !host.chars().any(char::is_whitespace)).then(|| host.to_owned())
+        })
+    });
+    HOST.as_deref().unwrap_or_else(fallback_target)
+}
+
+/// `rustc` 不可用时按编译期 `cfg!` 推导宿主三元组。
+fn fallback_target() -> &'static str {
     if cfg!(target_os = "windows") {
         // Windows 宿主默认使用 rustup MSVC 工具链；GNU 交叉目标由 WINDOWS_GNU_TARGET 显式指定。
         if cfg!(target_arch = "aarch64") {
@@ -195,8 +215,26 @@ fn declared_rust_toolchain_target(content: &str) -> Option<String> {
 }
 
 /// 获取插件 dylib；整个测试生命周期只构建一次。
+///
+/// 原生 Windows 无法加载插件（见 [`assert_loading_supported`]），会在此快速失败。
 pub fn get_plugin_dylib() -> &'static Path {
+    assert_loading_supported();
     &PLUGIN_DYLIB_PATH
+}
+
+/// 加载型测试的平台门控。
+///
+/// Windows 无未解析符号机制，插件必须静态链接 LLVM；静态副本与宿主 rustc / opt 的
+/// LLVM 构成双实例，加载后会堆损坏。原生 Windows 只支持 `cargo test --lib`，
+/// 加载型测试须在 Linux / macOS（交叉或 Wine）或 WSL2（`OLLVM_TEST_WSL2=1`）中运行。
+fn assert_loading_supported() {
+    if cfg!(windows) && !cfg!(albedollvm_wsl2) {
+        panic!(
+            "原生 Windows 不支持加载 LLVM 插件的测试（静态链接的 LLVM 与宿主 rustc/opt 双实例会堆损坏）；\
+             请运行 `cargo test --lib`，或在 WSL2 中设置 OLLVM_TEST_WSL2=1 后运行，\
+             或改用 Linux / macOS 的交叉编译测试。"
+        );
+    }
 }
 
 enum ExecFailure {
@@ -562,8 +600,11 @@ pub fn build_demo_with(opts: CargoBuildOptions<'_>) -> PathBuf {
     build_cargo_project(opts)
 }
 
-/// 使用匹配的工具链 + `-Z build-std` 编译任意测试工程，返回产物二进制路径。
-/// 插件或构建配置变化会使对应 target 目录整体重建。
+/// 使用匹配的工具链编译任意测试工程，返回产物二进制路径。
+///
+/// 仅当目标标准库未安装（或设置了 `OLLVM_TEST_FORCE_BUILD_STD`）时才追加
+/// `-Z build-std`，避免为已安装的 std 重复编译标准库。插件或构建配置变化会使对应
+/// target 目录整体重建。
 pub fn build_cargo_project(opts: CargoBuildOptions<'_>) -> PathBuf {
     let CargoBuildOptions {
         project_dir,
@@ -578,12 +619,21 @@ pub fn build_cargo_project(opts: CargoBuildOptions<'_>) -> PathBuf {
         no_default_features,
     } = opts;
     let root = manifest_dir();
-    // 先完成工具链选择：缺少 rust-src 时在构建插件前就给出明确错误。
-    let toolchain = format!("+{}", test_toolchain_for_build_std());
-    let plugin = get_plugin_dylib();
     let target = target.map(ToOwned::to_owned).unwrap_or_else(|| {
         env::var("OLLVM_TEST_TARGET").unwrap_or_else(|_| default_target().to_string())
     });
+    // `-Z build-std` 需要 rust-src；仅在目标 std 缺失或显式强制时启用。
+    let force_build_std =
+        env::var("OLLVM_TEST_FORCE_BUILD_STD").is_ok_and(|value| !value.is_empty() && value != "0");
+    let use_build_std =
+        force_build_std || !toolchain::target_std_installed(test_toolchain(), &target);
+    let toolchain_name = if use_build_std {
+        test_toolchain_for_build_std()
+    } else {
+        test_toolchain()
+    };
+    let toolchain = format!("+{toolchain_name}");
+    let plugin = get_plugin_dylib();
 
     let target_dir = root.join(format!(
         "target/test-{package}-llvm{LLVM_VERSION_MAJOR}-{suite_tag}"
@@ -678,17 +728,11 @@ pub fn build_cargo_project(opts: CargoBuildOptions<'_>) -> PathBuf {
     }
 
     let mut build_cmd = Command::new("cargo");
-    build_cmd.args([
-        toolchain.as_str(),
-        "build",
-        "-Z",
-        "build-std=std,panic_abort,core,alloc",
-        "--locked",
-        "--profile",
-        profile,
-        "--target",
-        &target,
-    ]);
+    build_cmd.args([toolchain.as_str(), "build"]);
+    if use_build_std {
+        build_cmd.args(["-Z", "build-std=std,panic_abort,core,alloc"]);
+    }
+    build_cmd.args(["--locked", "--profile", profile, "--target", &target]);
     if !cargo_features.is_empty() {
         build_cmd.arg("--features").arg(&features_joined);
     }

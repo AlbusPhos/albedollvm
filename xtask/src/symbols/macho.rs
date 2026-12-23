@@ -21,7 +21,11 @@ use super::util::{CollectedSymbols, ScanStats, add_macho_name, finish_collected,
 
 /// 从 macOS SDK 的 `.tbd` 收集导出符号；默认仅扫 resolver auto-open 目录，
 /// `include_frameworks` 为 true 时额外扫描 Frameworks。
-pub(crate) fn collect_tbd_dir(root: &Path, include_frameworks: bool) -> Result<CollectedSymbols> {
+pub(crate) fn collect_tbd_dir(
+    root: &Path,
+    include_frameworks: bool,
+    max_skipped: usize,
+) -> Result<CollectedSymbols> {
     let mut symbols = BTreeSet::new();
     let mut stats = ScanStats::default();
     for entry in WalkDir::new(root).follow_links(false) {
@@ -46,13 +50,19 @@ pub(crate) fn collect_tbd_dir(root: &Path, include_frameworks: bool) -> Result<C
             Err(_) => stats.parse_failures += 1,
         }
     }
-    finish_collected(&format!("Mach-O SDK {}", root.display()), symbols, stats)
+    finish_collected(
+        &format!("Mach-O SDK {}", root.display()),
+        symbols,
+        stats,
+        max_skipped,
+    )
 }
 
 /// 直接从 Mach-O 文件收集导出符号（可选，主要供非 SDK 根目录使用）。
 pub(crate) fn collect_macho_root(
     root: &Path,
     include_frameworks: bool,
+    max_skipped: usize,
 ) -> Result<CollectedSymbols> {
     if !root.is_dir() {
         bail!("macOS 根目录不存在: {}", root.display());
@@ -75,7 +85,12 @@ pub(crate) fn collect_macho_root(
             collect_frameworks(&dir, &mut symbols, &mut stats)?;
         }
     }
-    finish_collected(&format!("Mach-O 根目录 {}", root.display()), symbols, stats)
+    finish_collected(
+        &format!("Mach-O 根目录 {}", root.display()),
+        symbols,
+        stats,
+        max_skipped,
+    )
 }
 
 fn in_resolver_scope(root: &Path, path: &Path, include_frameworks: bool) -> bool {
@@ -246,6 +261,7 @@ fn add_macho_exports(path: &Path, symbols: &mut BTreeSet<String>, stats: &mut Sc
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::symbols::util::MAX_SKIPPED_FILES;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -296,7 +312,7 @@ reexported-libraries:
         let lib_dir = root.join("usr/lib");
         fs::create_dir_all(&lib_dir).expect("创建 SDK 目录");
         fs::write(lib_dir.join("libbad.tbd"), [0xff, 0xfe, 0xfd]).expect("写入无效 UTF-8");
-        let err = collect_tbd_dir(&root, false).expect_err("损坏 .tbd 必须报错");
+        let err = collect_tbd_dir(&root, false, MAX_SKIPPED_FILES).expect_err("损坏 .tbd 必须报错");
         assert!(
             err.to_string().contains("解析失败"),
             "错误应当报告解析失败统计: {err}"
@@ -310,7 +326,8 @@ reexported-libraries:
         let lib_dir = root.join("usr/lib");
         fs::create_dir_all(&lib_dir).expect("创建根目录");
         fs::write(lib_dir.join("libbad.dylib"), b"not macho").expect("写入损坏 dylib");
-        let err = collect_macho_root(&root, false).expect_err("损坏 dylib 必须报错");
+        let err =
+            collect_macho_root(&root, false, MAX_SKIPPED_FILES).expect_err("损坏 dylib 必须报错");
         assert!(
             err.to_string().contains("解析失败"),
             "错误应当报告解析失败统计: {err}"

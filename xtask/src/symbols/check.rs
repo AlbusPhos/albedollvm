@@ -42,8 +42,8 @@ const ASSETS: &[Asset] = &[
         label: "Mach-O",
         file: MACHO_FILE,
         validate: is_c_abi_name,
-        min_count: 0,
-        allow_empty: true,
+        min_count: 5_000,
+        allow_empty: false,
     },
     Asset {
         label: "COFF",

@@ -47,7 +47,7 @@ Albedollvm 是一个以 `cdylib` 形式构建的 LLVM 树外 Pass 插件，通�
 
 ## 快速开始
 
-要求：Rust `1.92+`；nightly 工具链（`-Z llvm-plugins`）；LLVM 21 ~ 23，`rs2ir` 需要匹配的 Rust 工具链（`-Z build-std` 回退或端到端测试时还需 `rust-src`）。详见 [构建与 LLVM 版本](docs/building.md)。
+要求：Rust `1.92+`；nightly 工具链（`-Z llvm-plugins`）；LLVM 21 ~ 23，`rs2ir` 需要匹配的 Rust 工具链（目标标准库缺失触发 `-Z build-std` 回退时还需 `rust-src`）。详见 [构建与 LLVM 版本](docs/building.md)。
 
 ```bash
 cargo build --release   # 默认 llvm23；其他版本用 --no-default-features --features llvm2x

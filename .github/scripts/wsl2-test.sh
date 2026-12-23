@@ -25,6 +25,13 @@ mkdir -p "$work_dir"
 tar -C "$repo_src" --exclude=target --exclude=.git -cf - . | tar -C "$work_dir" -xf -
 cd "$work_dir"
 
+# 定向模式（WSL2_TEST_SCOPED=1）下空参数表示「没有 WSL2 目标」，必须直接跳过，
+# 不能落入下方的自动发现分支而跑完全部 WSL2 测试。
+if [ "${WSL2_TEST_SCOPED:-0}" = "1" ] && [ "$#" -eq 0 ]; then
+  echo "定向模式下没有 WSL2 测试目标，跳过"
+  exit 0
+fi
+
 # 参数为空时自动发现全部 WSL2 交叉测试目标，避免在 workflow 中重复维护列表；
 # 也可显式传入 --test <name> 只跑子集。
 if [ "$#" -eq 0 ]; then

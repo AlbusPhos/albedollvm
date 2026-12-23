@@ -8,7 +8,7 @@
 2. 当前工作目录下的 `ollvm.toml`；
 3. 都没有时使用内置默认值。
 
-显式配置读取或 TOML 解析失败时输出告警并直接回退内置默认配置（不会再尝试当前目录的 `ollvm.toml`）。配置在插件进程内通过 `LazyLock` 只加载一次，并依次调用各模块的 `finalize()` 做校验与归一。
+显式配置读取或 TOML 解析失败时输出 error 级日志（包含配置文件路径、首个错误行的行号 / 列号与内容摘要）并直接回退内置默认配置（不会再尝试当前目录的 `ollvm.toml`）。配置在插件进程内通过 `LazyLock` 只加载一次，并依次调用各模块的 `finalize()` 做校验与归一。
 
 所有配置结构体（顶层 `OllvmConfig`、各 Pass 配置段、`[[target_func.rules]]` 与各规则条目）均启用 `deny_unknown_fields`：出现未知字段时整份配置在 TOML 解析阶段即被拒绝并回退内置默认配置，不会静默忽略拼写错误或已移除字段。配置告警日志仅输出文件名、规则名 / 索引、长度与脱敏摘要，不回显完整路径、正则表达式或 Base64 原值。
 
@@ -47,9 +47,9 @@ talc_heap_size = 4194304            # 4096..=1 GiB，别名 heap_size
 
 | 字段 | 默认值 | 说明 |
 |---|---|---|
-| `toolchain` | `"stable"` | 合法形式：`stable`、`beta`、`nightly`（三者均可带 `-YYYY-MM-DD` 日期后缀）或版本号 `X.Y[.Z]`；可带前导 `+`；无效值告警并回退 `stable` |
-| `target` | 无 | 可选目标三元组（2~4 段）；空值视为未设置；交叉编译时必须与 Cargo `--target` 一致 |
-| `target_dir` | 临时目录下 `albedollvm/target_YYYY_MM_DD` | 必须是当前宿主平台支持的绝对路径（非 Windows 宿主仅接受 POSIX 绝对路径；Windows 宿主额外接受盘符与 UNC 路径），不能包含 `.` / `..` 段；非 Windows 宿主上的 Windows 盘符 / UNC 路径会被拒绝并回退默认目录；别名 `build_dir` |
+| `toolchain` | `"stable"` | 安全字符集 `[A-Za-z0-9._-]`，长度 1~64 字节，首字符不得为 `-` / `+`；可带前导 `+`；常见的 `stable` / `beta` / `nightly[-YYYY-MM-DD]` / `X.Y[.Z]` 与自定义工具链名（如 `my-toolchain`）均可，是否存在由 rustup 运行期裁决；无效值告警并回退 `stable` |
+| `target` | 无 | 可选目标三元组（2~4 段，每段以字母开头）；架构段允许 `.`（如 `thumbv8m.main-none-eabi`），但整体 `.` / `..` 段与路径分隔符仍被拒绝；空值视为未设置；交叉编译时必须与 Cargo `--target` 一致 |
+| `target_dir` | 临时目录下 `albedollvm/target_YYYY_MM_DD` | 必须是当前宿主平台支持的绝对路径（非 Windows 宿主仅接受 POSIX 绝对路径；Windows 宿主额外接受盘符与 UNC 路径），不得包含 NUL、空段或 `.` / `..` 段；空格、非 ASCII 与 `+` / `@` 等普通字符允许；非 Windows 宿主上的 Windows 盘符 / UNC 路径会被拒绝并回退默认目录；别名 `build_dir` |
 | `allocator` | `"talc"` | `"talc"` / `"libc"` / `"std"`；用于运行期桩生成的临时工程（`talc` / `libc` 为 no_std 工程） |
 | `talc_heap_size` | `4194304`（4 MiB） | `talc` 静态堆大小，合法范围 `4096` ~ `1073741824` 字节；别名 `heap_size` |
 
@@ -116,7 +116,7 @@ pred_level = "mixed"
 | `path` | 字符串或数组 | `[]` | 模块 / 命名空间 / 类型路径段列表 |
 | `passes` | Pass 名 → 专有配置表 | `{}` | 生效 Pass 及其覆盖配置（别名 `pass`）；为空表示全部 Pass 通配 |
 | `exclude` | `bool` | `false` | 排除规则；命中后优先于启用规则 |
-| `scope` | 字符串 | `"any"` | `any` / `import`（别名 `imports`、`external`）/ `definition`（别名 `declaration`、`def`、`defined`） |
+| `scope` | 字符串 | `"any"` | `any` / `import`（别名 `imports`、`external`）/ `definition`（别名 `declaration`、`def`、`defined`）/ `unspecified`（别名 `unknown`、`plain`，仅匹配无导入 / 定义上下文的普通符号） |
 
 `passes` 的键统一使用 snake_case（已发布版本中的 `BasicBlockSplit` 等 PascalCase 写法不再接受），与 `ModulePass::name()` / 日志展示用的 PascalCase `PASS_NAME` 解耦（例如规则键 `resolve_declare` 对应日志标签 `ResolveDeclare`，`basic_block_split` 对应 `BasicBlockSplit`，`control_flow_entanglement` 对应 `ControlFlowEntanglement`，`anti_disassembly` 对应 `AntiDisassembly`）；当前仅支持以下键：
 
@@ -136,13 +136,13 @@ pred_level = "mixed"
 |---|---|---|
 | `max_added_blocks` | `Option<usize>` | 单函数新增切分子块预算硬上限；`0` 表示不切分 |
 | `split_pct` | `Option<u8>` | 单函数目标新增块预算利用率（0..=100，越界截断）；`0` 表示不切分 |
-| `skip_total_blocks` | `Option<usize>` | 匹配函数原始基本块数上限；超过则整函数跳过，`0` 表示跳过所有非空函数 |
+| `skip_total_blocks` | `Option<usize>` | 匹配函数原始基本块数上限；超过则整函数跳过，`0` 表示无上限 |
 
 `control_flow_entanglement` 规则可覆盖字段（未设置字段继承全局 `[control_flow_entanglement]`）：
 
 | 字段 | 类型 | 说明 |
 |---|---|---|
-| `skip_total_blocks` | `Option<usize>` | 匹配函数原始基本块数上限；超过则整函数跳过，`0` 表示跳过所有非空函数 |
+| `skip_total_blocks` | `Option<usize>` | 匹配函数原始基本块数上限；超过则整函数跳过，`0` 表示无上限 |
 | `uncond_pct` | `Option<u8>` | 无条件 `br` 参与普通谓词守卫的概率（0..=100，越界截断） |
 | `pred_level` | `Option<"fast" / "medium" / "heavy" / "mixed">` | 不透明谓词强度层级 |
 | `real_block_pct` | `Option<u8>` | 假分支改用随机真实块作为目标的概率（0..=100，越界截断；未命中回退生成垃圾块） |
@@ -159,7 +159,7 @@ pred_level = "mixed"
 
 - `passes` 中的 Pass 名统一使用 snake_case 规则键；未知 Pass 键会在解析阶段报错；
 - `exclude = true` 的排除规则优先级高于启用规则；
-- 否则取第一条命中的启用规则；显式指定给其他 Pass 的符号会让当前 Pass 跳过；
+- 否则取第一条命中的启用规则；显式指定给其他 Pass 的符号会让当前 Pass 跳过；若首个命中的启用规则是全 Pass 通配、而后面的规则显式列出了当前 Pass，插件会告警提示后者不会生效（请把专用规则前置或合并规则）；
 - 同一规则中可同时列出多个 Pass，各 Pass 只读取自己的专有配置；
 - 未命中任何规则时返回 `Abstain`，交由 Pass 自身的 `other_pct` 概率参数决定；
 - `func` 与 `path` 均为空的规则会在 `finalize()` 中被忽略；`func` 与 `path` 各段在 `finalize()` 中做首尾空白裁剪，裁剪后为空的项会告警并丢弃（规则因此无目标的按空规则忽略）；Pass 专有配置按各自规则在 `finalize()` 中校验与截断。
@@ -168,4 +168,5 @@ pred_level = "mixed"
 
 配置结构体需使用 `#[serde(default)]` 并手写 `impl Default`，统一加 `deny_unknown_fields` 拒绝未知字段；校验与归一放在 `finalize()` 中（只告警并就地修正，禁止 panic）。完整规范见 [CONTRIBUTING.md](../CONTRIBUTING.md) §4.1。
 
-- 数值字段（`u8` / `usize` 及其可选规则覆盖字段）反序列化时接受越界或负数值并饱和截断（负数截为 0，`u8` 上限截为 255），随后由各配置段 `finalize()` 继续归一（如百分比截断至 `0..=100`）；只有语法或类型错误（如字符串写在整数字段）才会触发整份配置回退默认值。
+- 数值字段（`u8` / `usize` 及其可选规则覆盖字段）反序列化时接受越界或负数值并饱和截断，随后由各配置段 `finalize()` 继续归一（如百分比截断至 `0..=100`）；只有语法或类型错误（如字符串写在整数字段）才会触发整份配置回退默认值。
+- 负值不再静默截断：`u8` / `usize` 负值会告警并按 `0` 处理（阈值类字段的 `0` 表示「无上限」），`Option<u8>` 负值按 `0` 处理，`Option<usize>` 负值告警并回退为未设置（继承全局默认）。

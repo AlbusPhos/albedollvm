@@ -1,7 +1,7 @@
 [rust_toolchain]
 toolchain = "stable"                # 必须与所启用的 llvm* 特性匹配；stub_mem_builtins 需含 rust-src 的 nightly
 target = "x86_64-unknown-linux-gnu" # 可选，目标三元组：如 x86_64-unknown-linux-gnu / aarch64-apple-darwin
-target_dir = "/tmp/albedollvm" # 必须是当前平台支持的绝对路径（非 Windows 仅 POSIX；Windows 额外支持盘符 / UNC）；非法值回退默认临时目录（别名 build_dir）
+target_dir = "/tmp/albedollvm" # 必须是当前平台支持的绝对路径（非 Windows 仅 POSIX；Windows 额外支持盘符 / UNC），不得含 NUL / 空段 / `.` / `..` 段；非法值回退默认临时目录（别名 build_dir）
 
 [rust_remove_panic]
 enabled = true
@@ -59,12 +59,12 @@ enabled = true
 other_pct = 65           # 未命中 target_func 规则的函数参与切分的概率 (%)
 max_added_blocks = 96    # 单函数新增切分子块预算上限
 split_pct = 75           # 单函数目标新增块预算利用率 (%)；0 表示不切分
-skip_total_blocks = 4096 # 函数原始块数超过此值整函数跳过（安全阀）
+skip_total_blocks = 4096 # 函数原始块数超过此值整函数跳过（安全阀）；0 表示无上限
 
 [control_flow_entanglement]
 enabled = true
 other_pct = 65             # 未命中 target_func 规则的函数参与边纠缠的概率 (%)
-skip_total_blocks = 4096   # 函数原始块数超过此值整函数跳过（安全阀）
+skip_total_blocks = 4096   # 函数原始块数超过此值整函数跳过（安全阀）；0 表示无上限
 uncond_pct = 70            # 无条件 br 参与普通谓词守卫的概率 (%)
 cond_br_pct = 70           # 条件分支 br i1 参与 trampoline 纠缠的概率 (%)
 switch_pct = 70            # switch 目标 trampoline 纠缠的概率 (%)
@@ -76,7 +76,7 @@ real_block_pct = 75        # 假分支改用随机真实块作为目标概率 (%
 [control_flow_flattening]
 enabled = true
 other_pct = 65             # 未命中 target_func 规则时的函数抽样概率 (%)
-skip_total_blocks = 4096   # 函数基本块数超过此值整函数跳过
+skip_total_blocks = 4096   # 函数基本块数超过此值整函数跳过；0 表示无上限
 max_native_switch_cases = 2048 # 原生 switch case 数超过此值整函数跳过
 max_fix_stack_iters = 1024 # SSA 降级最大迭代次数（最低 2；0/1 修正为 2）
 decoy_cases_pct = 25       # 诱饵 case 数量占基本块数的百分比 (%)
@@ -101,7 +101,7 @@ asm_garbage = 12           # anti_disassembly!(garbage = ...) 垃圾字节基准
 [affine_encoding]
 enabled = true
 other_pct = 55             # 未命中 target_func 规则时的函数抽样概率 (%)
-skip_total_insts = 20000    # 函数原始指令数超过此值整函数跳过（0 表示跳过所有非空函数）
+skip_total_insts = 20000    # 函数原始指令数超过此值整函数跳过（0 表示无上限）
 max_replaced_insts = 4096  # 单函数最多替换的原始指令数
 encode_pct = 90            # 候选指令进入编码域的概率 (%)
 rekey_pct = 75             # 生成新密钥而非继承操作数密钥的概率 (%)
@@ -109,7 +109,7 @@ rekey_pct = 75             # 生成新密钥而非继承操作数密钥的概率
 [mixed_boolean_arithmetic]
 enabled = true
 other_pct = 55             # 未命中 target_func 规则时的函数抽样概率 (%)
-skip_total_insts = 20000    # 函数原始指令数超过此值整函数跳过（0 表示跳过所有非空函数）
+skip_total_insts = 20000    # 函数原始指令数超过此值整函数跳过（0 表示无上限）
 max_replaced_insts = 4096  # 单函数最多成功替换的原始候选指令数
 inst_pct = 80              # 候选二元/比较指令参与纯 MBA 替换的概率 (%)
 simd_enabled = true        # 是否启用整数向量（SIMD）指令的 MBA 替换

@@ -21,7 +21,7 @@ use super::util::{CollectedSymbols, ScanStats, add_coff_name, finish_collected};
 const SYSTEM_SUBDIRS: &[&str] = &["System32", "SysWOW64"];
 const PE_EXTENSIONS: &[&str] = &["dll", "drv", "ocx", "cpl"];
 
-pub(crate) fn collect_windows(root: &Path) -> Result<CollectedSymbols> {
+pub(crate) fn collect_windows(root: &Path, max_skipped: usize) -> Result<CollectedSymbols> {
     if !root.is_dir() {
         bail!("Windows 根目录不存在: {}", root.display());
     }
@@ -49,6 +49,7 @@ pub(crate) fn collect_windows(root: &Path) -> Result<CollectedSymbols> {
         &format!("COFF Windows 根目录 {}", root.display()),
         symbols,
         stats,
+        max_skipped,
     )
 }
 
@@ -109,6 +110,7 @@ fn add_pe_exports(path: &Path, symbols: &mut BTreeSet<String>, stats: &mut ScanS
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::symbols::util::MAX_SKIPPED_FILES;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -139,7 +141,7 @@ mod tests {
         let system32 = root.join("System32");
         fs::create_dir_all(&system32).expect("创建 System32");
         fs::write(system32.join("bad.dll"), b"not a PE image").expect("写入损坏 DLL");
-        let err = collect_windows(&root).expect_err("损坏 DLL 必须报错");
+        let err = collect_windows(&root, MAX_SKIPPED_FILES).expect_err("损坏 DLL 必须报错");
         assert!(
             err.to_string().contains("解析失败"),
             "错误应当报告解析失败统计: {err}"

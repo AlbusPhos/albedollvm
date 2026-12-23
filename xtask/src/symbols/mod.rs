@@ -23,7 +23,8 @@ use clap::{Args, Subcommand, ValueEnum};
 
 use check::{COFF_FILE, DENY_EXACT_FILE, DENY_PREFIX_FILE, ELF_FILE, MACHO_FILE};
 use util::{
-    ScanStats, add_coff_name, default_symbols_dir, is_c_abi_name, read_list, write_symbols,
+    MAX_SKIPPED_FILES, ScanStats, add_coff_name, default_symbols_dir, is_c_abi_name, read_list,
+    write_symbols,
 };
 
 #[derive(Debug, Subcommand)]
@@ -101,6 +102,9 @@ pub(crate) struct FetchArgs {
     /// 输出目录，默认 assets/symbols。
     #[arg(long)]
     out_dir: Option<PathBuf>,
+    /// 单个数据源允许跳过的最大文件数（解析失败不计入豁免）。
+    #[arg(long, default_value_t = MAX_SKIPPED_FILES)]
+    max_skipped_files: usize,
 }
 
 #[derive(Debug, Args)]
@@ -149,13 +153,11 @@ fn fetch(args: FetchArgs) -> Result<()> {
         }
         apply_deny(&mut symbols, &exact, &prefixes);
 
-        if platform != Platform::Macho {
-            ensure!(
-                !symbols.is_empty(),
-                "{} 数据源没有产出任何符号",
-                platform.label()
-            );
-        }
+        ensure!(
+            !symbols.is_empty(),
+            "{} 数据源没有产出任何符号",
+            platform.label()
+        );
 
         results.push((platform, symbols, stats));
     }
@@ -192,7 +194,7 @@ fn fetch_elf(args: &FetchArgs) -> Result<(BTreeSet<String>, ScanStats)> {
     let mut used = false;
 
     for root in &args.root {
-        let collected = elf::collect_system_root(root)?;
+        let collected = elf::collect_system_root(root, args.max_skipped_files)?;
         stats.merge(collected.stats);
         let count = merge_source(
             &mut symbols,
@@ -207,7 +209,7 @@ fn fetch_elf(args: &FetchArgs) -> Result<(BTreeSet<String>, ScanStats)> {
         used = true;
     }
     for dir in &args.extra_dir {
-        let collected = elf::collect_extra_dir(dir)?;
+        let collected = elf::collect_extra_dir(dir, args.max_skipped_files)?;
         stats.merge(collected.stats);
         let count = merge_source(
             &mut symbols,
@@ -222,7 +224,7 @@ fn fetch_elf(args: &FetchArgs) -> Result<(BTreeSet<String>, ScanStats)> {
         used = true;
     }
     if let Some(dir) = &args.ndk_dir {
-        let collected = elf::collect_ndk(dir)?;
+        let collected = elf::collect_ndk(dir, args.max_skipped_files)?;
         stats.merge(collected.stats);
         let count = merge_source(
             &mut symbols,
@@ -251,7 +253,7 @@ fn fetch_macho(args: &FetchArgs) -> Result<(BTreeSet<String>, ScanStats)> {
 
     if let Some(dir) = &args.macos_sdk {
         ensure!(dir.is_dir(), "macOS SDK 目录不存在: {}", dir.display());
-        let collected = macho::collect_tbd_dir(dir, args.macos_frameworks)?;
+        let collected = macho::collect_tbd_dir(dir, args.macos_frameworks, args.max_skipped_files)?;
         stats.merge(collected.stats);
         let count = merge_source(
             &mut symbols,
@@ -267,7 +269,8 @@ fn fetch_macho(args: &FetchArgs) -> Result<(BTreeSet<String>, ScanStats)> {
     }
     if let Some(dir) = &args.macos_root {
         ensure!(dir.is_dir(), "macOS 根目录不存在: {}", dir.display());
-        let collected = macho::collect_macho_root(dir, args.macos_frameworks)?;
+        let collected =
+            macho::collect_macho_root(dir, args.macos_frameworks, args.max_skipped_files)?;
         stats.merge(collected.stats);
         let count = merge_source(
             &mut symbols,
@@ -297,7 +300,7 @@ fn fetch_coff(args: &FetchArgs) -> Result<(BTreeSet<String>, ScanStats)> {
         .context("COFF 未指定数据源，请提供 --windows-root")?;
     ensure!(root.is_dir(), "Windows 根目录不存在: {}", root.display());
     let mut symbols = BTreeSet::new();
-    let collected = pe::collect_windows(root)?;
+    let collected = pe::collect_windows(root, args.max_skipped_files)?;
     let stats = collected.stats;
     merge_source(
         &mut symbols,

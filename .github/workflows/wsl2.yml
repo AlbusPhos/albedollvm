@@ -7,6 +7,11 @@ on:
         description: "cargo test 目标参数（留空运行全部 WSL2 测试）"
         required: false
         default: ""
+      scoped:
+        description: "test_args 是否由测试计划显式枚举（为 true 时空参数表示没有 WSL2 目标）"
+        required: false
+        type: boolean
+        default: false
   workflow_call:
     inputs:
       test_args:
@@ -14,6 +19,11 @@ on:
         required: false
         type: string
         default: ""
+      scoped:
+        description: "test_args 是否由测试计划显式枚举（为 true 时空参数表示没有 WSL2 目标）"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -81,6 +91,7 @@ jobs:
         shell: pwsh
         env:
           TEST_ARGS: ${{ inputs.test_args }}
+          WSL2_TEST_SCOPED: ${{ inputs.scoped }}
         run: |
           $ErrorActionPreference = "Stop"
           $distro = "Ubuntu-24.04"
