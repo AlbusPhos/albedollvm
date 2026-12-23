@@ -73,4 +73,4 @@ cargo +nightly build -Z build-std=std,panic_abort,core,alloc \
 - 在 `tests/passes/resolve_declare/demo_cargo` 的 `allow_crt` 模式上实测：除 CRT / 链接器符号外的导入全部消除，demo 运行期自检正常通过；严格模式使用 `demo_cargo_nostartfiles` + 自定义 `_start`，实测未定义动态符号严格为空（导入表由 harness 通过 `object` crate 解析）。
 - 自动加载会执行目标系统库的构造器 / `DllMain`；若部署要求严格“不改变模块集合”，应评估解析桩的 auto-open 行为。
 - 自定义 `_start` 绕过了 libc 启动流程，对依赖 `__environ` / `__libc_start_main` 初始化副作用的 std API 需逐项验证。
-- 符号白名单是符号选择的入口闸门，只有系统库白名单内的导出会进入后续规则 / 抽样；详见 [passes/resolve_declare.md](passes/resolve_declare.md) 与 [assets/symbols/README.md](../assets/symbols/README.md)。
+- 符号白名单是符号选择的默认入口闸门：`whitelist = "strict"`（默认）时只有系统库白名单内的导出会进入后续规则 / 抽样；`extra` 允许带显式 `resolve_declare` `target_func` 规则的符号绕过白名单；`off` 关闭白名单闸门。`deny-exact.txt` / `deny-prefixes.txt` 中的符号在所有模式下始终硬拒绝。详见 [passes/resolve_declare.md](passes/resolve_declare.md) 与 [assets/symbols/README.md](../assets/symbols/README.md)。

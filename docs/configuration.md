@@ -47,7 +47,7 @@ talc_heap_size = 4194304            # 4096..=1 GiB，别名 heap_size
 
 | 字段 | 默认值 | 说明 |
 |---|---|---|
-| `toolchain` | `"stable"` | 安全字符集 `[A-Za-z0-9._-]`，长度 1~64 字节，首字符不得为 `-` / `+`；可带前导 `+`；常见的 `stable` / `beta` / `nightly[-YYYY-MM-DD]` / `X.Y[.Z]` 与自定义工具链名（如 `my-toolchain`）均可，是否存在由 rustup 运行期裁决；无效值告警并回退 `stable` |
+| `toolchain` | `"stable"` | 安全字符集 `[A-Za-z0-9._-]`，长度 1~64 字节，首字符不得为 `-` / `+` / `.`，末字符不得为 `.`，并直接拒绝 `.` 与 `..`；常见的 `stable` / `beta` / `nightly[-YYYY-MM-DD]` / `X.Y[.Z]` 与自定义工具链名（如 `my-toolchain`）均可，是否存在由 rustup 运行期裁决；无效值告警并回退 `stable` |
 | `target` | 无 | 可选目标三元组（2~4 段，每段以字母开头）；架构段允许 `.`（如 `thumbv8m.main-none-eabi`），但整体 `.` / `..` 段与路径分隔符仍被拒绝；空值视为未设置；交叉编译时必须与 Cargo `--target` 一致 |
 | `target_dir` | 临时目录下 `albedollvm/target_YYYY_MM_DD` | 必须是当前宿主平台支持的绝对路径（非 Windows 宿主仅接受 POSIX 绝对路径；Windows 宿主额外接受盘符与 UNC 路径），不得包含 NUL、空段或 `.` / `..` 段；空格、非 ASCII 与 `+` / `@` 等普通字符允许；非 Windows 宿主上的 Windows 盘符 / UNC 路径会被拒绝并回退默认目录；别名 `build_dir` |
 | `allocator` | `"talc"` | `"talc"` / `"libc"` / `"std"`；用于运行期桩生成的临时工程（`talc` / `libc` 为 no_std 工程） |
@@ -172,7 +172,7 @@ pred_level = "mixed"
 
 | 配置段 | 字段 | 默认值 | 说明 |
 |---|---|---|---|
-| `[resolve_declare]` | `whitelist` | `"strict"` | 系统库白名单强制程度：`strict` / `extra` / `off` |
+| `[resolve_declare]` | `whitelist` | `"strict"` | 系统库白名单强制程度：`strict` / `extra` / `off`；`deny-exact.txt` / `deny-prefixes.txt` 中的符号（如 `__dso_handle`、`_start`）始终硬拒绝，优先于白名单命中与 `off` / `extra` 显式规则 |
 | `[resolve_declare]` | `resolve_dso_local` | `false` | 是否解析 `dso_local` 外部声明 |
 | `[resolve_declare]` | `resolve_delay_load` | `false` | 是否解析 COFF delayed-load 槽（`__imp_load_*`） |
 | `[rust_remove_panic]` | `redirect_indirect` | `false` | 把保留的 panic 声明的间接引用重定向到内部终止桩 |
@@ -192,4 +192,4 @@ pred_level = "mixed"
 配置结构体需使用 `#[serde(default)]` 并手写 `impl Default`，统一加 `deny_unknown_fields` 拒绝未知字段；校验与归一放在 `finalize()` 中（只告警并就地修正，禁止 panic）。完整规范见 [CONTRIBUTING.md](../CONTRIBUTING.md) §4.1。
 
 - 数值字段（`u8` / `usize` 及其可选规则覆盖字段）反序列化时接受越界或负数值并饱和截断，随后由各配置段 `finalize()` 继续归一（如百分比截断至 `0..=100`）；只有语法或类型错误（如字符串写在整数字段）才会触发整份配置回退默认值。
-- 负值不再静默截断：`u8` / `usize` 负值会告警并按 `0` 处理（`skip_total_blocks` 的 `0` 表示「无上限」，`skip_total_insts` 的 `0` 表示「跳过所有非空函数」），`Option<u8>` 负值按 `0` 处理，`Option<usize>` 负值告警并回退为未设置（继承全局默认）。
+- 负值不再静默截断：`u8` / `usize` 负值会告警并只说明「按 `0` 处理」（`0` 的具体含义由字段文档决定，例如 `skip_total_blocks = 0` 在 BBS / CFE / CFF 表示无上限，而 `skip_total_insts = 0` 表示跳过所有非空函数，`max_added_blocks = 0` 表示不处理站点）；`Option<u8>` 负值按 `0` 处理，`Option<usize>` 负值告警并回退为未设置（继承全局默认）。

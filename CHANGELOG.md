@@ -27,28 +27,31 @@
 - `[resolve_declare]` 新增 `whitelist`（`strict` / `extra` / `off`，默认 `strict`）、`resolve_dso_local`（默认 `false`）与 `resolve_delay_load`（默认 `false`）配置项。
 - `[rust_remove_panic]` 新增 `redirect_indirect`（默认 `false`），并接入 `target_func` 规则键 `rust_remove_panic`（规则级覆盖 `mode` / `exit_code`）。
 - `[affine_encoding]` 新增 `poison_refinement_enabled`（默认 `false`，规则可覆盖）；`[control_flow_flattening]` 新增 `max_total_switch_cases`（默认 `4096`，`0` 表示无上限，规则可覆盖）。
-- `[control_flow_entanglement]` 新增 `max_added_blocks`（默认 `384`，`0` 表示不处理站点，规则可覆盖）作为单函数新增块预算。
-- `[slice_obfuscation]` 新增 `max_bytes`（默认 `4096`，`0` 表示不限制）、`other_pct_wide`（默认 `0`）与规则级 `max_bytes`；`[anti_disassembly]` 新增 `entry_required`（默认 `true`）。
+- `[control_flow_entanglement]` 新增 `max_added_blocks`（默认 `384`，`0` 表示不处理站点，规则可覆盖）作为单函数新增块预算；`ControlFlowEntanglement` 按块支持 WinEH funclet（pad 入口块保持原样，普通 funclet 块可纠缠，守卫调用携带 `"funclet"` operand bundle，假边不跨 funclet）。
+- `[slice_obfuscation]` 新增 `max_bytes`（默认 `4096`，`0` 表示不限制）、`other_pct_wide`（默认 `0`）与规则级 `max_bytes`；支持浮点元素常量（按同宽整数位模式混淆）与规则级宽元素抽样；`[anti_disassembly]` 新增 `entry_required`（默认 `true`），模板函数按架构池化复用并允许在 funclet 与安全的中间块注入。
+- `MixedBooleanArithmetic` 新增整数 `select` 候选（展开为无 `sext` 的 `b ^ ((a ^ b) & c)` 等价式，条件为 `i1` 或 `<N x i1>`；非整数向量与形状不一致的 select 跳过）；`AffineEncoding` 覆盖 `i128` 与定长整数向量（`<N x iT>`，逐 lane 编码），PHI 统一分配 per-PHI 密钥，按块对 EH / `musttail` / operand bundle / 不可达块做边界解码门控。
+- `RemoveLeak` 递归擦除嵌套聚合常量与指令内联操作数，并支持按 ASCII 低字节擦除含 NUL 的 16/32/64 位宽字符序列；`ResolveDeclare` 为 thunk 参数复制类型属性（`byval` / `sret` / `byref` / `inreg` / `signext` / `zeroext` 等）并拒绝不安全的 `preallocated` / 变参跳板。
 
 ### Changed
 
 - **BREAKING**：`[basic_block_split]`、`[control_flow_entanglement]` 与 `[control_flow_flattening]` 的 `skip_total_blocks`（含 `target_func` 规则覆盖）`0` 语义由「跳过所有非空函数」改为「无上限」；需要跳过全部函数时请改用 `target_func` 排除规则。`[mixed_boolean_arithmetic]` / `[affine_encoding]` 的 `skip_total_insts = 0` 仍表示跳过所有非空函数。
-- **BREAKING**：移除 `[mixed_boolean_arithmetic]` 与 `[affine_encoding]` 的 `min_bitwidth`（含 `target_func` 规则覆盖）。两个 Pass 不再提供位宽门控，直接覆盖各自支持的全部位宽：MBA 覆盖所有整数标量与整数向量元素位宽；仿射编码覆盖 `2..=64` 位标量整数。请从配置中删除 `min_bitwidth`，否则 `deny_unknown_fields` 会导致整份配置解析失败并回退内置默认配置。
+- **BREAKING**：移除 `[mixed_boolean_arithmetic]` 与 `[affine_encoding]` 的 `min_bitwidth`（含 `target_func` 规则覆盖）。两个 Pass 不再提供位宽门控，直接覆盖各自支持的全部位宽：MBA 覆盖所有整数标量与整数向量元素位宽；仿射编码覆盖 `2..=128` 位标量整数与定长整数向量（可缩放向量与 `i1` 不编码）。请从配置中删除 `min_bitwidth`，否则 `deny_unknown_fields` 会导致整份配置解析失败并回退内置默认配置。
 - CI 的 Windows runner 升级至 `windows-2025`；原生 Windows 任务保持 `cargo test --lib`（静态链接 LLVM 的插件与宿主 LLVM 双实例，加载型测试不可行）。新增 WSL2 任务：在 WSL2 中加载 Linux 插件并交叉编译 `x86_64-pc-windows-gnu` 产物，再经 interop 在真实 Windows 上运行 e2e / stress 共 20 个 target。
 - 文档明确项目不追求也不保证可复现构建：各 Pass 允许使用运行期随机源进行多态随机化，相同源码、配置与工具链的多次构建可能生成不同 IR 与二进制产物，且当前不提供 `seed` 配置；同时保留「集合遍历顺序不得依赖 `HashMap`/`HashSet` 随机迭代顺序」的实现约定。
 - **BREAKING**：所有配置结构统一启用 `deny_unknown_fields`，未知字段现在会导致整份配置解析失败并回退内置默认配置（此前部分配置段静默忽略未知字段）；请清理拼写错误或失效字段。
 - 测试 harness：嵌套 Cargo 构建统一启用 `--locked`；rustflags 改用 `CARGO_ENCODED_RUSTFLAGS` 传递并保留宿主 flags；`opt` / 插件构建 / 端到端构建 / `cargo clean` 增加超时与输出尾部诊断；target 缓存加入覆盖构建参数与配置文件内容哈希的 `.config_stamp` 失效机制；`remove_leak` 与 `rust_remove_panic` 的 Cargo e2e / stress / 交叉测试改用自包含内联 TOML 配置。
-- `ControlFlowEntanglement` 限制单次真实块候选模拟次数（8）、新增单函数累计模拟预算（4096），并对超过 512 块的函数禁用真实块/假回边模拟；函数内新增块总量由 `max_added_blocks` 预算逐站点预留控制，预算不足时跳过该站点并记录日志。
+- **BREAKING**：`ControlFlowEntanglement` 原先基于 `skip_total_blocks` 的 2 倍增长上限改为独立的 `max_added_blocks`（默认 `384`，逐站点按最坏情况预留，预算不足时跳过该站点并记录日志）；同时限制单次真实块候选模拟次数（8）、新增单函数累计模拟预算（4096），并对超过 512 块的函数禁用真实块/假回边模拟。
 - `ControlFlowFlattening` 将 case 值查找改为只读哈希索引，降低入口/分发/终结符改写路径上的线性查找开销（行为不变）。
 - 语义压测样例 `stress_cargo` 新增内嵌字节码 VM / 解释器负载，覆盖 CRC32 差分、宿主 FFI 回调、VM 符号导出嵌套调用、寄存器视图与错误语义检查。
 - rs2ir：临时 Cargo 工程清单加入空 `[workspace]` 表；锁定缓存按 `extra_deps` 哈希隔离；恢复锁缓存后以 `--locked` 构建，失败时清理失效缓存并去 `--locked` 重试重建；`OLLVM_TEST_TARGET` 非法值告警并忽略；cargo/rustc 命令增加 600 秒超时；`mem_builtins` 编译失败不再永久缓存；构建根目录、`target_cache` 与单元目录增加 canonicalize / 独占创建 / 符号链接防护。
 - 根 `build.rs` 按启用 LLVM 特性选择对应 `LLVM_SYS_*_PREFIX` 并输出 `rerun-if-env-changed`；符号资产构建期校验与 `cargo xtask symbols check` 对齐，并补充 deny 清单检查。
 - `xtask symbols fetch` 统计并报告跳过文件 / 解析失败，解析失败或跳过超阈值时拒绝产出白名单；`write_symbols` 改为原子替换（写盘失败不再丢失旧资产）。
 - **BREAKING**：移除 `xtask symbols import-legacy` 子命令，仅保留 `symbols fetch` 与 `symbols check`。
-- `[rust_toolchain]` 校验按安全边界放宽并统一为 Path 语义：`toolchain` 接受安全字符集 `[A-Za-z0-9._-]`（1~64 字节，首字符不得为 `-` / `+`），允许 `my-toolchain` 等自定义名；`target` 允许架构段内出现 `.`（`thumbv8m.main` / `thumbv8m.base`），仍拒绝整体 `.` / `..` 段与路径分隔符；`target_dir` 改为按 `Path` 语义校验（当前宿主平台的绝对路径、无 NUL / 空段 / `.` / `..` 段），空格、非 ASCII 与 `+` / `@` 等普通字符不再被拒绝。
+- `[rust_toolchain]` 校验按安全边界放宽并统一为 Path 语义：`toolchain` 接受安全字符集 `[A-Za-z0-9._-]`（1~64 字节，首字符不得为 `-` / `+` / `.`，末字符不得为 `.`，并拒绝 `.` / `..`），允许 `my-toolchain` 等自定义名；`target` 允许架构段内出现 `.`（`thumbv8m.main` / `thumbv8m.base`），仍拒绝整体 `.` / `..` 段与路径分隔符；`target_dir` 改为按 `Path` 语义校验（当前宿主平台的绝对路径、无 NUL / 空段 / `.` / `..` 段），空格、非 ASCII 与 `+` / `@` 等普通字符不再被拒绝。
 - `target_func` 规则引擎：`scope` 新增 `unspecified`（别名 `unknown` / `plain`）；路径段解析不再受 64 段上限截断；首个命中的全 Pass 通配规则遮蔽后续专用规则时输出告警，提示专用配置不会生效。
 - 配置解析失败改为 error 级日志，并输出配置文件路径、首个错误行的行号 / 列号与内容摘要（超长行截断），便于直接定位拼写或类型错误。
 - `SymbolTarget::from_triple` 现在把 `*-uefi` 与 `*-cygwin` 也识别为 COFF（PE 目标文件格式），并修正原先的 `cygnus` 笔误；WebAssembly 目标不再借用 ELF / Mach-O / COFF 白名单并集（wasm 没有系统动态库解析）。
+- `BasicBlockSplit` 放宽可切分范围：入口块把 `alloca` / `llvm.localescape` / `llvm.stackprotector` / `llvm.coro.*` 钉在块首之后才切分，不再整函数跳过；`invoke` / `callbr` / `indirectbr` / `resume` 终结符与 `musttail` 留在尾段，landingpad / catchpad / cleanuppad 保持块首并允许切分其后缀；`catchswitch` 块仍不切分，最小可切块指令阈值降为 4。
 - 测试 harness：`-Z build-std` 仅在目标标准库未安装时启用（按 `(toolchain, target)` 探测 `<target-libdir>` 并进程内缓存），可用 `OLLVM_TEST_FORCE_BUILD_STD=1` 强制；`default_target()` 改用 `rustc -vV` 的 `host:` 三元组（rustc 不可用时回退编译期推导）；原生 Windows 上 `run_opt` / `get_plugin_dylib` 快速失败并给出运行 `--lib`、WSL2 或交叉测试的指引。
 - 工具链规则表的版本区间改为半开区间 `[start, next_start)`，上界由下一个 LLVM 版本的起点推导；CI 的 MSRV 任务改用 LLVM 21 验证（Rust 1.92 自带 LLVM 21），Linux LLVM 21 测试任务强制启用 `-Z build-std` 以保留全量覆盖。
 - WSL2 测试计划新增 `wsl2_scoped` 标志：定向模式下没有 WSL2 目标时直接跳过任务，不再把空参数解释为「运行全部 WSL2 测试」。
@@ -57,21 +60,21 @@
 ### Fixed
 
 - 修复 macOS CI 全局 `OLLVM_TEST_TARGET` 覆盖 IR 用例内联 TOML 中显式 `[rust_toolchain].target`、在严格目标 triple 校验下导致 `AntiDisassembly` AArch64 等用例跳过注入失败的问题；`run_opt` 现对显式声明目标的用例移除继承的 `OLLVM_TEST_TARGET`，并将 `opt` 超时放宽到 300 秒以覆盖跨目标 `-Z build-std` 首次编译。
-- 修复 `RemoveLeak` 将非 i8 的 `ConstantDataArray`（如 `[4 x i32]`）或 `zeroinitializer` / `undef` 初始化器误当字符串取字节，导致 LLVM 断言、进程崩溃或写出与全局类型不匹配初始化器的问题；现仅处理 i8 字符串常量，其余全局保持原样。
+- 修复 `RemoveLeak` 将非 i8 的 `ConstantDataArray`（如 `[4 x i32]`）或 `zeroinitializer` / `undef` / `poison` 初始化器误当字符串取字节，导致 LLVM 断言、进程崩溃或写出与全局类型不匹配初始化器的问题；现递归擦除嵌套聚合常量与指令内联操作数，宽整数（16/32/64 位）序列仅在整段可映射为 ASCII 且含 `0` 码元时按低字节擦除（无 NUL 的小整数序列保持原样），命中具名结构体时按原类型重建（`LLVMConstNamedStruct`），写入前核对类型不一致则跳过并告警，其余全局与可扩展向量保持原样。
 - 修复 `RemoveLeak` 的 `min_len` / `max_len` 错误约束整串长度导致短模式（如 `.llvm.`、`punycode{}`、`Tokio `）漏擦、超过 1024 字节的长串内路径被整体跳过的问题；现改为按正则匹配跨度判定，并同步校准内置规则长度下界。
 - 修复 `RemoveLeak` 同名自定义规则校验失败（空 regex、编译失败或长度非法）时内置规则已被提前删除且不再恢复的问题；现先校验自定义规则，仅以有效规则在原位置覆盖内置规则。
 - 修复 `RemoveLeak` 改写全局初始化器后仍保留 `GlobalsAA` 与函数分析缓存的问题；发生清理时现返回 `PreservedAnalyses::None()`。
 - 修复 `RustRemovePanic` 在非 C 调用约定（如 `fastcc`）的 panic 调用点沿用原调用约定调用 `exit` / `llvm.trap` 的问题；现统一使用被调函数调用约定。
 - 修复 `SliceObfuscation` 无法识别 `[N x i128]` 常量数组（LLVM 中表示为 `ConstantArray` 而非 `ConstantDataArray`）的问题，`width = 128` 规则现可正常命中并混淆。
 - 修复 `SliceObfuscation` 无法混淆经 `ConstantExpr`（如非零偏移 GEP）间接引用的常量数组、且链接失败路径返回 `PreservedAnalyses::All` 的问题；现以运行期解密调用为叶子物化 ConstantExpr 为普通指令，并保守作废分析。
-- 修复 `SliceObfuscation` Lazy 堆缓冲区仅自然对齐、但经 GEP 派生链的超对齐 Load/Store 与调用参数 `align` 属性未降级的问题（可能触发对齐假设 UB / SIGSEGV）；现沿指针派生链统一降级到自然对齐。
+- 修复 `SliceObfuscation` Lazy 堆缓冲区仅自然对齐、但经 GEP 派生链的超对齐 Load/Store 与调用参数 `align` 属性未降级的问题（可能触发对齐假设 UB / SIGSEGV）。现以带节点预算的工作表先扫描指针派生链（覆盖 GEP、PHI、select、`ptrtoint` 后再 `inttoptr` 的 load、`<N x ptr>` 向量 GEP 后再 `extractelement` 的 load），再在替换引用前降级：load/store/atomicrmw/cmpxchg 的 align 不低于访问类型大小，`llvm.memcpy/memmove/memset.element.unordered.atomic` 的 align 属性必须保留且不小于元素大小；跟不住的操作码、超预算、对齐不足，或 `byval` / `inalloca` / `sret` / `preallocated` 实参，使整段常量保持原样（栈模式也拒绝这些 ABI 敏感实参，避免栈清零毁掉 `sret` 结果）。
 - 修复 rs2ir 生成模块与宿主模块 target triple / DataLayout 不一致时仍强行覆盖并链接、可能产出错误布局 IR 的问题；现于链接前校验并拒绝不匹配模块（同样覆盖 `AntiDisassembly` 等 rs2ir Pass）。
-- 修复 `ControlFlowFlattening` 未跳过含不可达基本块或 `llvm.experimental.deoptimize` 调用的函数、导致合法输入被改写为 verifier 非法 IR 或破坏 deopt 约束的问题；入口回边检查前移至规划阶段，复用已有 `_llvm_cff_*` helper 时校验签名（不匹配则告警并跳过平坦化）。
+- 修复 `ControlFlowFlattening` 未跳过含不可达基本块或 `llvm.experimental.deoptimize` 调用的函数、导致合法输入被改写为 verifier 非法 IR 或破坏 deopt 约束的问题：入口回边检查前移至规划阶段，先删除可安全移除的不可达块（含 EH 指令或 `blockaddress` 引用时跳过）；`deoptimize` 仅在返回值只用于紧邻 `ret` 时精确豁免；复用已有 `_llvm_cff_*` helper 时校验签名，不匹配或定义不全时改为链接新的 internal helper 而不是放弃平坦化。EH 岛（landingpad / WinEH funclet / invoke 桥接）按原 CFG 保持岛内终结符；动态 alloca 留在入口；`musttail` 调用允许平坦化但保持与 `ret` 相邻；新增 `max_total_switch_cases`。超过 512 块且含 EH pad 的函数在任何改写前跳过；删除不可达块后发生跳过时仍返回 `PreservedAnalyses::None`。
 - 修复 `ControlFlowEntanglement` 对向量整数除/取模克隆出零除数、以及浮点转整数使用越界 `1.0` 导致 twin 运行期路径产生 UB/poison 的问题；现定长向量按元素角色逐 lane 合成 splat 常量，并区分非零浮点分母与范围内转换输入。
 - 修复 `ControlFlowEntanglement` 对模块级幽灵状态使用非原子 volatile 访问（并发调用同一函数构成数据竞争 UB）且未移除被改写函数 `readnone` / `readonly` / `memory(...)` 等矛盾属性的问题；现改用 atomic monotonic + volatile 访问并剥离不兼容的内存/副作用属性。
 - 修复 `ControlFlowEntanglement` 克隆带 `inalloca` / `swifterror` 等 ABI 敏感参数属性或非 C 调用约定的调用并替换实参为 scratch 缓冲区、产出 verifier 非法 IR 的问题；现仅克隆 C 约定、无 ABI 敏感属性且对齐要求不超过 scratch 缓冲区的调用。
 - 修复 `BasicBlockSplit` 切分含 `llvm.localescape` 的入口块导致该入口专用 intrinsic 被移入子块、输出非法 IR 的问题；现跳过此类函数。
-- 修复 `ControlFlowEntanglement` 未识别 WinEH funclet 区域（仅检查 token 结果类型，漏掉 token 操作数）、可能在 funclet 内注入不带 `"funclet"` operand bundle 的谓词调用或跨 funclet 假边的问题；现整函数跳过含 funclet/token 指令的函数，并扩展 `block_has_token` 检查操作数 token。
+- 修复 `ControlFlowEntanglement` 未识别 WinEH funclet 区域（仅检查 token 结果类型，漏掉 token 操作数）、可能注入不带 `"funclet"` operand bundle 的谓词调用或跨 funclet 假边的问题；现按块处理 WinEH funclet：pad 入口块保持只读，普通 funclet 块内可纠缠，`catchret` / `cleanupret` 的延续块继承 catchswitch/cleanuppad 的 parent pad（`token none` 为无色），守卫调用携带正确的 `"funclet"` bundle，假边限制在同一 funclet 区域，`block_has_token` 同时检查操作数 token；垃圾块终结符落地后失效支配缓存。
 - 修复 `MixedBooleanArithmetic` 仅对字面 `undef`/`poison` 插入 `freeze`、派生 undef（如 PHI/select 结果）在 MBA 展开中被重复求值导致误编译的问题；现对所有非常量操作数无条件 `freeze`，并在失败路径仍返回 `PreservedAnalyses::None`。
 - 修复 `AffineEncoding` 在重编码结果位型恰为已有编码 SSA 值时覆盖其密钥映射导致后续使用者按错误密钥解码的问题；冲突时现复制独立 SSA 值并绑定新密钥，同时清理被替换指令的过期缓存。
 - 修复 `AffineEncoding` 将 i64 大移位量常量截断为 `u32` 后误判为合法移位并改写的问题，以及未跳过不可达块、失败路径已插入指令仍按未修改返回 `PreservedAnalyses::All` 的问题。
@@ -91,6 +94,12 @@
 - 修复 `ir_utils::for_each_user` 预取 `Use*` 在回调删除当前 User 时可能访问悬垂指针的问题；现先快照 User 再回调。
 - 修复 ThinLTO GUID 与 LLVM `GlobalValue::getGUID()`（MD5 前 8 字节小端 u64）不一致及链接后按名称补 GUID 可能漏补/命中错误对象的问题，现于链接前直接为源模块定义写入 `!guid`。
 - 修复根 `ollvm.toml` 中 `[basic_block_split]` 的 `max_added_blocks` / `split_pct` / `skip_total_blocks` 示例值与源码及文档默认值不同步的问题（同步为 `96` / `75` / `4096`）。
+- 修复 `RustRemovePanic` 同一基本块多个直接 panic 调用按 Use 链表顺序改写时，`change_to_unreachable` 删除后续指令导致快照项悬空并触发 `Call instruction must have a parent BasicBlock` 中止的问题；现按基本块指令顺序从后往前改写并跳过已脱离基本块的指令。`is_panic_leaf` 不再使用 `starts_with("panic")`，`std::thread::panicking` 等 `panicking` 叶子不再被误认作 panic 入口；预过滤增加 `alloc_error`，无 `::` 的 `no_mangle` 符号（如 `__rust_alloc_error_handler`）按叶子表直接识别。终止符号类型不兼容时改为生成带 `call void @llvm.trap()` + `unreachable` 函数体的 `define internal` 专有符号，不再留下没有函数体的外部 `declare`。
+- 修复 `ConstantExpr` 节点预算耗尽被当成「不引用目标」，导致 `add` / `sub` 一侧已物化为运行期值而另一侧仍残留引用原声明的 `ConstantExpr` 的静默半替换问题；预算耗尽现整次物化失败并删除已插入指令，支持 `add` / `sub` / `trunc` 等物化，调用方仅在完整成功时替换用户。
+- 修复 `ControlFlowFlattening` 在超过 512 块的含 EH pad 函数上把空集当作「没有 cleanup」而放行未闭环检查的问题；现超过 cleanup 分析上限且含 EH pad 时在平坦化前跳过，且 `pad_dominated_blocks` 以显式失败信号区分「算不了」。删除不可达块后因形状门控跳过的路径现正确传出 `modified`，不再在 IR 已修改时返回 `PreservedAnalyses::All`；规则级 `skip_total_blocks` 负值改为回退为未设置并继承全局上限（全局负值仍按 `0` 即无上限告警）。
+- 修复配置负值告警对所有阈值都写死「0 表示无上限」的误导（`skip_total_insts = 0` 是跳过全部非空函数，`max_added_blocks = 0` 是不处理站点）；`[rust_toolchain].toolchain` 直接拒绝 `.` / `..` 与首尾为 `.` 的名字；`deny-exact.txt` / `deny-prefixes.txt` 在运行期对原名、查询名、回退名与候选名硬拒绝，优先于白名单命中、`whitelist = "off"` 与 `extra` 显式规则。仿射编码的 `trunc` 仅在编码成功并确定改写后清除 `nsw` / `nuw` 标志，失败路径保持原标志且不误报已修改。
+- 修复 `AffineEncoding` 读取 `i128` 常量经 `LLVMConstIntGetZExtValue` 截断低 64 位的问题（`> 64` 位走有符号十进制重解析并掩码）；其自身 PHI 统一密钥与 `poison_refinement_enabled` 的非法 poison 标志交互见上文。
+- 修复 WSL2 定向跳过只认 `WSL2_TEST_SCOPED=1`、而 workflow 传入布尔值且未转发给 WSL 导致空参数跑完全部测试的问题；脚本现同时接受 `--scoped` 参数与 `1` / `true` 环境变量，workflow 显式传参。
 
 ### Security
 

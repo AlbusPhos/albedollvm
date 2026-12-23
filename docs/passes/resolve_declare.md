@@ -59,7 +59,7 @@ resolve_delay_load = false
 | COFF（Windows，x86_64 / aarch64） | 普通函数、`__imp_*` 导入指针槽 | 支持；白名单为 `coff.symbols` |
 | COFF（Windows，x86） | 额外支持 `_foo` / `_foo@12` 修饰名回退 | 支持；`alt_name()` 参与白名单 |
 | WebAssembly | - | 入口早退：没有 `dlsym` / `GetProcAddress` 语义，模块保持原样 |
-| 未声明三元组 | - | 按通用（ELF）语义继续，日志提示 |
+| 未声明三元组 | - | 按未知目标继续（白名单查询取 ELF / Mach-O / COFF 并集），日志提示 |
 
 `stub_mem_builtins` 目前在 Windows 目标上不注入 `compiler_builtins::mem`。
 
