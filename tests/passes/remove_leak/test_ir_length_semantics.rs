@@ -11,7 +11,8 @@
 //
 // 场景：min_len / max_len 约束正则匹配跨度而非整串长度。
 // - 内置短模式在短串中按匹配跨度命中；位于超 1024 字节长串中的路径仍按跨度命中；
-// - 自定义规则中超过 max_len 的匹配保持原样，落在区间内的匹配被擦除。
+// - 自定义规则中超过 max_len 的匹配保持原样，落在区间内的匹配被擦除；
+// - 子串预筛只收紧整串长度快筛，不得抬高用户 min_len 而丢弃子串之外的短匹配。
 
 #[path = "../../common/mod.rs"]
 mod common;
@@ -29,18 +30,26 @@ fn run() {
         max_len = 10
         substrings = ["XTOKEN"]
         regex = 'XTOKEN[0-9]*'
+
+        [[remove_leak.rules]]
+        name = "PrefilterNotMinLen"
+        min_len = 3
+        max_len = 10
+        substrings = ["PREF"]
+        regex = 'PREF|ab[0-9]'
     "#;
 
     let (ir, logs) = common::run_opt("remove_leak", "length_semantics.ll", "rl,verify", toml);
 
     assert!(
-        logs.contains("已清理 5 个敏感字符串常量。"),
-        "短期望 5 个全局被清理，日志：\n{logs}"
+        logs.contains("已清理 6 个敏感字符串常量。"),
+        "期望 6 个全局被清理，日志：\n{logs}"
     );
     assert!(!ir.contains(".llvm."));
     assert!(!ir.contains("punycode{}"));
     assert!(!ir.contains("Tokio "));
     assert!(!ir.contains("src/very/long/path.rs"));
+    assert!(!ir.contains("ab1"), "短于预筛子串的匹配也必须擦除：\n{ir}");
     let ok_token_line = ir
         .lines()
         .find(|line| line.contains("@ok_token ="))

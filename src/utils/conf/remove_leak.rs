@@ -88,7 +88,7 @@ impl RemoveLeakConfig {
         self.global_min_len = self
             .rules
             .iter()
-            .map(|r| r.min_len)
+            .map(|r| r.prefilter_min_len)
             .min()
             .unwrap_or(usize::MAX);
     }
@@ -193,6 +193,12 @@ pub struct LeakRuleConfig {
     compiled_substrings: Vec<Finder<'static>>,
     #[serde(skip)]
     compiled_regex: Option<BytesRegex>,
+    /// 子串预筛下界：`max(用户 min_len, 最短预筛子串长度)`。
+    ///
+    /// 只用于整串长度快筛，绝不作为匹配跨度下界：正则可以在子串之外的
+    /// 位置匹配到比最短子串更短的文本，用前筛下界过滤匹配会静默丢擦除。
+    #[serde(skip)]
+    prefilter_min_len: usize,
 }
 
 impl Default for LeakRuleConfig {
@@ -205,6 +211,7 @@ impl Default for LeakRuleConfig {
             regex: String::new(),
             compiled_substrings: Vec::new(),
             compiled_regex: None,
+            prefilter_min_len: 1,
         }
     }
 }
@@ -225,6 +232,7 @@ impl LeakRuleConfig {
             regex: regex.into(),
             compiled_substrings: Vec::new(),
             compiled_regex: None,
+            prefilter_min_len: 1,
         }
     }
 
@@ -253,7 +261,8 @@ impl LeakRuleConfig {
             }
         }
 
-        // 用最短子串收紧 min_len。
+        // 用最短子串收紧预筛下界（而非用户匹配下界 min_len）。
+        self.prefilter_min_len = self.min_len;
         if let Some(shortest_sub) = self
             .compiled_substrings
             .iter()
@@ -272,7 +281,7 @@ impl LeakRuleConfig {
                 );
                 return false;
             }
-            self.min_len = self.min_len.max(shortest_sub);
+            self.prefilter_min_len = self.prefilter_min_len.max(shortest_sub);
         }
 
         if self.regex.is_empty() {
@@ -303,10 +312,11 @@ impl LeakRuleConfig {
         }
     }
 
-    /// 长度下界 + 子串预筛；`max_len` 约束匹配跨度，需在找到匹配后判定。
+    /// 长度预筛下界 + 子串预筛；`max_len` 与用户 `min_len` 只约束匹配跨度，
+    /// 需在找到匹配后由 [`Self::match_len_in_range`] 判定。
     #[inline]
     pub fn might_match(&self, bytes: &[u8]) -> bool {
-        if bytes.len() < self.min_len {
+        if bytes.len() < self.prefilter_min_len {
             return false;
         }
         if self.compiled_substrings.is_empty() {
@@ -354,7 +364,8 @@ mod tests {
             .iter()
             .find(|r| r.name == "CustomBuildHost")
             .unwrap();
-        assert_eq!(custom_rule.min_len, "builder@corp.internal".len());
+        assert_eq!(custom_rule.min_len, 1, "子串预筛不得抬高用户 min_len");
+        assert_eq!(custom_rule.prefilter_min_len, "builder@corp.internal".len());
 
         let sample = b"Error at src/utils/conf.rs:42 built by builder@corp.internal:/work/repo";
         assert!(cfg.might_match_any(sample));
