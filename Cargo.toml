@@ -677,6 +677,10 @@ name = "mixed_boolean_arithmetic_ir_freezes_derived_undef"
 path = "tests/passes/mixed_boolean_arithmetic/test_ir_freezes_derived_undef.rs"
 
 [[test]]
+name = "mixed_boolean_arithmetic_ir_select"
+path = "tests/passes/mixed_boolean_arithmetic/test_ir_select.rs"
+
+[[test]]
 name = "mixed_boolean_arithmetic_ir_mba"
 path = "tests/passes/mixed_boolean_arithmetic/test_ir_mba.rs"
 
