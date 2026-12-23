@@ -11,7 +11,7 @@
 //! `control_flow_entanglement` 的受守卫边基础设施：不透明谓词桩链接、
 //! 真实块假边支配关系校验、克隆垃圾块生成与幽灵状态维护。
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 
 use lib_unknown::rand::core::{random, random_range};
@@ -54,8 +54,8 @@ use crate::utils::conf::control_flow_entanglement::{
 };
 use crate::utils::ir_utils::cfg::function_has_enum_attribute;
 use crate::utils::ir_utils::{
-    LinkOptions, OpaquePredicatePolarity, OpaquePredicateTier, PREDICATES, link_ir_to_module,
-    predicates_ir,
+    FuncletCache, LinkOptions, OpaquePredicatePolarity, OpaquePredicateTier, PREDICATES,
+    link_ir_to_module, predicates_ir,
 };
 
 const SCRATCH_SIZE: u32 = 4096;
@@ -609,7 +609,8 @@ fn ssa_dominance_valid_with_new_edge(
     new_to: usize,
 ) -> bool {
     for (block_idx, &bb) in dom.blocks.iter().enumerate() {
-        if !dom.is_reachable(block_idx) {
+        // CFE 自生成的假块指令只在假边内部使用，跳过以降低扫描开销。
+        if !dom.is_reachable(block_idx) || is_generated_bogus_block(bb) {
             continue;
         }
         for inst in bb.get_instructions() {
@@ -714,130 +715,202 @@ fn reserve_edge_simulation(simulations: &Cell<usize>) -> bool {
     true
 }
 
+/// 支配关系快照缓存：键为块数；真实边插入等不改变块数的改写需显式失效。
+pub(crate) struct DomSnapshot<'ctx> {
+    block_count: usize,
+    dom: DomSummary<'ctx>,
+}
+
+impl<'a, 'ctx> GuardContext<'a, 'ctx> {
+    /// 在函数当前 CFG 的支配关系快照上执行 `f`。
+    fn with_dom_summary<R>(
+        &self,
+        func: FunctionValue<'ctx>,
+        f: impl FnOnce(&DomSummary<'ctx>) -> R,
+    ) -> Option<R> {
+        let block_count = func.count_basic_blocks() as usize;
+        {
+            let cache = self.dom_cache.borrow();
+            if let Some(snapshot) = cache.as_ref()
+                && snapshot.block_count == block_count
+            {
+                return Some(f(&snapshot.dom));
+            }
+        }
+        let dom = DomSummary::compute(func)?;
+        *self.dom_cache.borrow_mut() = Some(DomSnapshot { block_count, dom });
+        let cache = self.dom_cache.borrow();
+        cache.as_ref().map(|snapshot| f(&snapshot.dom))
+    }
+
+    /// 真实边插入后调用：块数不变但后继边已变化。
+    fn invalidate_dom_cache(&self) {
+        *self.dom_cache.borrow_mut() = None;
+    }
+
+    /// 两个块是否属于同一 funclet 区域（都无 funclet 或共享同一 pad）。
+    fn same_funclet(
+        &self,
+        func: FunctionValue<'ctx>,
+        a: BasicBlock<'ctx>,
+        b: BasicBlock<'ctx>,
+    ) -> bool {
+        let mut cache = self.funclet_cache.borrow_mut();
+        // SAFETY: func/a/b 属于当前存活模块与上下文，查询只读 CFG。
+        unsafe {
+            let pad_a = cache.funclet_pad(func.as_value_ref(), a.as_mut_ptr());
+            let pad_b = cache.funclet_pad(func.as_value_ref(), b.as_mut_ptr());
+            pad_a == pad_b
+        }
+    }
+}
+
 /// 随机选择一个原始真实基本块作为假边目标。
 ///
 /// 先按当前 CFG 粗筛候选，再模拟新增 `from -> target` 边精确校验 SSA
 /// 支配关系；失败重试后返回 `None`。单次搜索最多尝试少量候选，大函数或
 /// 预算耗尽时直接返回 `None` 回退到垃圾块，避免反复模拟全 CFG。
+/// 目标已支配来源（回边）或边已存在时不模拟、不消耗尝试次数与模拟预算。
 fn choose_safe_real_target<'ctx>(
+    g: &GuardContext<'_, 'ctx>,
     func: FunctionValue<'ctx>,
-    real_targets: &[BasicBlock<'ctx>],
     from: BasicBlock<'ctx>,
     excluded: &[BasicBlock<'ctx>],
-    simulations: &Cell<usize>,
 ) -> Option<BasicBlock<'ctx>> {
-    if real_targets.len() > MAX_SIMULATED_BLOCKS
-        || func.count_basic_blocks() as usize > MAX_SIMULATED_BLOCKS
-    {
+    if g.real_targets.len() > MAX_SIMULATED_BLOCKS {
+        g.block_gate_skips.set(g.block_gate_skips.get() + 1);
         return None;
     }
-    if !reserve_edge_simulation(simulations) {
-        return None;
-    }
-    let dom = DomSummary::compute(func)?;
-    let from_ptr = from.as_mut_ptr() as usize;
-    let from_idx = *dom.index_by_ptr.get(&from_ptr)?;
-    if !dom.is_reachable(from_idx) {
-        return None;
-    }
-    let mut candidates: Vec<(usize, BasicBlock<'ctx>, usize)> = Vec::new();
-    for &bb in real_targets {
-        let ptr = bb.as_mut_ptr() as usize;
-        let Some(&idx) = dom.index_by_ptr.get(&ptr) else {
-            continue;
-        };
-        if idx == dom.entry_idx
-            || ptr == from_ptr
-            || !dom.is_reachable(idx)
-            || excluded
+    g.with_dom_summary(func, |dom| {
+        let from_ptr = from.as_mut_ptr() as usize;
+        let from_idx = *dom.index_by_ptr.get(&from_ptr)?;
+        if !dom.is_reachable(from_idx) {
+            return None;
+        }
+        let mut candidates: Vec<(usize, BasicBlock<'ctx>, usize)> = Vec::new();
+        for &bb in g.real_targets {
+            let ptr = bb.as_mut_ptr() as usize;
+            let Some(&idx) = dom.index_by_ptr.get(&ptr) else {
+                continue;
+            };
+            if idx == dom.entry_idx
+                || ptr == from_ptr
+                || !dom.is_reachable(idx)
+                || excluded
+                    .iter()
+                    .any(|excluded| excluded.as_mut_ptr() == bb.as_mut_ptr())
+                || !real_target_block_eligible(bb)
+                || !g.same_funclet(func, from, bb)
+            {
+                continue;
+            }
+            // 优先指向结构上更有价值的块：循环头、多前驱汇合块、含 PHI 的块。
+            let mut weight = 1usize;
+            let has_phi = bb.get_instructions().any(|inst| {
+                // SAFETY: inst 是存活指令。
+                (unsafe { LLVMGetInstructionOpcode(inst.as_value_ref()) }) == LLVMOpcode::LLVMPHI
+            });
+            if has_phi {
+                weight += 2;
+            }
+            if dom.preds[idx].len() > 1 {
+                weight += 1;
+            }
+            if dom.preds[idx]
                 .iter()
-                .any(|excluded| excluded.as_mut_ptr() == bb.as_mut_ptr())
-            || !real_target_block_eligible(bb)
-        {
-            continue;
+                .any(|&pred| dom.is_reachable(pred) && mask_contains(&dom.doms[pred], idx))
+            {
+                weight += 3;
+            }
+            candidates.push((idx, bb, weight));
         }
-        // 优先指向结构上更有价值的块：循环头、多前驱汇合块、含 PHI 的块。
-        let mut weight = 1usize;
-        let has_phi = bb.get_instructions().any(|inst| {
-            // SAFETY: inst 是存活指令。
-            (unsafe { LLVMGetInstructionOpcode(inst.as_value_ref()) }) == LLVMOpcode::LLVMPHI
-        });
-        if has_phi {
-            weight += 2;
-        }
-        if dom.preds[idx].len() > 1 {
-            weight += 1;
-        }
-        if dom.preds[idx]
+        let cheap: Vec<usize> = candidates
             .iter()
-            .any(|&pred| dom.is_reachable(pred) && mask_contains(&dom.doms[pred], idx))
-        {
-            weight += 3;
+            .enumerate()
+            .filter_map(|(i, (idx, _, _))| {
+                (mask_contains(&dom.doms[from_idx], *idx) || dom.preds[*idx].contains(&from_idx))
+                    .then_some(i)
+            })
+            .collect();
+        if !cheap.is_empty() {
+            let pick = cheap[random_range(0..cheap.len())];
+            g.real_edge_hits.set(g.real_edge_hits.get() + 1);
+            return Some(candidates[pick].1);
         }
-        candidates.push((idx, bb, weight));
-    }
-    let max_tries = candidates.len().min(MAX_REAL_TARGET_TRIES);
-    for _ in 0..max_tries {
-        if !reserve_edge_simulation(simulations) {
-            break;
-        }
-        let total: usize = candidates.iter().map(|(_, _, weight)| *weight).sum();
-        let mut roll = random_range(0..total);
-        let mut pick = 0usize;
-        for (i, (_, _, weight)) in candidates.iter().enumerate() {
-            if roll < *weight {
-                pick = i;
+        let max_tries = candidates.len().min(MAX_REAL_TARGET_TRIES);
+        for _ in 0..max_tries {
+            if !reserve_edge_simulation(&g.simulations_used) {
+                g.budget_exhausted.set(true);
                 break;
             }
-            roll -= *weight;
+            let total: usize = candidates.iter().map(|(_, _, weight)| *weight).sum();
+            let mut roll = random_range(0..total);
+            let mut pick = 0usize;
+            for (i, (_, _, weight)) in candidates.iter().enumerate() {
+                if roll < *weight {
+                    pick = i;
+                    break;
+                }
+                roll -= *weight;
+            }
+            let (idx, bb, _) = candidates.swap_remove(pick);
+            if valid_new_edge(dom, from_idx, idx) {
+                g.real_edge_hits.set(g.real_edge_hits.get() + 1);
+                return Some(bb);
+            }
         }
-        let (idx, bb, _) = candidates.swap_remove(pick);
-        if valid_new_edge(&dom, from_idx, idx) {
-            return Some(bb);
-        }
-    }
-    None
+        None
+    })
+    .flatten()
 }
 
 fn choose_real_target<'ctx>(
+    g: &GuardContext<'_, 'ctx>,
     func: FunctionValue<'ctx>,
-    real_targets: &[BasicBlock<'ctx>],
     prev: BasicBlock<'ctx>,
     real_next: BasicBlock<'ctx>,
-    simulations: &Cell<usize>,
 ) -> Option<BasicBlock<'ctx>> {
-    choose_safe_real_target(func, real_targets, prev, &[real_next], simulations)
+    choose_safe_real_target(g, func, prev, &[real_next])
 }
 
 /// 判断新增 `from -> to` 边是否合法（用于假回边等任意目标）。
 fn can_add_edge<'ctx>(
+    g: &GuardContext<'_, 'ctx>,
     func: FunctionValue<'ctx>,
     from: BasicBlock<'ctx>,
     to: BasicBlock<'ctx>,
-    simulations: &Cell<usize>,
 ) -> bool {
     if from.as_mut_ptr() == to.as_mut_ptr() {
         return true;
     }
-    if func.count_basic_blocks() as usize > MAX_SIMULATED_BLOCKS {
+    if g.real_targets.len() > MAX_SIMULATED_BLOCKS {
+        g.block_gate_skips.set(g.block_gate_skips.get() + 1);
         return false;
     }
-    if !reserve_edge_simulation(simulations) {
+    if !g.same_funclet(func, from, to) {
         return false;
     }
-    let Some(dom) = DomSummary::compute(func) else {
-        return false;
-    };
-    let Some(&from_idx) = dom.index_by_ptr.get(&(from.as_mut_ptr() as usize)) else {
-        return false;
-    };
-    let Some(&to_idx) = dom.index_by_ptr.get(&(to.as_mut_ptr() as usize)) else {
-        return false;
-    };
-    if to_idx == dom.entry_idx {
-        return false;
-    }
-    valid_new_edge(&dom, from_idx, to_idx)
+    g.with_dom_summary(func, |dom| {
+        let Some(&from_idx) = dom.index_by_ptr.get(&(from.as_mut_ptr() as usize)) else {
+            return false;
+        };
+        let Some(&to_idx) = dom.index_by_ptr.get(&(to.as_mut_ptr() as usize)) else {
+            return false;
+        };
+        if !dom.is_reachable(from_idx) || !dom.is_reachable(to_idx) || to_idx == dom.entry_idx {
+            return false;
+        }
+        // 便宜接受：目标已支配来源（回边）或边已存在时不模拟。
+        if mask_contains(&dom.doms[from_idx], to_idx) || dom.preds[to_idx].contains(&from_idx) {
+            return true;
+        }
+        if !reserve_edge_simulation(&g.simulations_used) {
+            g.budget_exhausted.set(true);
+            return false;
+        }
+        valid_new_edge(dom, from_idx, to_idx)
+    })
+    .unwrap_or(false)
 }
 
 /// 创建垃圾块克隆使用的模块级内部可见的 scratch 缓冲区。
@@ -1319,6 +1392,18 @@ pub(crate) struct GuardContext<'a, 'ctx> {
     pub(crate) real_targets: &'a [BasicBlock<'ctx>],
     pub(crate) pred_fns: &'a [FunctionValue<'ctx>],
     pub(crate) simulations_used: Cell<usize>,
+    /// WinEH funclet 归属缓存；插入新块或改写 CFG 后必须失效。
+    pub(crate) funclet_cache: RefCell<FuncletCache>,
+    /// 支配关系快照缓存；真实边插入后失效（新增块由块数自动失效）。
+    pub(crate) dom_cache: RefCell<Option<DomSnapshot<'ctx>>>,
+    /// 统计：真实块假边命中次数（含便宜接受）。
+    pub(crate) real_edge_hits: Cell<usize>,
+    /// 统计：未命中真实块、回退克隆垃圾块的次数。
+    pub(crate) fallback_clones: Cell<usize>,
+    /// 统计：块数超过 `MAX_SIMULATED_BLOCKS` 而放弃模拟的次数。
+    pub(crate) block_gate_skips: Cell<usize>,
+    /// 统计：SSA 支配模拟预算是否曾耗尽。
+    pub(crate) budget_exhausted: Cell<bool>,
 }
 
 /// 将 `prev -> real_next` 的无条件边改写为不透明谓词守卫的条件边。
@@ -1343,15 +1428,18 @@ pub(crate) fn insert_opaque_guarded_edge<'ctx>(
     let i64_ty = ctx.i64_type();
     let ghost_ptr: PointerValue<'ctx> = ghost_state.as_pointer_value();
 
-    prev.get_terminator()?;
+    let term = prev.get_terminator()?;
 
     // 真实块假边目标必须在改写前按当前 CFG 选出，此时 prev 仍保留原无条件边。
     let real_target = if cfg.real_block_pct > 0 && random_range(1..=100u8) <= cfg.real_block_pct {
-        choose_real_target(func, g.real_targets, prev, real_next, &g.simulations_used)
+        choose_real_target(g, func, prev, real_next)
     } else {
         None
     };
     let using_real_target = real_target.is_some();
+    if !using_real_target {
+        g.fallback_clones.set(g.fallback_clones.get() + 1);
+    }
 
     // 真实块模式不生成垃圾块；否则按内部 rich 拓扑档位生成固定范围的垃圾块。
     let num_bogus = if using_real_target {
@@ -1360,9 +1448,6 @@ pub(crate) fn insert_opaque_guarded_edge<'ctx>(
         random_range(BOGUS_MIN_BLOCKS..=BOGUS_MAX_BLOCKS)
     };
 
-    if let Some(term) = prev.get_terminator() {
-        term.erase_from_basic_block();
-    }
     let mut bogus_blocks: Vec<BasicBlock<'ctx>> = Vec::with_capacity(num_bogus);
     let mut layout_anchor = prev;
     for i in 0..num_bogus {
@@ -1381,7 +1466,9 @@ pub(crate) fn insert_opaque_guarded_edge<'ctx>(
         None => bogus_blocks[0],
     };
 
-    builder.position_at_end(prev);
+    // 保留原终结符直到守卫分支就绪：funclet 内的谓词调用需要用 raw builder 插到
+    // 状态混合指令之后、原终结符之前，才能携带 "funclet" operand bundle。
+    builder.position_before(&term);
     let ghost_val = load_ghost_state(builder, i32_ty, ghost_state);
     // 随机化状态混合模板，避免所有守卫共享完全相同的 load→xor→zx→call 序列。
     let mixed32 = match random_range(0..4u32) {
@@ -1440,12 +1527,30 @@ pub(crate) fn insert_opaque_guarded_edge<'ctx>(
             .expect("xor state64")
     };
     let (pred_fn, polarity) = pick_predicate_fn(cfg, pred_fns);
-    let call = builder
-        .build_call(pred_fn, &[x64.into()], "cfe.pred")
-        .expect("call opaque predicate");
-    // 守卫调用必须保证不 unwind（谓词桩本身为 nounwind），避免改变 invoke 正常路径语义。
+    // 守卫调用必须保证不 unwind（谓词桩本身为 nounwind），避免改变 invoke 正常路径语义；
+    // funclet 内还必须携带 "funclet" operand bundle，因此统一走 raw 构建路径。
     let nounwind = ctx.create_enum_attribute(Attribute::get_named_enum_kind_id("nounwind"), 0);
-    call.add_attribute(AttributeLoc::Function, nounwind);
+    let call = {
+        let mut cache = g.funclet_cache.borrow_mut();
+        // SAFETY: prev 属于当前函数，term 是 prev 内的存活终结符，x64 是同一
+        // LLVMContext 中的存活值；调用插在 term 之前。
+        let call_ref = unsafe {
+            cache.build_call(
+                ctx.raw(),
+                pred_fn.as_value_ref(),
+                &mut [x64.as_value_ref()],
+                term.as_value_ref(),
+                prev.as_mut_ptr(),
+                c"cfe.pred",
+            )
+        }
+        .expect("call opaque predicate");
+        // SAFETY: call_ref 是刚插入 prev 的存活调用指令。
+        let inst = unsafe { InstructionValue::new(call_ref) };
+        let call = CallSiteValue::try_from(inst).expect("opaque predicate call site");
+        call.add_attribute(AttributeLoc::Function, nounwind);
+        call
+    };
     let result = call.try_as_basic_value().unwrap_basic().into_int_value();
     let invert = random_range(0..2u32) == 0;
     let cmp_pred = if invert {
@@ -1469,9 +1574,18 @@ pub(crate) fn insert_opaque_guarded_edge<'ctx>(
     } else {
         (fake_target, real_next)
     };
+    term.erase_from_basic_block();
+    builder.position_at_end(prev);
     builder
         .build_conditional_branch(cond, true_target, false_target)
         .expect("guarded branch");
+
+    // 新假块与守卫边已接入 CFG：funclet 归属需重建；真实边（不新增块）还需
+    // 显式失效支配快照。
+    g.funclet_cache.borrow_mut().invalidate(func.as_value_ref());
+    if real_target.is_some() {
+        g.invalidate_dom_cache();
+    }
 
     if let Some(target) = real_target {
         // 真实块假边为真实目标新增了一条前驱边；目标含 PHI 时补 incoming。
@@ -1580,20 +1694,14 @@ pub(crate) fn insert_opaque_guarded_edge<'ctx>(
                     for _ in 0..2 {
                         let mut excluded: Vec<BasicBlock<'ctx>> = exits.clone();
                         excluded.push(prev);
-                        let Some(extra) = choose_safe_real_target(
-                            func,
-                            g.real_targets,
-                            bogus,
-                            &excluded,
-                            &g.simulations_used,
-                        ) else {
+                        let Some(extra) = choose_safe_real_target(g, func, bogus, &excluded) else {
                             break;
                         };
                         exits.push(extra);
                     }
                 }
                 let mut alt = bogus_blocks[0];
-                if want_backedge && can_add_edge(func, bogus, prev, &g.simulations_used) {
+                if want_backedge && can_add_edge(g, func, bogus, prev) {
                     alt = prev;
                 }
                 if !exits
@@ -1791,6 +1899,8 @@ pub(crate) fn insert_runtime_twin_edge<'ctx>(
     prev.get_terminator()?;
 
     let twin = ctx.append_basic_block(func, &format!("{BOGUS_BLOCK_PREFIX}{suffix}_tw"));
+    // 新 twin 块接入 CFG 后 funclet 归属需要重建。
+    g.funclet_cache.borrow_mut().invalidate(func.as_value_ref());
     if let Some(term) = prev.get_terminator() {
         term.erase_from_basic_block();
     }
