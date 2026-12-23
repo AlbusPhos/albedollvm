@@ -10,8 +10,9 @@
 
 //! 模 `2^n` 仿射编码运算替换：为选中的标量整数值分配随机奇数乘数与偏移
 //! `E_K(x) = a*x + b (mod 2^n)`，在编码域内完成加减、乘、取反、移位与
-//! `icmp eq/ne` 等封闭运算；不支持的操作在边界处解码，PHI 保持明文并由
-//! 入边解码。配置见 `[affine_encoding]`，规则键 `affine_encoding`。
+//! `icmp eq/ne` 等封闭运算；不支持的操作在边界处解码。可编码的 PHI 统一密钥，
+//! 入边在前驱一侧重编码；其余 PHI 保持明文并由入边解码。配置见
+//! `[affine_encoding]`，规则键 `affine_encoding`。
 
 use std::ffi::c_uint;
 
@@ -23,16 +24,16 @@ use llvm_pass::inkwell::values::{AsValueRef, FunctionValue, InstructionValue, In
 use llvm_pass::llvm_sys::LLVMTypeKind;
 use llvm_pass::llvm_sys::core::{
     LLVMBuildFreeze, LLVMConstInt, LLVMConstIntGetZExtValue, LLVMConstSub, LLVMConstTrunc,
-    LLVMConstVector, LLVMCountIncoming, LLVMGetBasicBlockTerminator, LLVMGetAggregateElement,
+    LLVMConstVector, LLVMCountIncoming, LLVMGetAggregateElement, LLVMGetBasicBlockTerminator,
     LLVMGetElementType, LLVMGetEntryBasicBlock, LLVMGetFirstInstruction, LLVMGetICmpPredicate,
     LLVMGetICmpSameSign, LLVMGetIncomingBlock, LLVMGetIncomingValue, LLVMGetInstructionOpcode,
     LLVMGetInstructionParent, LLVMGetIntTypeWidth, LLVMGetNSW, LLVMGetNUW, LLVMGetNextInstruction,
     LLVMGetNumOperandBundles, LLVMGetNumOperands, LLVMGetNumSuccessors, LLVMGetOperand,
     LLVMGetPreviousInstruction, LLVMGetSuccessor, LLVMGetTailCallKind, LLVMGetTypeContext,
-    LLVMGetTypeKind, LLVMGetVectorSize, LLVMInt64TypeInContext, LLVMIsAArgument,
-    LLVMIsAConstant, LLVMIsAConstantAggregateZero, LLVMIsAConstantDataVector,
-    LLVMIsAConstantInt, LLVMIsAConstantVector, LLVMIsAInstruction, LLVMReplaceAllUsesWith,
-    LLVMSetICmpSameSign, LLVMSetNSW, LLVMSetNUW, LLVMSetOperand, LLVMTypeOf,
+    LLVMGetTypeKind, LLVMGetVectorSize, LLVMInt64TypeInContext, LLVMIsAArgument, LLVMIsAConstant,
+    LLVMIsAConstantAggregateZero, LLVMIsAConstantDataVector, LLVMIsAConstantInt,
+    LLVMIsAConstantVector, LLVMIsAInstruction, LLVMReplaceAllUsesWith, LLVMSetICmpSameSign,
+    LLVMSetNSW, LLVMSetNUW, LLVMSetOperand, LLVMTypeOf,
 };
 use llvm_pass::llvm_sys::prelude::{LLVMBasicBlockRef, LLVMTypeRef, LLVMValueRef};
 use llvm_pass::llvm_sys::{LLVMIntPredicate, LLVMOpcode, LLVMTailCallKind};
@@ -1157,10 +1158,7 @@ impl<'a, 'ctx> FunctionRewriter<'a, 'ctx> {
             return;
         };
         let width = shape0.elem_width;
-        if shape1.elem_width != width
-            || shape0.lanes != shape1.lanes
-            || !is_eligible_width(width)
-        {
+        if shape1.elem_width != width || shape0.lanes != shape1.lanes || !is_eligible_width(width) {
             self.decode_operands_boundary(raw);
             return;
         }
@@ -1284,6 +1282,77 @@ impl<'a, 'ctx> FunctionRewriter<'a, 'ctx> {
         self.decode_operands_boundary(raw);
     }
 
+    /// 判断 PHI 是否可安全进入编码域：块非边界、形状可编码，且每条入边都能在
+    /// 前驱终结符前完成重编码（常量必须可折叠、值不能来自不透明块或终结符结果）。
+    fn plan_phi(&mut self, phi: LLVMValueRef) -> Option<(AffineKey, u32)> {
+        let parent = unsafe { LLVMGetInstructionParent(phi) };
+        if parent.is_null() || self.boundary_blocks.contains(&(parent as usize)) {
+            return None;
+        }
+        let shape = int_shape(phi)?;
+        if !is_eligible_width(shape.elem_width) {
+            return None;
+        }
+        let count = unsafe { LLVMCountIncoming(phi) };
+        if count == 0 {
+            return None;
+        }
+        for idx in 0..count {
+            let value = unsafe { LLVMGetIncomingValue(phi, idx) };
+            let pred = unsafe { LLVMGetIncomingBlock(phi, idx) };
+            if value.is_null() || pred.is_null() {
+                return None;
+            }
+            let term = unsafe { LLVMGetBasicBlockTerminator(pred) };
+            if term.is_null()
+                || unsafe { LLVMGetInstructionOpcode(term) } == LLVMOpcode::LLVMCatchSwitch
+            {
+                return None;
+            }
+            if is_constant(value) {
+                // undef/poison/非 splat 向量常量无法在编码域中表示。
+                if constant_int_value(value, shape.elem_width).is_none() {
+                    return None;
+                }
+                continue;
+            }
+            if self.in_opaque_block(value) {
+                return None;
+            }
+            // invoke/callbr 结果只能在终结符之后使用，无法在边上编码。
+            if is_instruction(value) && unsafe { LLVMGetNextInstruction(value) }.is_null() {
+                return None;
+            }
+        }
+        let key = AffineKey::random(shape.elem_width);
+        self.encoded.insert(raw_key(phi), key);
+        Some((key, shape.elem_width))
+    }
+
+    /// 把已登记为编码值的 PHI 的全部入边统一到自身密钥。
+    fn fix_phi_incoming_encoded(&mut self, phi: LLVMValueRef, key: AffineKey, width: u32) {
+        let count = unsafe { LLVMCountIncoming(phi) };
+        for idx in 0..count {
+            let value = unsafe { LLVMGetIncomingValue(phi, idx) };
+            if value.is_null() {
+                continue;
+            }
+            let pred = unsafe { LLVMGetIncomingBlock(phi, idx) };
+            let fallback = if pred.is_null() {
+                std::ptr::null_mut()
+            } else {
+                unsafe { LLVMGetBasicBlockTerminator(pred) }
+            };
+            let Some(enc) = self.value_in_key(value, width, key, fallback) else {
+                continue;
+            };
+            if enc != value {
+                unsafe { LLVMSetOperand(phi, idx, enc) };
+                self.modified = true;
+            }
+        }
+    }
+
     fn fix_phi_incoming(&mut self, phis: &[LLVMValueRef]) {
         for &phi in phis {
             unsafe {
@@ -1363,6 +1432,16 @@ fn rewrite_function<'ctx>(
 
     let mut rewriter =
         FunctionRewriter::new(builder, func, cfg, boundary_blocks, opaque_source_blocks);
+    // 先为可编码 PHI 预分配密钥并登记，普通指令随后按“PHI 已编码”处理；
+    // 入边统一放在全部普通改写之后，此时各指令的最终密钥已确定。
+    let mut encoded_phis: Vec<(LLVMValueRef, AffineKey, u32)> = Vec::new();
+    let mut plain_phis: Vec<LLVMValueRef> = Vec::new();
+    for &phi in &phi_insts {
+        match rewriter.plan_phi(phi) {
+            Some((key, width)) => encoded_phis.push((phi, key, width)),
+            None => plain_phis.push(phi),
+        }
+    }
     for raw in original_insts {
         rewriter.process_instruction(raw);
     }
@@ -1381,7 +1460,10 @@ fn rewrite_function<'ctx>(
             }
         }
     }
-    rewriter.fix_phi_incoming(&phi_insts);
+    for (phi, key, width) in encoded_phis {
+        rewriter.fix_phi_incoming_encoded(phi, key, width);
+    }
+    rewriter.fix_phi_incoming(&plain_phis);
 
     (rewriter.modified, rewriter.rewrites)
 }
