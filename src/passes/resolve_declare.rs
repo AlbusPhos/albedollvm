@@ -1592,12 +1592,8 @@ impl ModulePass for ResolveDeclarePass {
 
 #[cfg(test)]
 mod tests {
-    use super::{import_permanently_denied, pick_decl};
-    use crate::utils::conf::resolve_declare::{ResolveDeclareConfig, WhitelistMode};
+    use super::import_permanently_denied;
     use crate::utils::conf::target_func::{ImportSymbol, SymbolTarget};
-    use llvm_pass::inkwell::context::Context;
-    use llvm_pass::inkwell::memory_buffer::MemoryBuffer;
-    use llvm_pass::inkwell::values::AsValueRef;
 
     #[test]
     fn deny_names_block_before_whitelist_mode() {
@@ -1629,66 +1625,5 @@ mod tests {
             "start",
             SymbolTarget::Elf
         )));
-    }
-
-    #[test]
-    fn off_mode_keeps_dso_handle_declaration() {
-        let ctx = Context::create();
-        let ir = r#"
-@__dso_handle = external global ptr
-
-define ptr @use() {
-entry:
-  %p = load ptr, ptr @__dso_handle
-  ret ptr %p
-}
-"#;
-        let module = ctx
-            .create_module_from_ir(MemoryBuffer::create_from_memory_range_copy(
-                ir.as_bytes(),
-                "deny-dso",
-            ))
-            .unwrap_or_else(|err| panic!("解析 IR 失败: {err}"));
-        let global = module
-            .get_global("__dso_handle")
-            .expect("样本应包含 __dso_handle 声明");
-        assert!(global.get_initializer().is_none());
-
-        for mode in [
-            WhitelistMode::Off,
-            WhitelistMode::Extra,
-            WhitelistMode::Strict,
-        ] {
-            let cfg = ResolveDeclareConfig {
-                whitelist: mode,
-                other_pct: 100,
-                enabled: true,
-                ..ResolveDeclareConfig::default()
-            };
-            let import = ImportSymbol::new("__dso_handle", SymbolTarget::Elf);
-            let mut blocked = 0usize;
-            let picked = pick_decl(
-                import,
-                global.as_value_ref(),
-                &cfg,
-                "off-deny",
-                &mut blocked,
-            );
-            assert!(
-                picked.is_none(),
-                "{mode:?} 模式下 __dso_handle 必须保持原声明"
-            );
-            assert_eq!(blocked, 1, "{mode:?} 应计入拦截");
-        }
-
-        let printed = module.print_to_string().to_string();
-        assert!(
-            printed.contains("@__dso_handle = external"),
-            "off 模式下 __dso_handle 必须保持原声明:\n{printed}"
-        );
-        assert!(
-            !printed.contains("define internal"),
-            "拒绝名单不得改写成解析桩:\n{printed}"
-        );
     }
 }

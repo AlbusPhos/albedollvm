@@ -1589,8 +1589,6 @@ impl ModulePass for AffineEncodingPass {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use llvm_pass::inkwell::context::Context;
-    use llvm_pass::inkwell::memory_buffer::MemoryBuffer;
 
     #[test]
     fn replacement_key_mapping_never_overwrites_existing_entry() {
@@ -1612,104 +1610,5 @@ mod tests {
         assert_eq!(encoded.get(&existing), Some(&k1));
         assert_eq!(encoded.get(&copy), Some(&k2));
         assert!(!encoded.contains_key(&old));
-    }
-
-    fn parse_module<'ctx>(
-        ctx: &'ctx Context,
-        ir: &str,
-    ) -> llvm_pass::inkwell::module::Module<'ctx> {
-        ctx.create_module_from_ir(MemoryBuffer::create_from_memory_range_copy(
-            ir.as_bytes(),
-            "ae-trunc",
-        ))
-        .unwrap_or_else(|err| panic!("解析 IR 失败: {err}"))
-    }
-
-    fn find_trunc(func: FunctionValue<'_>) -> LLVMValueRef {
-        for bb in func.get_basic_blocks() {
-            for inst in bb.get_instructions() {
-                let raw = inst.as_value_ref();
-                if unsafe { LLVMGetInstructionOpcode(raw) } == LLVMOpcode::LLVMTrunc {
-                    return raw;
-                }
-            }
-        }
-        panic!("missing trunc");
-    }
-
-    fn refinement_cfg() -> AffineEncodingConfig {
-        AffineEncodingConfig {
-            poison_refinement_enabled: true,
-            encode_pct: 100,
-            max_replaced_insts: 64,
-            ..AffineEncodingConfig::default()
-        }
-    }
-
-    #[test]
-    fn trunc_nuw_of_invoke_keeps_flags_when_encode_fails() {
-        let ctx = Context::create();
-        let module = parse_module(
-            &ctx,
-            r#"
-define i16 @trunc_invoke() personality ptr @pers {
-entry:
-  %inv = invoke i32 @callee() to label %ok unwind label %lpad
-
-ok:
-  %t = trunc nuw i32 %inv to i16
-  ret i16 %t
-
-lpad:
-  %lp = landingpad { ptr, i32 } cleanup
-  resume { ptr, i32 } %lp
-}
-
-declare i32 @callee()
-declare i32 @pers(ptr, i32, ptr)
-"#,
-        );
-        let func = module.get_function("trunc_invoke").expect("函数");
-        let trunc = find_trunc(func);
-        assert_ne!(unsafe { LLVMGetNUW(trunc) }, 0, "样本应带 nuw");
-        let builder = ctx.create_builder();
-        let cfg = refinement_cfg();
-        let (modified, _) = rewrite_function(func, &cfg, &builder);
-        let trunc = find_trunc(func);
-        assert_ne!(
-            unsafe { LLVMGetNUW(trunc) },
-            0,
-            "invoke 结果编码失败时必须保留 nuw"
-        );
-        assert!(!modified, "失败路径未清 flag，不得记为已修改");
-    }
-
-    #[test]
-    fn trunc_nuw_clears_flags_after_successful_rewrite() {
-        let ctx = Context::create();
-        let module = parse_module(
-            &ctx,
-            r#"
-define i16 @trunc_arg(i32 %x) {
-entry:
-  %t = trunc nuw i32 %x to i16
-  ret i16 %t
-}
-"#,
-        );
-        let func = module.get_function("trunc_arg").expect("函数");
-        let trunc = find_trunc(func);
-        assert_ne!(unsafe { LLVMGetNUW(trunc) }, 0, "样本应带 nuw");
-        let builder = ctx.create_builder();
-        let cfg = refinement_cfg();
-        let (modified, rewrites) = rewrite_function(func, &cfg, &builder);
-        let trunc = find_trunc(func);
-        assert_eq!(
-            unsafe { LLVMGetNUW(trunc) },
-            0,
-            "编码成功并确定改写后应清除 nuw"
-        );
-        assert!(modified, "成功改写必须记为已修改");
-        assert!(rewrites >= 1);
     }
 }

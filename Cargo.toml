@@ -139,6 +139,10 @@ name = "resolve_declare_ir_whitelist_modes"
 path = "tests/passes/resolve_declare/test_ir_whitelist_modes.rs"
 
 [[test]]
+name = "resolve_declare_ir_off_deny_dso_handle"
+path = "tests/passes/resolve_declare/test_ir_off_deny_dso_handle.rs"
+
+[[test]]
 name = "resolve_declare_ir_weak_constexpr"
 path = "tests/passes/resolve_declare/test_ir_weak_constexpr.rs"
 
@@ -765,6 +769,10 @@ path = "tests/passes/affine_encoding/test_ir_i128.rs"
 [[test]]
 name = "affine_encoding_ir_poison_refinement"
 path = "tests/passes/affine_encoding/test_ir_poison_refinement.rs"
+
+[[test]]
+name = "affine_encoding_ir_trunc_invoke_flag"
+path = "tests/passes/affine_encoding/test_ir_trunc_invoke_flag.rs"
 
 [[test]]
 name = "affine_encoding_ir_eh_boundary"
