@@ -29,15 +29,16 @@ use llvm_pass::inkwell::values::{
 use llvm_pass::llvm_sys::core::LLVMIsABranchInst;
 use llvm_pass::llvm_sys::core::{
     LLVMAddIncoming, LLVMAliasGetAliasee, LLVMBuildPhi, LLVMCountIncoming,
-    LLVMCountStructElementTypes, LLVMDeleteBasicBlock, LLVMDisposeMessage, LLVMGetCalledValue,
-    LLVMGetElementType, LLVMGetFirstUse, LLVMGetIncomingBlock, LLVMGetIncomingValue,
-    LLVMGetInstructionOpcode, LLVMGetInstructionParent, LLVMGetNextUse, LLVMGetPoison,
-    LLVMGetTailCallKind, LLVMGetTypeKind, LLVMGetUser, LLVMGetValueKind, LLVMIsAFunction,
+    LLVMCountStructElementTypes, LLVMDeleteBasicBlock, LLVMDisposeMessage,
+    LLVMGetBlockAddressFunction, LLVMGetCalledValue, LLVMGetElementType, LLVMGetFirstUse,
+    LLVMGetIncomingBlock, LLVMGetIncomingValue, LLVMGetInstructionOpcode, LLVMGetInstructionParent,
+    LLVMGetNextUse, LLVMGetNumOperands, LLVMGetOperand, LLVMGetPoison, LLVMGetTailCallKind,
+    LLVMGetTypeKind, LLVMGetUser, LLVMGetValueKind, LLVMIsAConstant, LLVMIsAFunction,
     LLVMIsAGlobalAlias, LLVMIsAInstruction, LLVMIsASwitchInst, LLVMIsOpaqueStruct,
     LLVMPrintValueToString, LLVMReplaceAllUsesWith, LLVMSetAlignment, LLVMSetVolatile,
     LLVMStructGetTypeAtIndex, LLVMTypeOf,
 };
-use llvm_pass::llvm_sys::prelude::LLVMTypeRef;
+use llvm_pass::llvm_sys::prelude::{LLVMTypeRef, LLVMValueRef};
 use llvm_pass::llvm_sys::{LLVMOpcode, LLVMTailCallKind, LLVMTypeKind, LLVMValueKind};
 use llvm_pass::{BasicBlockExt, InstructionExt, ModulePass, ModuleRef, PreservedAnalyses};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -319,8 +320,23 @@ fn call_is_returns_twice(inst: InstructionValue<'_>) -> bool {
             .is_some_and(|callee| function_has_enum_attribute(callee, "returns_twice"))
 }
 
-/// 校验模块内已存在的 CFF helper 是否与预期 ABI 一致，避免按错误签名生成调用。
-fn helper_signatures_match(module: &Module<'_>, family: CffRngFamily) -> bool {
+/// 校验模块内已存在的 CFF helper 是否与预期 ABI 一致：函数类型、C 调用约定，
+/// 且参数/返回值不带 `byval` / `sret` / `inalloca` 等 ABI 属性（普通优化属性不影响调用）。
+fn helper_abi_compatible(module: &Module<'_>, family: CffRngFamily) -> bool {
+    /// 会改变调用 ABI 的参数/返回属性。
+    const ABI_ATTRS: &[&str] = &[
+        "byval",
+        "byref",
+        "sret",
+        "inalloca",
+        "preallocated",
+        "inreg",
+        "nest",
+        "swiftself",
+        "swiftasync",
+        "alignstack",
+        "returned",
+    ];
     let symbols = family.symbols();
     let ctx = module.get_context();
     let ptr_ty = ctx.ptr_type(AddressSpace::default());
@@ -330,15 +346,30 @@ fn helper_signatures_match(module: &Module<'_>, family: CffRngFamily) -> bool {
         .void_type()
         .fn_type(&[ptr_ty.into(), i64_ty.into(), i64_ty.into()], false);
     let next_ty = i32_ty.fn_type(&[ptr_ty.into()], false);
+    let check = |func: FunctionValue<'_>, expected: llvm_pass::inkwell::types::FunctionType<'_>| {
+        if func.get_type() != expected || func.get_call_conventions() != 0 {
+            return false;
+        }
+        let abi_attr_set = |loc: AttributeLoc| {
+            ABI_ATTRS.iter().any(|&name| {
+                let kind = Attribute::get_named_enum_kind_id(name);
+                kind != 0 && func.get_enum_attribute(loc, kind).is_some()
+            })
+        };
+        if abi_attr_set(AttributeLoc::Return) {
+            return false;
+        }
+        (0..func.count_params()).all(|idx| !abi_attr_set(AttributeLoc::Param(idx)))
+    };
     let init_ok = module
         .get_function(symbols.init)
-        .is_some_and(|func| func.get_type() == init_ty);
+        .is_some_and(|func| check(func, init_ty));
     let peek_ok = module
         .get_function(symbols.peek)
-        .is_some_and(|func| func.get_type() == next_ty);
+        .is_some_and(|func| check(func, next_ty));
     let consume_ok = module
         .get_function(symbols.consume)
-        .is_some_and(|func| func.get_type() == next_ty);
+        .is_some_and(|func| check(func, next_ty));
     init_ok && peek_ok && consume_ok
 }
 
@@ -366,17 +397,53 @@ fn reachable_blocks(func: FunctionValue<'_>) -> FxHashSet<usize> {
     reachable
 }
 
-/// 是否有 `blockaddress` 取用了本函数的块地址（取用时不可删除不可达块）。
-fn block_address_taken(func: FunctionValue<'_>) -> bool {
-    let mut use_ref = unsafe { LLVMGetFirstUse(func.as_value_ref()) };
-    while !use_ref.is_null() {
-        let user = unsafe { LLVMGetUser(use_ref) };
-        if !user.is_null()
-            && unsafe { LLVMGetValueKind(user) } == LLVMValueKind::LLVMBlockAddressValueKind
+/// 常量树（含嵌套 `ConstantExpr` / 聚合）中是否含指向 `target` 的 `blockaddress`。
+fn constant_tree_has_block_address(value: LLVMValueRef, target: LLVMValueRef, depth: u32) -> bool {
+    if value.is_null() || depth > 32 {
+        return false;
+    }
+    // LLVM 23 的 BlockAddress 不再把 Function 作为操作数持有，只能遍历常量树识别。
+    if unsafe { LLVMGetValueKind(value) } == LLVMValueKind::LLVMBlockAddressValueKind {
+        return unsafe { LLVMGetBlockAddressFunction(value) } == target;
+    }
+    if unsafe { LLVMIsAConstant(value) }.is_null() {
+        return false;
+    }
+    let count = unsafe { LLVMGetNumOperands(value) };
+    (0..count).any(|idx| {
+        constant_tree_has_block_address(
+            unsafe { LLVMGetOperand(value, idx as u32) },
+            target,
+            depth + 1,
+        )
+    })
+}
+
+/// 模块中是否有 `blockaddress` 取用了本函数的块地址（取用时不可删除不可达块）。
+fn block_address_taken(module: &Module<'_>, func: FunctionValue<'_>) -> bool {
+    let target = func.as_value_ref();
+    for global in module.get_globals() {
+        if let Some(init) = global.get_initializer()
+            && constant_tree_has_block_address(init.as_value_ref(), target, 0)
         {
             return true;
         }
-        use_ref = unsafe { LLVMGetNextUse(use_ref) };
+    }
+    for function in module.get_functions() {
+        for bb in function.get_basic_blocks() {
+            for inst in bb.get_instructions() {
+                let count = unsafe { LLVMGetNumOperands(inst.as_value_ref()) };
+                for idx in 0..count {
+                    if constant_tree_has_block_address(
+                        unsafe { LLVMGetOperand(inst.as_value_ref(), idx as u32) },
+                        target,
+                        0,
+                    ) {
+                        return true;
+                    }
+                }
+            }
+        }
     }
     false
 }
@@ -428,7 +495,11 @@ fn drop_phi_incoming_from(
 ///
 /// 先断开不可达块内部的值依赖（PHI 删除、其余结果 RAUW 为 poison、终结符改
 /// `unreachable`），再重建可达块 PHI，最后删除，避免删除顺序造成悬挂引用。
-fn remove_unreachable_blocks(builder: &Builder<'_>, func: FunctionValue<'_>) -> Option<usize> {
+fn remove_unreachable_blocks(
+    builder: &Builder<'_>,
+    module: &Module<'_>,
+    func: FunctionValue<'_>,
+) -> Option<usize> {
     let reachable = reachable_blocks(func);
     let dead: Vec<BasicBlock<'_>> = func
         .get_basic_blocks()
@@ -438,7 +509,7 @@ fn remove_unreachable_blocks(builder: &Builder<'_>, func: FunctionValue<'_>) -> 
     if dead.is_empty() {
         return Some(0);
     }
-    if block_address_taken(func) {
+    if block_address_taken(module, func) {
         return None;
     }
     for bb in &dead {
@@ -607,9 +678,19 @@ fn should_skip_shape(
         pdebug!(tag, module, "函数 {} 跳过: 含 presplitcoroutine 属性", name);
         return (true, false);
     }
-    let builder = module.as_inkwell().get_context().create_builder();
+    if name == "rust_eh_personality" {
+        pdebug!(
+            tag,
+            module,
+            "函数 {} 跳过: EH personality 例程不参与平坦化",
+            name
+        );
+        return (true, false);
+    }
+    let inkwell_module = module.as_inkwell();
+    let builder = inkwell_module.get_context().create_builder();
     let mut modified = false;
-    match remove_unreachable_blocks(&builder, func) {
+    match remove_unreachable_blocks(&builder, &inkwell_module, func) {
         Some(0) => {}
         Some(count) => {
             pdebug!(
@@ -973,11 +1054,11 @@ fn flatten_function<'ctx>(
     let Some(entry) = func.get_first_basic_block() else {
         return (false, false);
     };
-    if entry.first_non_phi_or_dbg_or_alloca().is_none() {
+    if entry_split_point(entry).is_none() {
         pdebug!(
             tag,
             module,
-            "函数 {} 跳过: 入口块没有可切分的非 alloca 指令",
+            "函数 {} 跳过: 入口块没有可切分的指令",
             func_name
         );
         return (false, false);
@@ -999,7 +1080,7 @@ fn flatten_function<'ctx>(
     }
     hoist_static_allocas(func);
 
-    let Some(split_pt) = entry.first_non_phi_or_dbg_or_alloca() else {
+    let Some(split_pt) = entry_split_point(entry) else {
         return (true, false);
     };
     let bb_end_of_entry = entry.split_at(split_pt, &format!("cff.first{suffix}"));
@@ -1385,7 +1466,10 @@ impl ModulePass for ControlFlowFlatteningPass {
             }
         }
 
-        let mut compiled_ir: Vec<(CffRngFamily, String)> = Vec::new();
+        // 准备每个生成器族的 helper：完整且 ABI 兼容的定义直接复用；定义不完整或
+        // ABI 不匹配时改用唯一 internal 名字重新链接，只让该族失效而不放弃整个模块。
+        let mut helper_map: Vec<(CffRngFamily, HelperFns<'_>)> = Vec::with_capacity(needed.len());
+        let mut linked_any = false;
         for &family in &needed {
             let symbols = family.symbols();
             let defined_count = [symbols.init, symbols.peek, symbols.consume]
@@ -1396,29 +1480,47 @@ impl ModulePass for ControlFlowFlatteningPass {
                         .is_some_and(|func| func.count_basic_blocks() > 0)
                 })
                 .count();
-            if defined_count == 3 {
-                if helper_signatures_match(&inkwell_module, family) {
+            if defined_count == 3 && helper_abi_compatible(&inkwell_module, family) {
+                let (Some(init), Some(peek), Some(consume)) = (
+                    inkwell_module.get_function(symbols.init),
+                    inkwell_module.get_function(symbols.peek),
+                    inkwell_module.get_function(symbols.consume),
+                ) else {
+                    pwarn!(
+                        tag,
+                        module,
+                        "模块已有的 CFF 生成器 {} helper 定义不可用，改用新副本",
+                        family.display_name()
+                    );
                     continue;
-                }
+                };
+                helper_map.push((
+                    family,
+                    HelperFns {
+                        init,
+                        peek,
+                        consume,
+                    },
+                ));
+                continue;
+            }
+
+            let suffix = (defined_count != 0).then(|| format!("_{:016x}", random::<u64>()));
+            let names = [symbols.init, symbols.peek, symbols.consume].map(|name| {
+                suffix
+                    .as_ref()
+                    .map_or_else(|| name.to_owned(), |s| format!("{name}{s}"))
+            });
+            if suffix.is_some() {
                 pwarn!(
                     tag,
                     module,
-                    "模块已存在签名不匹配的 CFF 生成器 {} helper 定义，跳过平坦化以避免生成非法调用",
+                    "模块已存在不可用（不完整或 ABI 不匹配）的 CFF 生成器 {} helper 定义，改用唯一 internal 副本",
                     family.display_name()
                 );
-                return PreservedAnalyses::All;
             }
-            if defined_count != 0 {
-                pwarn!(
-                    tag,
-                    module,
-                    "模块已存在不完整的 CFF 生成器 {} helper 定义，跳过平坦化以避免符号冲突",
-                    family.display_name()
-                );
-                return PreservedAnalyses::All;
-            }
-            match cff_helper_ir(family) {
-                Ok(ir) => compiled_ir.push((family, ir)),
+            let mut ir = match cff_helper_ir(family) {
+                Ok(ir) => ir,
                 Err(err) => {
                     perror!(
                         tag,
@@ -1427,13 +1529,15 @@ impl ModulePass for ControlFlowFlatteningPass {
                         family.display_name(),
                         err
                     );
-                    return PreservedAnalyses::All;
+                    continue;
                 }
+            };
+            if suffix.is_some() {
+                ir = ir
+                    .replace(symbols.init, &names[0])
+                    .replace(symbols.peek, &names[1])
+                    .replace(symbols.consume, &names[2]);
             }
-        }
-
-        let mut linked_any = false;
-        for (family, ir) in compiled_ir {
             if let Err(err) = link_ir_to_module(&inkwell_module, ir, LinkOptions::INTERNALIZE) {
                 perror!(
                     tag,
@@ -1442,29 +1546,21 @@ impl ModulePass for ControlFlowFlatteningPass {
                     family.display_name(),
                     err
                 );
-                return if linked_any {
-                    PreservedAnalyses::None
-                } else {
-                    PreservedAnalyses::All
-                };
+                continue;
             }
             linked_any = true;
-        }
-
-        let mut helper_map: Vec<(CffRngFamily, HelperFns<'_>)> = Vec::with_capacity(needed.len());
-        for &family in &needed {
-            let symbols = family.symbols();
-            let init = inkwell_module.get_function(symbols.init);
-            let peek = inkwell_module.get_function(symbols.peek);
-            let consume = inkwell_module.get_function(symbols.consume);
-            let (Some(init), Some(peek), Some(consume)) = (init, peek, consume) else {
+            let (Some(init), Some(peek), Some(consume)) = (
+                inkwell_module.get_function(&names[0]),
+                inkwell_module.get_function(&names[1]),
+                inkwell_module.get_function(&names[2]),
+            ) else {
                 perror!(
                     tag,
                     module,
                     "链接后的模块缺少 CFF 生成器 {} helper 符号",
                     family.display_name()
                 );
-                return PreservedAnalyses::None;
+                continue;
             };
             helper_map.push((
                 family,

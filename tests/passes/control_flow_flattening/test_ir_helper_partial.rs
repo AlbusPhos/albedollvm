@@ -9,8 +9,8 @@
 // tests/passes/control_flow_flattening/test_ir_helper_partial.rs
 
 //
-// 场景：模块中只存在部分 CFF helper 定义时，应告警并跳过平坦化，
-// 不得复用不完整符号集合或在未定义 helper 上插入调用。
+// 场景：模块中只存在部分 CFF helper 定义时，应告警并改用唯一 internal 名字
+// 重新链接完整 helper 副本，不复用不完整符号集合。
 
 #[path = "../../common/mod.rs"]
 mod common;
@@ -35,12 +35,13 @@ fn run() {
         toml,
     );
     assert!(logs.contains("不完整"), "应输出 helper 不完整告警:\n{logs}");
+    let f = ir
+        .split_once("define i32 @f(")
+        .map(|(_, rest)| rest)
+        .unwrap_or_else(|| panic!("IR 中找不到函数 f:\n{ir}"));
+    assert!(f.contains("cff.loopEntry"), "应使用新 helper 平坦化:\n{f}");
     assert!(
-        !ir.contains("cff.loopEntry"),
-        "不完整 helper 集合时不应平坦化:\n{ir}"
-    );
-    assert!(
-        !ir.contains("call i32 @_llvm_cff_splitmix64_peek"),
-        "不应插入对已有 helper 的调用:\n{ir}"
+        !ir.contains("call i32 @_llvm_cff_splitmix64_peek(ptr"),
+        "不应插入对已有不完整 helper 的调用:\n{ir}"
     );
 }

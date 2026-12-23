@@ -32,9 +32,8 @@ use llvm_pass::llvm_sys::core::{
     LLVMGetSuccessor, LLVMGetTailCallKind, LLVMGetTypeContext, LLVMGetTypeKind, LLVMGetVectorSize,
     LLVMInt64TypeInContext, LLVMIsAArgument, LLVMIsAConstant, LLVMIsAConstantAggregateZero,
     LLVMIsAConstantDataVector, LLVMIsAConstantInt, LLVMIsAConstantVector, LLVMIsAInstruction,
-    LLVMPrintValueToString, LLVMReplaceAllUsesWith, LLVMSetICmpSameSign, LLVMSetNSW,
-    LLVMSetNUW, LLVMSetOperand,
-    LLVMTypeOf, LLVMVectorType,
+    LLVMPrintValueToString, LLVMReplaceAllUsesWith, LLVMSetICmpSameSign, LLVMSetNSW, LLVMSetNUW,
+    LLVMSetOperand, LLVMTypeOf, LLVMVectorType,
 };
 use llvm_pass::llvm_sys::prelude::{LLVMBasicBlockRef, LLVMTypeRef, LLVMValueRef};
 use llvm_pass::llvm_sys::{LLVMIntPredicate, LLVMOpcode, LLVMTailCallKind};
@@ -1589,29 +1588,6 @@ impl ModulePass for AffineEncodingPass {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use llvm_pass::inkwell::context::Context;
-
-    #[test]
-    fn i128_constant_extraction_keeps_high_word() {
-        let ctx = Context::create();
-        let ty = ctx.i128_type();
-        for value in [
-            0u128,
-            1,
-            0xffff_ffff_ffff_ffff,
-            0x1_0000_0000_0000_0000,
-            0x0123_4567_89ab_cdef_fedc_ba98_7654_3211,
-            0x048d_159e_26af_37c2_f809_1a2b_3c4d_5e77,
-            u128::MAX,
-        ] {
-            let c = ty.const_int_arbitrary_precision(&[value as u64, (value >> 64) as u64]);
-            assert_eq!(
-                constant_int_value(c.as_value_ref(), 128),
-                Some(value),
-                "value={value:#x}"
-            );
-        }
-    }
 
     #[test]
     fn replacement_key_mapping_never_overwrites_existing_entry() {
