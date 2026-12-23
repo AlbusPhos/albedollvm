@@ -35,7 +35,10 @@ use llvm_pass::{
 };
 use rustc_demangle::try_demangle;
 
-use crate::utils::conf::{CONFIG, rust_remove_panic::PanicMode};
+use crate::utils::conf::{
+    CONFIG,
+    rust_remove_panic::{PanicAction, PanicMode},
+};
 use crate::utils::ir_utils::{function_has_enum_attribute, replace_instruction_operand};
 use crate::*;
 
@@ -199,15 +202,14 @@ fn dedicated_termination_decl<'ctx>(
 }
 
 impl<'ctx> Terminator<'ctx> {
-    fn new(module: &Module<'ctx>, ctx: ContextRef<'ctx>) -> Self {
-        let cfg = &CONFIG.rust_remove_panic;
-
-        let (base_name, expected_ty, code_arg) = match cfg.mode {
+    /// `action` 由 `target_func` 规则决定（规则覆盖或全局默认）。
+    fn new(module: &Module<'ctx>, ctx: ContextRef<'ctx>, action: PanicAction) -> Self {
+        let (base_name, expected_ty, code_arg) = match action.mode {
             PanicMode::Exit => {
                 let i32_ty = ctx.i32_type();
                 let fn_ty = ctx.void_type().fn_type(&[i32_ty.into()], false);
                 let arg = i32_ty
-                    .const_int(u64::from(cfg.exit_code_bits()), false)
+                    .const_int(u64::from(action.exit_code as u32), false)
                     .as_basic_value_enum();
                 ("exit", fn_ty, Some(arg))
             }
@@ -557,15 +559,20 @@ impl ModulePass for RustRemovePanicPass {
         let ctx = m.get_context();
         let mut demangle_buf = String::with_capacity(256);
 
-        let targets: Vec<FunctionValue<'_>> = m
+        let targets: Vec<(FunctionValue<'_>, PanicAction)> = m
             .get_functions()
             .filter(|&f| {
                 !(f.as_global_value().is_declaration() && f.get_first_use().is_none())
                     && is_panic_related(f, &mut demangle_buf)
             })
+            .filter_map(|f| {
+                // 规则可覆盖 mode / exit_code；排除规则命中时直接跳过该符号。
+                let action = cfg.decide(&f.get_name().to_string_lossy(), &CONFIG.target_func)?;
+                Some((f, action))
+            })
             .collect();
 
-        let has_work = targets.iter().any(|&function| {
+        let has_work = targets.iter().any(|&(function, _)| {
             !function.as_global_value().is_declaration()
                 || !collect_direct_call_sites(function).is_empty()
         });
@@ -589,13 +596,12 @@ impl ModulePass for RustRemovePanicPass {
             cfg.mode
         );
 
-        let terminator = Terminator::new(m, ctx);
         let builder = ctx.create_builder();
 
         // 1. 清空已定义的 panic 函数体；naked 函数禁止插入普通调用，整体跳过。
         let mut gutted_funcs = 0usize;
         let mut naked_skipped = 0usize;
-        for &function in &targets {
+        for &(function, action) in &targets {
             if function.as_global_value().is_declaration() {
                 continue;
             }
@@ -609,6 +615,7 @@ impl ModulePass for RustRemovePanicPass {
                 );
                 continue;
             }
+            let terminator = Terminator::new(m, ctx, action);
             gut_function(&terminator, &builder, function);
             gutted_funcs += 1;
         }
@@ -616,11 +623,12 @@ impl ModulePass for RustRemovePanicPass {
         // 2. 快照全部直接调用点后按块逆序改写：`change_to_unreachable` 会删除同块后续
         //    指令，逆序处理保证尚未改写的快照项仍然存活。
         let mut replaced_calls = 0usize;
-        for &function in &targets {
+        for &(function, action) in &targets {
             let sites = collect_direct_call_sites(function);
             if sites.is_empty() {
                 continue;
             }
+            let terminator = Terminator::new(m, ctx, action);
             let mut by_block: BTreeMap<usize, Vec<InstructionValue<'_>>> = BTreeMap::new();
             for site in sites {
                 let Some(parent) = site.get_parent() else {
@@ -658,7 +666,8 @@ impl ModulePass for RustRemovePanicPass {
         let mut redirected = 0usize;
         if cfg.redirect_indirect {
             let mut stub_index = 0usize;
-            for &function in &targets {
+            for &(function, action) in &targets {
+                let terminator = Terminator::new(m, ctx, action);
                 redirected +=
                     redirect_indirect_uses(&terminator, &builder, m, function, &mut stub_index);
             }

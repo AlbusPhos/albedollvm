@@ -34,6 +34,7 @@ use super::control_flow_flattening::{
 };
 use super::mixed_boolean_arithmetic::MixedBooleanArithmeticRuleConfig;
 use super::resolve_declare::ResolveDeclareRuleConfig;
+use super::rust_remove_panic::RustRemovePanicRuleConfig;
 use crate::{pdebug, pwarn};
 
 const SUPPORTED_PASS_NAMES: &[&str] = &[
@@ -44,6 +45,7 @@ const SUPPORTED_PASS_NAMES: &[&str] = &[
     "anti_disassembly",
     "mixed_boolean_arithmetic",
     "affine_encoding",
+    "rust_remove_panic",
 ];
 
 /// 规则键（snake_case）到日志展示名（PascalCase）的映射。
@@ -497,6 +499,7 @@ pub enum PassRule {
     AntiDisassembly(AntiDisassemblyRuleConfig),
     MixedBooleanArithmetic(MixedBooleanArithmeticRuleConfig),
     AffineEncoding(AffineEncodingRuleConfig),
+    RustRemovePanic(RustRemovePanicRuleConfig),
 }
 
 impl PassRule {
@@ -510,6 +513,7 @@ impl PassRule {
             Self::AntiDisassembly(_) => "anti_disassembly",
             Self::MixedBooleanArithmetic(_) => "mixed_boolean_arithmetic",
             Self::AffineEncoding(_) => "affine_encoding",
+            Self::RustRemovePanic(_) => "rust_remove_panic",
         }
     }
 
@@ -522,7 +526,8 @@ impl PassRule {
             | Self::ControlFlowFlattening(_)
             | Self::AntiDisassembly(_)
             | Self::MixedBooleanArithmetic(_)
-            | Self::AffineEncoding(_) => None,
+            | Self::AffineEncoding(_)
+            | Self::RustRemovePanic(_) => None,
         }
     }
 
@@ -535,7 +540,8 @@ impl PassRule {
             | Self::ControlFlowFlattening(_)
             | Self::AntiDisassembly(_)
             | Self::MixedBooleanArithmetic(_)
-            | Self::AffineEncoding(_) => None,
+            | Self::AffineEncoding(_)
+            | Self::RustRemovePanic(_) => None,
         }
     }
 
@@ -548,7 +554,8 @@ impl PassRule {
             | Self::ControlFlowFlattening(_)
             | Self::AntiDisassembly(_)
             | Self::MixedBooleanArithmetic(_)
-            | Self::AffineEncoding(_) => None,
+            | Self::AffineEncoding(_)
+            | Self::RustRemovePanic(_) => None,
         }
     }
 
@@ -561,7 +568,8 @@ impl PassRule {
             | Self::ControlFlowEntanglement(_)
             | Self::AntiDisassembly(_)
             | Self::MixedBooleanArithmetic(_)
-            | Self::AffineEncoding(_) => None,
+            | Self::AffineEncoding(_)
+            | Self::RustRemovePanic(_) => None,
         }
     }
 
@@ -574,7 +582,8 @@ impl PassRule {
             | Self::ControlFlowEntanglement(_)
             | Self::ControlFlowFlattening(_)
             | Self::MixedBooleanArithmetic(_)
-            | Self::AffineEncoding(_) => None,
+            | Self::AffineEncoding(_)
+            | Self::RustRemovePanic(_) => None,
         }
     }
 
@@ -587,7 +596,8 @@ impl PassRule {
             | Self::ControlFlowEntanglement(_)
             | Self::ControlFlowFlattening(_)
             | Self::AntiDisassembly(_)
-            | Self::AffineEncoding(_) => None,
+            | Self::AffineEncoding(_)
+            | Self::RustRemovePanic(_) => None,
         }
     }
 
@@ -600,7 +610,22 @@ impl PassRule {
             | Self::ControlFlowEntanglement(_)
             | Self::ControlFlowFlattening(_)
             | Self::AntiDisassembly(_)
-            | Self::MixedBooleanArithmetic(_) => None,
+            | Self::MixedBooleanArithmetic(_)
+            | Self::RustRemovePanic(_) => None,
+        }
+    }
+
+    #[inline]
+    pub fn as_rust_remove_panic(&self) -> Option<&RustRemovePanicRuleConfig> {
+        match self {
+            Self::RustRemovePanic(cfg) => Some(cfg),
+            Self::ResolveDeclare(_)
+            | Self::BasicBlockSplit(_)
+            | Self::ControlFlowEntanglement(_)
+            | Self::ControlFlowFlattening(_)
+            | Self::AntiDisassembly(_)
+            | Self::MixedBooleanArithmetic(_)
+            | Self::AffineEncoding(_) => None,
         }
     }
 
@@ -613,6 +638,7 @@ impl PassRule {
             Self::AntiDisassembly(cfg) => cfg.finalize(rule_index),
             Self::MixedBooleanArithmetic(cfg) => cfg.finalize(rule_index),
             Self::AffineEncoding(cfg) => cfg.finalize(rule_index),
+            Self::RustRemovePanic(cfg) => cfg.finalize(rule_index),
         }
     }
 }
@@ -658,6 +684,9 @@ where
                     ),
                     "affine_encoding" => {
                         PassRule::AffineEncoding(map.next_value::<AffineEncodingRuleConfig>()?)
+                    }
+                    "rust_remove_panic" => {
+                        PassRule::RustRemovePanic(map.next_value::<RustRemovePanicRuleConfig>()?)
                     }
                     _ => {
                         return Err(de::Error::unknown_field(&key, SUPPORTED_PASS_NAMES));

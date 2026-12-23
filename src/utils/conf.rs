@@ -185,6 +185,7 @@ impl OllvmConfig {
         let mut cfg = Self::load_raw();
         cfg.remove_leak.finalize();
         cfg.rust_toolchain.finalize();
+        cfg.rust_remove_panic.finalize();
         cfg.slice_obfuscation.finalize();
         cfg.resolve_declare.finalize();
         cfg.basic_block_split.finalize();

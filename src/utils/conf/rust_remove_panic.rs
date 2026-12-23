@@ -10,14 +10,14 @@
 
 //! `[rust_remove_panic]` 配置：panic 终止方式、退出码校验与规则级覆盖。
 //!
-//! 规则级配置 [`RustRemovePanicRuleConfig`] 由 `target_func` 的 `PassRule` 包装；
-//! 在 `target_func.rs` 注册 `RustRemovePanic` 变体之前，决策 helper
-//! [`RustRemovePanicConfig::decide`] 只能返回全局配置。
+//! 规则级配置 [`RustRemovePanicRuleConfig`] 由 `target_func` 的
+//! `PassRule::RustRemovePanic` 包装；[`RustRemovePanicConfig::decide`] 按规则覆盖
+//! `mode` / `exit_code`，未覆盖时继承全局配置。
 
 use serde::Deserialize;
 
 use super::TAG;
-use super::target_func::{TargetDecision, TargetFuncConfig};
+use super::target_func::{PassRule, TargetDecision, TargetFuncConfig};
 use crate::pwarn;
 
 /// C `exit` 退出码的有效范围（POSIX 只保留低 8 位）。
@@ -113,19 +113,29 @@ impl RustRemovePanicConfig {
 
     /// 按 `target_func` 规则决定单个 panic 符号的处理参数。
     ///
-    /// `target_func.rs` 尚未注册 `rust_remove_panic` 的 [`super::target_func::PassRule`]
-    /// 变体，因此当前只能区分“排除 / 未排除”：命中专有配置时返回全局值。
+    /// 排除规则命中时返回 `None`；规则中的 `rust_remove_panic` 专有配置可覆盖
+    /// `mode` / `exit_code`，未覆盖字段与未命中规则时继承全局配置。
     #[must_use]
     pub fn decide(&self, raw_name: &str, target_func: &TargetFuncConfig) -> Option<PanicAction> {
         if !self.enabled {
             return None;
         }
+        let global = PanicAction {
+            mode: self.mode,
+            exit_code: self.exit_code,
+        };
         match target_func.decide(raw_name, "rust_remove_panic") {
             TargetDecision::Skip => None,
-            TargetDecision::Explicit { .. } | TargetDecision::Abstain => Some(PanicAction {
-                mode: self.mode,
-                exit_code: self.exit_code,
-            }),
+            TargetDecision::Explicit { config } => {
+                let rule = config.and_then(PassRule::as_rust_remove_panic);
+                Some(PanicAction {
+                    mode: rule.and_then(|rule| rule.mode).unwrap_or(global.mode),
+                    exit_code: rule
+                        .and_then(|rule| rule.exit_code)
+                        .unwrap_or(global.exit_code),
+                })
+            }
+            TargetDecision::Abstain => Some(global),
         }
     }
 }
@@ -191,6 +201,48 @@ mod tests {
             }
             .decide("anything", &TargetFuncConfig::default()),
             None
+        );
+    }
+
+    #[test]
+    fn test_decide_applies_rule_overrides() {
+        let panic_name = "_ZN4core9panicking9panic_fmt17h1234567890abcdefE";
+        let rule = |mode: Option<PanicMode>, exit_code: Option<i32>| TargetFuncConfig {
+            rules: vec![TargetFuncRule {
+                func: Some("panic_fmt".to_owned()),
+                path: Vec::new(),
+                passes: HashMap::from([(
+                    "rust_remove_panic".to_owned(),
+                    PassRule::RustRemovePanic(RustRemovePanicRuleConfig { mode, exit_code }),
+                )]),
+                exclude: false,
+                scope: Default::default(),
+            }],
+        };
+        let cfg = RustRemovePanicConfig::default();
+
+        assert_eq!(
+            cfg.decide(panic_name, &rule(Some(PanicMode::Trap), Some(7))),
+            Some(PanicAction {
+                mode: PanicMode::Trap,
+                exit_code: 7,
+            })
+        );
+        // 部分覆盖：未设置字段继承全局。
+        assert_eq!(
+            cfg.decide(panic_name, &rule(None, Some(3))),
+            Some(PanicAction {
+                mode: PanicMode::Exit,
+                exit_code: 3,
+            })
+        );
+        // 空规则表继承全局。
+        assert_eq!(
+            cfg.decide(panic_name, &rule(None, None)),
+            Some(PanicAction {
+                mode: PanicMode::Exit,
+                exit_code: 101,
+            })
         );
     }
 
