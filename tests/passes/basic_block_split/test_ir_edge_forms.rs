@@ -13,16 +13,35 @@
 // - constexpr_fn：操作数含 ConstantExpr（GEP 常量表达式）的块被切分；
 // - varargs_fn：变参函数（含 va_arg）被切分；
 // - comdat_fn：comdat 函数被切分且组归属保留；
-// - musttail_fn：含 musttail 调用的块按块门控不切分；
+// - musttail_fn：含 musttail 调用的块可切，但 musttail 调用仍紧跟 ret；
+// - invoke_long：invoke 之前的指令可切，invoke 留在尾块且 unwind 边不变；
+// - callbr_fn：callbr 之前的指令可切，间接目标块不变；
+// - eh_pad_long：landingpad 之后的后缀可切，pad 仍是块首；
+// - win_eh_pad：cleanuppad 之后的后缀可切，cleanupret 保留；
 // - empty_fn：仅终结符的空函数不切分、不崩溃。
 
 #[path = "../../common/mod.rs"]
 mod common;
 
+/// 返回标签块的首条非空指令文本（opt 会在标签行尾附 `; preds = ...` 注释）。
+fn label_first_inst<'a>(region: &'a str, label: &str) -> &'a str {
+    let marker = format!("\n{label}:");
+    let start = region
+        .find(&marker)
+        .unwrap_or_else(|| panic!("region 中找不到标签 {label}:\n{region}"));
+    region[start + 1..]
+        .lines()
+        .skip(1)
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("")
+}
+
 fn func_region<'a>(ir: &'a str, name: &str) -> &'a str {
     let marker = format!("define i32 @{name}(");
     let start = ir
         .find(&marker)
+        .or_else(|| ir.find(&format!("define void @{name}(")))
         .unwrap_or_else(|| panic!("IR 中找不到函数 {name}:\n{ir}"));
     let rest = &ir[start..];
     let end = rest[1..].find("\ndefine ").map_or(rest.len(), |i| i + 1);
@@ -35,6 +54,8 @@ fn run() {
         [basic_block_split]
         enabled = true
         other_pct = 100
+        split_pct = 100
+        max_added_blocks = 30
     "#;
 
     let (ir, _logs) = common::run_opt("basic_block_split", "bbs.ll", "bbs,verify", toml);
@@ -67,12 +88,72 @@ fn run() {
 
     let musttail_fn = func_region(&ir, "musttail_fn");
     assert!(
-        !musttail_fn.contains("bbs.split"),
-        "含 musttail 调用的块不应被切分:\n{musttail_fn}"
+        musttail_fn.contains("bbs.split"),
+        "含 musttail 调用的块应可切分:\n{musttail_fn}"
     );
     assert!(
-        musttail_fn.contains("musttail call"),
-        "musttail 调用应保留:\n{musttail_fn}"
+        musttail_fn.contains("musttail call i32 @sink(i32 %a5)\n  ret i32 %r"),
+        "musttail 调用必须仍紧跟 ret:\n{musttail_fn}"
+    );
+
+    let invoke_long = func_region(&ir, "invoke_long");
+    assert!(
+        invoke_long.contains("bbs.split"),
+        "invoke 之前的指令应被切分:\n{invoke_long}"
+    );
+    assert!(
+        invoke_long.contains("invoke i32 @sink"),
+        "invoke 应保留:\n{invoke_long}"
+    );
+    assert!(
+        invoke_long.contains("unwind label %lp"),
+        "invoke unwind 目标应保持不变:\n{invoke_long}"
+    );
+    assert!(
+        label_first_inst(invoke_long, "lp").starts_with("%l = landingpad"),
+        "landingpad 应保持在块首:\n{invoke_long}"
+    );
+
+    let callbr_fn = func_region(&ir, "callbr_fn");
+    assert!(
+        callbr_fn.contains("bbs.split"),
+        "callbr 之前的指令应被切分:\n{callbr_fn}"
+    );
+    assert!(
+        callbr_fn.contains("callbr void asm"),
+        "callbr 应保留:\n{callbr_fn}"
+    );
+    assert!(
+        callbr_fn.contains("[label %indirect]"),
+        "callbr 间接目标应保留:\n{callbr_fn}"
+    );
+
+    let eh_pad_long = func_region(&ir, "eh_pad_long");
+    let lp = eh_pad_long
+        .find("lp:")
+        .unwrap_or_else(|| panic!("eh_pad_long 应保留 lp 块:\n{eh_pad_long}"));
+    assert!(
+        eh_pad_long[lp..].contains("bbs.split"),
+        "landingpad 之后的后缀应被切分:\n{}",
+        &eh_pad_long[lp..]
+    );
+    assert!(
+        label_first_inst(eh_pad_long, "lp").starts_with("%l = landingpad"),
+        "landingpad 应保持在块首:\n{eh_pad_long}"
+    );
+
+    let win_eh_pad = func_region(&ir, "win_eh_pad");
+    assert!(
+        win_eh_pad.contains("bbs.split"),
+        "cleanuppad 之后的后缀应被切分:\n{win_eh_pad}"
+    );
+    assert!(
+        label_first_inst(win_eh_pad, "pad").starts_with("%tok = cleanuppad"),
+        "cleanuppad 应保持在块首:\n{win_eh_pad}"
+    );
+    assert!(
+        win_eh_pad.contains("cleanupret from %tok unwind to caller"),
+        "cleanupret 应保留:\n{win_eh_pad}"
     );
 
     let comdat_fn = func_region(&ir, "comdat_fn");
