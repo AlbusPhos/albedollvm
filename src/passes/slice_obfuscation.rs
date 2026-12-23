@@ -15,25 +15,35 @@ use llvm_pass::inkwell::values::{
     ArrayValue, AsValueRef, BasicValue, BasicValueEnum, GlobalValue, InstructionValue,
 };
 use llvm_pass::llvm_sys::core::{
-    LLVMBuildMemSet, LLVMConstBitCast, LLVMConstInt, LLVMConstIntGetZExtValue,
-    LLVMCountBasicBlocks, LLVMCountIncoming, LLVMCreateBuilderInContext, LLVMDeleteGlobal,
-    LLVMDisposeBuilder, LLVMDisposeMessage, LLVMDisposeOperandBundle, LLVMGetAggregateElement,
-    LLVMGetAlignment, LLVMGetBasicBlockParent, LLVMGetCallSiteEnumAttribute, LLVMGetCalledValue,
-    LLVMGetElementType, LLVMGetEntryBasicBlock, LLVMGetEnumAttributeAtIndex,
-    LLVMGetEnumAttributeKindForName, LLVMGetEnumAttributeValue, LLVMGetFirstBasicBlock,
-    LLVMGetFirstInstruction, LLVMGetFirstUse, LLVMGetIncomingValue, LLVMGetInstructionOpcode,
-    LLVMGetInstructionParent, LLVMGetIntTypeWidth, LLVMGetModuleContext, LLVMGetNextBasicBlock,
-    LLVMGetNextInstruction, LLVMGetNextUse, LLVMGetNumArgOperands, LLVMGetNumOperandBundleArgs,
-    LLVMGetNumOperandBundles, LLVMGetNumOperands, LLVMGetOperand, LLVMGetOperandBundleArgAtIndex,
+    LLVMAddAttributeAtIndex, LLVMAddCallSiteAttribute, LLVMBuildMemSet, LLVMConstBitCast,
+    LLVMConstInt, LLVMConstIntGetZExtValue, LLVMCountBasicBlocks, LLVMCountIncoming,
+    LLVMCreateBuilderInContext, LLVMCreateEnumAttribute, LLVMDeleteGlobal, LLVMDisposeBuilder,
+    LLVMDisposeMessage, LLVMDisposeOperandBundle, LLVMGetAggregateElement, LLVMGetAlignment,
+    LLVMGetAttributeCountAtIndex, LLVMGetAttributesAtIndex, LLVMGetBasicBlockParent,
+    LLVMGetCallSiteAttributeCount, LLVMGetCallSiteAttributes, LLVMGetCallSiteEnumAttribute,
+    LLVMGetCalledValue, LLVMGetConstOpcode, LLVMGetElementType, LLVMGetEntryBasicBlock,
+    LLVMGetEnumAttributeAtIndex, LLVMGetEnumAttributeKind, LLVMGetEnumAttributeKindForName,
+    LLVMGetEnumAttributeValue, LLVMGetFirstBasicBlock, LLVMGetFirstInstruction, LLVMGetFirstUse,
+    LLVMGetIncomingValue, LLVMGetInstructionOpcode, LLVMGetInstructionParent, LLVMGetIntTypeWidth,
+    LLVMGetModuleContext, LLVMGetNextBasicBlock, LLVMGetNextInstruction, LLVMGetNextUse,
+    LLVMGetNumArgOperands, LLVMGetNumOperandBundleArgs, LLVMGetNumOperandBundles,
+    LLVMGetNumOperands, LLVMGetOperand, LLVMGetOperandBundleArgAtIndex,
     LLVMGetOperandBundleAtIndex, LLVMGetPointerAddressSpace, LLVMGetPreviousInstruction,
     LLVMGetTailCallKind, LLVMGetTypeContext, LLVMGetTypeKind, LLVMGetUser, LLVMGetValueName2,
     LLVMInt1TypeInContext, LLVMInt8TypeInContext, LLVMIntTypeInContext, LLVMIsAConstant,
     LLVMIsAConstantArray, LLVMIsAConstantDataArray, LLVMIsAConstantExpr, LLVMIsAConstantFP,
-    LLVMIsAConstantInt, LLVMIsAFunction, LLVMIsAInstruction, LLVMIsATerminatorInst,
-    LLVMPositionBuilderBefore, LLVMPrintValueToString, LLVMRemoveCallSiteEnumAttribute,
-    LLVMRemoveEnumAttributeAtIndex, LLVMSetAlignment, LLVMSetOperand, LLVMTypeOf,
+    LLVMIsAConstantInt, LLVMIsAConstantStruct, LLVMIsAConstantVector, LLVMIsAFunction,
+    LLVMIsAGlobalValue, LLVMIsAInstruction, LLVMIsATerminatorInst, LLVMIsAtomic,
+    LLVMIsStringAttribute, LLVMPositionBuilderBefore, LLVMPrintValueToString,
+    LLVMRemoveCallSiteEnumAttribute, LLVMRemoveEnumAttributeAtIndex, LLVMSetAlignment,
+    LLVMSetOperand, LLVMTypeOf,
 };
-use llvm_pass::llvm_sys::prelude::{LLVMBasicBlockRef, LLVMContextRef, LLVMValueRef};
+use llvm_pass::llvm_sys::prelude::{
+    LLVMAttributeRef, LLVMBasicBlockRef, LLVMContextRef, LLVMTypeRef, LLVMValueRef,
+};
+use llvm_pass::llvm_sys::target::{
+    LLVMGetModuleDataLayout, LLVMStoreSizeOfType, LLVMTargetDataRef,
+};
 use llvm_pass::llvm_sys::{LLVMAttributeIndex, LLVMOpcode, LLVMTailCallKind, LLVMTypeKind};
 use llvm_pass::{ModulePass, ModuleRef, PreservedAnalyses};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -48,6 +58,8 @@ use crate::*;
 
 const PASS_NAME: &str = "SliceObfuscation";
 const MAX_GEP_ESCAPE_DEPTH: usize = 8;
+/// 单条常量指针派生链的节点上限。超预算放弃该常量，而不是无限展开。
+const ALIGN_DERIV_NODE_BUDGET: usize = 256;
 
 struct Candidate<'ctx> {
     global: GlobalValue<'ctx>,
@@ -63,6 +75,8 @@ struct Candidate<'ctx> {
     lazy: bool,
     /// 是否通过栈解密安全初筛。
     stack_eligible: bool,
+    /// 派生链上无法再降低的对齐下限。Lazy 缓冲区低于它时必须放弃该常量。
+    preserve_align: u32,
     /// 去重后的指令级 User。
     inst_users: Vec<LLVMValueRef>,
 }
@@ -354,174 +368,692 @@ unsafe fn has_only_dead_const_expr_uses(value_ref: LLVMValueRef) -> bool {
     }
 }
 
+/// 放弃混淆一条常量的原因。调用方必须保持该常量原样，不能先改写再补救。
+#[derive(Clone, Copy)]
+enum SkipReason {
+    /// `byval` / `inalloca` / `sret` / `preallocated` 实参。
+    Abi,
+    /// 缓冲区对齐低于访问类型大小，或 element atomic memcpy 的 align 无法保留。
+    Align,
+    /// 未知派生、跟不住的操作码，或超出节点预算。
+    Untrackable,
+}
+
+/// 扫描得到的对齐事实：栈 alloca 至少要达到 `declared_align`；
+/// Lazy 缓冲区低于 `preserve_align` 时必须放弃该常量。
+struct PointerUseFacts {
+    declared_align: u32,
+    preserve_align: u32,
+}
+
+/// 指针派生链上的值：地址，或 `ptrtoint` 之后、尚未 `inttoptr` 的整数。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DerivKind {
+    Address,
+    Int,
+}
+
+struct AlignWalk {
+    apply: bool,
+    natural_align: u32,
+    ctx: LLVMContextRef,
+    dl: LLVMTargetDataRef,
+    declared_align: u32,
+    preserve_align: u32,
+}
+
 /// `align` 枚举属性 KindID（找不到时返回 0）。
 unsafe fn align_attr_kind() -> c_uint {
     unsafe { LLVMGetEnumAttributeKindForName(b"align".as_ptr() as *const c_char, 5) }
 }
 
-/// 调用点/被调函数参数属性中声明的最大对齐要求（无则返回 1）。
-unsafe fn call_required_align(call_inst: LLVMValueRef) -> u32 {
+unsafe fn enum_attr_kind(name: &[u8]) -> c_uint {
+    unsafe { LLVMGetEnumAttributeKindForName(name.as_ptr() as *const c_char, name.len()) }
+}
+
+fn abi_sensitive_kinds() -> [c_uint; 4] {
     unsafe {
-        let align_kind = align_attr_kind();
-        if align_kind == 0 {
-            return 1;
-        }
-        let num_args = LLVMGetNumArgOperands(call_inst);
-        let called = LLVMGetCalledValue(call_inst);
-        let callee_fn = if !called.is_null() && !LLVMIsAFunction(called).is_null() {
-            called
-        } else {
-            std::ptr::null_mut()
-        };
-        let mut max_align = 1u32;
-        for idx in 0..num_args {
-            let attr_idx = (idx + 1) as LLVMAttributeIndex;
-            let callsite_attr = LLVMGetCallSiteEnumAttribute(call_inst, attr_idx, align_kind);
-            if !callsite_attr.is_null() {
-                max_align = max_align.max(LLVMGetEnumAttributeValue(callsite_attr) as u32);
-            }
-            if !callee_fn.is_null() {
-                let param_attr = LLVMGetEnumAttributeAtIndex(callee_fn, attr_idx, align_kind);
-                if !param_attr.is_null() {
-                    max_align = max_align.max(LLVMGetEnumAttributeValue(param_attr) as u32);
-                }
-            }
-        }
-        max_align
+        [
+            enum_attr_kind(b"byval"),
+            enum_attr_kind(b"inalloca"),
+            enum_attr_kind(b"sret"),
+            enum_attr_kind(b"preallocated"),
+        ]
     }
 }
 
-/// 调用参数中指针值等于 `ptr_val` 且 align 属性高于自然对齐时，移除调用点与
-/// 被调函数对应参数的 align 属性（只降级不提升，保守失效该对齐承诺）。
-unsafe fn downgrade_call_arg_alignment(
+unsafe fn attr_kind_of(attr: LLVMAttributeRef) -> Option<c_uint> {
+    unsafe {
+        if attr.is_null() || LLVMIsStringAttribute(attr) != 0 {
+            None
+        } else {
+            Some(LLVMGetEnumAttributeKind(attr))
+        }
+    }
+}
+
+/// 枚举某一属性索引上的全部属性。类型属性（`byval` / `sret` 等）不能靠
+/// `LLVMGet*EnumAttribute` 按 kind 查到，必须整表比对 kind。
+unsafe fn index_has_kind(
+    value: LLVMValueRef,
+    idx: LLVMAttributeIndex,
+    kind: c_uint,
+    on_call: bool,
+) -> bool {
+    if value.is_null() || kind == 0 {
+        return false;
+    }
+    unsafe {
+        let count = if on_call {
+            LLVMGetCallSiteAttributeCount(value, idx)
+        } else {
+            LLVMGetAttributeCountAtIndex(value, idx)
+        };
+        if count == 0 {
+            return false;
+        }
+        let mut attrs = vec![std::ptr::null_mut(); count as usize];
+        if on_call {
+            LLVMGetCallSiteAttributes(value, idx, attrs.as_mut_ptr());
+        } else {
+            LLVMGetAttributesAtIndex(value, idx, attrs.as_mut_ptr());
+        }
+        attrs.iter().any(|&attr| attr_kind_of(attr) == Some(kind))
+    }
+}
+
+/// 实参（调用点或被调声明）是否带有不能换成栈/堆缓冲区的 ABI 属性。
+unsafe fn arg_is_abi_sensitive(
     call_inst: LLVMValueRef,
-    ptr_val: LLVMValueRef,
-    natural_align: u32,
+    callee_fn: LLVMValueRef,
+    arg_idx: u32,
+) -> bool {
+    let attr_idx = (arg_idx + 1) as LLVMAttributeIndex;
+    unsafe {
+        abi_sensitive_kinds().into_iter().any(|kind| {
+            index_has_kind(call_inst, attr_idx, kind, true)
+                || index_has_kind(callee_fn, attr_idx, kind, false)
+        })
+    }
+}
+
+unsafe fn callsite_align(call_inst: LLVMValueRef, arg_idx: u32) -> u32 {
+    unsafe {
+        let kind = align_attr_kind();
+        if kind == 0 {
+            return 0;
+        }
+        let attr =
+            LLVMGetCallSiteEnumAttribute(call_inst, (arg_idx + 1) as LLVMAttributeIndex, kind);
+        if attr.is_null() {
+            0
+        } else {
+            LLVMGetEnumAttributeValue(attr) as u32
+        }
+    }
+}
+
+unsafe fn callee_align(callee_fn: LLVMValueRef, arg_idx: u32) -> u32 {
+    if callee_fn.is_null() {
+        return 0;
+    }
+    unsafe {
+        let kind = align_attr_kind();
+        if kind == 0 {
+            return 0;
+        }
+        let attr =
+            LLVMGetEnumAttributeAtIndex(callee_fn, (arg_idx + 1) as LLVMAttributeIndex, kind);
+        if attr.is_null() {
+            0
+        } else {
+            LLVMGetEnumAttributeValue(attr) as u32
+        }
+    }
+}
+
+/// 把调用点（以及更高的声明）align 改成 `new_align`，但保留属性本身。
+unsafe fn set_call_arg_align(
+    ctx: LLVMContextRef,
+    call_inst: LLVMValueRef,
+    callee_fn: LLVMValueRef,
+    arg_idx: u32,
+    new_align: u32,
 ) {
     unsafe {
-        let align_kind = align_attr_kind();
-        if align_kind == 0 {
+        let kind = align_attr_kind();
+        if kind == 0 || ctx.is_null() || new_align == 0 {
             return;
         }
+        let attr_idx = (arg_idx + 1) as LLVMAttributeIndex;
+        let attr = LLVMCreateEnumAttribute(ctx, kind, u64::from(new_align));
+        if attr.is_null() {
+            return;
+        }
+        LLVMRemoveCallSiteEnumAttribute(call_inst, attr_idx, kind);
+        LLVMAddCallSiteAttribute(call_inst, attr_idx, attr);
+        if !callee_fn.is_null() {
+            let existing = LLVMGetEnumAttributeAtIndex(callee_fn, attr_idx, kind);
+            if !existing.is_null() && LLVMGetEnumAttributeValue(existing) > u64::from(new_align) {
+                LLVMRemoveEnumAttributeAtIndex(callee_fn, attr_idx, kind);
+                LLVMAddAttributeAtIndex(callee_fn, attr_idx, attr);
+            }
+        }
+    }
+}
+
+/// 只删除高于 `natural_align` 的普通 align 属性；不提升、也不动等于或更低的承诺。
+unsafe fn remove_overaligned_call_arg(
+    call_inst: LLVMValueRef,
+    callee_fn: LLVMValueRef,
+    arg_idx: u32,
+    natural_align: u32,
+) {
+    unsafe {
+        let kind = align_attr_kind();
+        if kind == 0 {
+            return;
+        }
+        let attr_idx = (arg_idx + 1) as LLVMAttributeIndex;
+        let callsite_attr = LLVMGetCallSiteEnumAttribute(call_inst, attr_idx, kind);
+        if !callsite_attr.is_null()
+            && LLVMGetEnumAttributeValue(callsite_attr) > u64::from(natural_align)
+        {
+            LLVMRemoveCallSiteEnumAttribute(call_inst, attr_idx, kind);
+        }
+        if !callee_fn.is_null() {
+            let param_attr = LLVMGetEnumAttributeAtIndex(callee_fn, attr_idx, kind);
+            if !param_attr.is_null()
+                && LLVMGetEnumAttributeValue(param_attr) > u64::from(natural_align)
+            {
+                LLVMRemoveEnumAttributeAtIndex(callee_fn, attr_idx, kind);
+            }
+        }
+    }
+}
+
+unsafe fn type_carries_address(ty: LLVMTypeRef) -> bool {
+    if ty.is_null() {
+        return false;
+    }
+    unsafe {
+        match LLVMGetTypeKind(ty) {
+            LLVMTypeKind::LLVMPointerTypeKind => true,
+            LLVMTypeKind::LLVMVectorTypeKind
+            | LLVMTypeKind::LLVMScalableVectorTypeKind
+            | LLVMTypeKind::LLVMArrayTypeKind => {
+                let elem = LLVMGetElementType(ty);
+                !elem.is_null() && type_carries_address(elem)
+            }
+            _ => false,
+        }
+    }
+}
+
+unsafe fn type_is_integer(ty: LLVMTypeRef) -> bool {
+    if ty.is_null() {
+        return false;
+    }
+    unsafe {
+        match LLVMGetTypeKind(ty) {
+            LLVMTypeKind::LLVMIntegerTypeKind => true,
+            LLVMTypeKind::LLVMVectorTypeKind | LLVMTypeKind::LLVMScalableVectorTypeKind => {
+                let elem = LLVMGetElementType(ty);
+                !elem.is_null() && LLVMGetTypeKind(elem) == LLVMTypeKind::LLVMIntegerTypeKind
+            }
+            _ => false,
+        }
+    }
+}
+
+unsafe fn type_is_scalable(ty: LLVMTypeRef) -> bool {
+    if ty.is_null() {
+        return false;
+    }
+    unsafe {
+        match LLVMGetTypeKind(ty) {
+            LLVMTypeKind::LLVMScalableVectorTypeKind => true,
+            LLVMTypeKind::LLVMVectorTypeKind | LLVMTypeKind::LLVMArrayTypeKind => {
+                let elem = LLVMGetElementType(ty);
+                !elem.is_null() && type_is_scalable(elem)
+            }
+            _ => false,
+        }
+    }
+}
+
+/// 访问类型的 store size。算不出来就无法证明对齐下限，调用方必须放弃该常量。
+unsafe fn type_store_size(dl: LLVMTargetDataRef, ty: LLVMTypeRef) -> Option<u32> {
+    if dl.is_null() || ty.is_null() {
+        return None;
+    }
+    unsafe {
+        let size = LLVMStoreSizeOfType(dl, ty);
+        u32::try_from(size).ok().filter(|size| *size > 0)
+    }
+}
+
+unsafe fn memory_access_type(inst: LLVMValueRef, opcode: LLVMOpcode) -> Option<LLVMTypeRef> {
+    unsafe {
+        match opcode {
+            LLVMOpcode::LLVMLoad | LLVMOpcode::LLVMAtomicRMW => {
+                let ty = LLVMTypeOf(inst);
+                (!ty.is_null()).then_some(ty)
+            }
+            LLVMOpcode::LLVMStore => {
+                let val = LLVMGetOperand(inst, 0);
+                if val.is_null() {
+                    None
+                } else {
+                    let ty = LLVMTypeOf(val);
+                    (!ty.is_null()).then_some(ty)
+                }
+            }
+            LLVMOpcode::LLVMAtomicCmpXchg => {
+                let val = LLVMGetOperand(inst, 1);
+                if val.is_null() {
+                    None
+                } else {
+                    let ty = LLVMTypeOf(val);
+                    (!ty.is_null()).then_some(ty)
+                }
+            }
+            _ => None,
+        }
+    }
+}
+
+fn address_operand_index(opcode: LLVMOpcode) -> Option<u32> {
+    match opcode {
+        LLVMOpcode::LLVMLoad | LLVMOpcode::LLVMAtomicRMW | LLVMOpcode::LLVMAtomicCmpXchg => Some(0),
+        LLVMOpcode::LLVMStore => Some(1),
+        _ => None,
+    }
+}
+
+unsafe fn is_element_unordered_atomic_mem(callee_fn: LLVMValueRef) -> bool {
+    unsafe {
+        if callee_fn.is_null() || LLVMCountBasicBlocks(callee_fn) != 0 {
+            return false;
+        }
+        let mut name_len = 0usize;
+        let name_ptr = LLVMGetValueName2(callee_fn, &mut name_len);
+        if name_ptr.is_null() || name_len == 0 {
+            return false;
+        }
+        let name = std::slice::from_raw_parts(name_ptr as *const u8, name_len);
+        let mut segments = name.split(|&b| b == b'.');
+        segments.next() == Some(&b"llvm"[..])
+            && matches!(
+                segments.next(),
+                Some(b"memcpy") | Some(b"memmove") | Some(b"memset")
+            )
+            && segments.next() == Some(&b"element"[..])
+            && segments.next() == Some(&b"unordered"[..])
+            && segments.next() == Some(&b"atomic"[..])
+    }
+}
+
+/// element size 是第 4 个实参（immarg）。不是常量就无法证明 align 下限。
+unsafe fn element_atomic_size(call_inst: LLVMValueRef) -> Option<u32> {
+    unsafe {
+        if LLVMGetNumArgOperands(call_inst) < 4 {
+            return None;
+        }
+        let elem = LLVMGetOperand(call_inst, 3);
+        if elem.is_null() || LLVMIsAConstantInt(elem).is_null() {
+            return None;
+        }
+        let size = LLVMConstIntGetZExtValue(elem);
+        u32::try_from(size).ok().filter(|size| *size > 0)
+    }
+}
+
+unsafe fn is_constant_aggregate(value: LLVMValueRef) -> bool {
+    unsafe {
+        !LLVMIsAConstantVector(value).is_null()
+            || !LLVMIsAConstantArray(value).is_null()
+            || !LLVMIsAConstantStruct(value).is_null()
+    }
+}
+
+fn is_terminal_opcode(opcode: LLVMOpcode) -> bool {
+    matches!(
+        opcode,
+        LLVMOpcode::LLVMICmp
+            | LLVMOpcode::LLVMFCmp
+            | LLVMOpcode::LLVMRet
+            | LLVMOpcode::LLVMSwitch
+            | LLVMOpcode::LLVMIndirectBr
+            | LLVMOpcode::LLVMUnreachable
+            | LLVMOpcode::LLVMResume
+    )
+}
+
+unsafe fn enqueue_derived(
+    value: LLVMValueRef,
+    kind: DerivKind,
+    worklist: &mut Vec<(LLVMValueRef, DerivKind)>,
+) -> Result<(), SkipReason> {
+    if value.is_null() {
+        return Err(SkipReason::Untrackable);
+    }
+    unsafe {
+        let ty = LLVMTypeOf(value);
+        if type_carries_address(ty) {
+            worklist.push((value, DerivKind::Address));
+            return Ok(());
+        }
+        if kind == DerivKind::Int && type_is_integer(ty) {
+            worklist.push((value, DerivKind::Int));
+            return Ok(());
+        }
+    }
+    Err(SkipReason::Untrackable)
+}
+
+unsafe fn handle_memory_access(
+    inst: LLVMValueRef,
+    opcode: LLVMOpcode,
+    tracked: LLVMValueRef,
+    walk: &mut AlignWalk,
+) -> Result<(), SkipReason> {
+    let Some(addr_idx) = address_operand_index(opcode) else {
+        return Err(SkipReason::Untrackable);
+    };
+    unsafe {
+        if LLVMGetOperand(inst, addr_idx) != tracked {
+            // 指针作为被存储或交换的值逃逸到内存，后续对齐假设跟不住。
+            return Err(SkipReason::Untrackable);
+        }
+        let Some(access_ty) = memory_access_type(inst, opcode) else {
+            return Err(SkipReason::Untrackable);
+        };
+        if type_is_scalable(access_ty) {
+            return Err(SkipReason::Untrackable);
+        }
+        let Some(floor) = type_store_size(walk.dl, access_ty) else {
+            return Err(SkipReason::Untrackable);
+        };
+        let current = LLVMGetAlignment(inst);
+        let atomic = matches!(
+            opcode,
+            LLVMOpcode::LLVMAtomicRMW | LLVMOpcode::LLVMAtomicCmpXchg
+        ) || LLVMIsAtomic(inst) != 0;
+        // 已经低于类型大小的原子访问不能靠混淆“修”成合法，也不要再降到 align 1。
+        if atomic && current < floor {
+            return Err(SkipReason::Align);
+        }
+        walk.declared_align = walk.declared_align.max(current).max(floor);
+        walk.preserve_align = walk.preserve_align.max(floor);
+        if walk.apply && current > walk.natural_align {
+            let new_align = walk.natural_align.max(floor);
+            if new_align < floor {
+                return Err(SkipReason::Align);
+            }
+            LLVMSetAlignment(inst, new_align as c_uint);
+        }
+        Ok(())
+    }
+}
+
+unsafe fn handle_call_alignment(
+    call_inst: LLVMValueRef,
+    tracked: LLVMValueRef,
+    walk: &mut AlignWalk,
+) -> Result<(), SkipReason> {
+    unsafe {
         let num_args = LLVMGetNumArgOperands(call_inst);
+        if LLVMGetOperand(call_inst, num_args) == tracked {
+            return Err(SkipReason::Untrackable);
+        }
         let called = LLVMGetCalledValue(call_inst);
         let callee_fn = if !called.is_null() && !LLVMIsAFunction(called).is_null() {
             called
         } else {
             std::ptr::null_mut()
         };
+        let element_atomic = !callee_fn.is_null() && is_element_unordered_atomic_mem(callee_fn);
+        let element_size = if element_atomic {
+            Some(element_atomic_size(call_inst).ok_or(SkipReason::Untrackable)?)
+        } else {
+            None
+        };
         for idx in 0..num_args {
-            if LLVMGetOperand(call_inst, idx) != ptr_val {
+            if LLVMGetOperand(call_inst, idx) != tracked {
                 continue;
             }
-            let attr_idx = (idx + 1) as LLVMAttributeIndex;
-            let callsite_attr = LLVMGetCallSiteEnumAttribute(call_inst, attr_idx, align_kind);
-            if !callsite_attr.is_null()
-                && LLVMGetEnumAttributeValue(callsite_attr) > u64::from(natural_align)
-            {
-                LLVMRemoveCallSiteEnumAttribute(call_inst, attr_idx, align_kind);
+            if arg_is_abi_sensitive(call_inst, callee_fn, idx) {
+                return Err(SkipReason::Abi);
             }
-            if !callee_fn.is_null() {
-                let param_attr = LLVMGetEnumAttributeAtIndex(callee_fn, attr_idx, align_kind);
-                if !param_attr.is_null()
-                    && LLVMGetEnumAttributeValue(param_attr) > u64::from(natural_align)
-                {
-                    LLVMRemoveEnumAttributeAtIndex(callee_fn, attr_idx, align_kind);
+            let callsite = callsite_align(call_inst, idx);
+            let declared = callsite.max(callee_align(callee_fn, idx));
+            if let Some(elem) = element_size {
+                // verifier 只看调用点 align，且要求属性存在并不小于元素大小。删掉会 abort。
+                if callsite == 0 || callsite < elem {
+                    return Err(SkipReason::Align);
+                }
+                walk.declared_align = walk.declared_align.max(declared).max(elem);
+                walk.preserve_align = walk.preserve_align.max(elem);
+                if walk.apply && callsite > walk.natural_align {
+                    if walk.natural_align < elem {
+                        return Err(SkipReason::Align);
+                    }
+                    set_call_arg_align(walk.ctx, call_inst, callee_fn, idx, walk.natural_align);
+                }
+            } else {
+                walk.declared_align = walk.declared_align.max(declared.max(1));
+                if walk.apply {
+                    remove_overaligned_call_arg(call_inst, callee_fn, idx, walk.natural_align);
                 }
             }
+        }
+        let ret_ty = LLVMTypeOf(call_inst);
+        if type_carries_address(ret_ty) && !LLVMGetFirstUse(call_inst).is_null() {
+            return Err(SkipReason::Untrackable);
+        }
+        Ok(())
+    }
+}
+
+unsafe fn consider_propagator(
+    user: LLVMValueRef,
+    opcode: LLVMOpcode,
+    tracked: LLVMValueRef,
+    kind: DerivKind,
+    worklist: &mut Vec<(LLVMValueRef, DerivKind)>,
+) -> Result<(), SkipReason> {
+    unsafe {
+        match opcode {
+            LLVMOpcode::LLVMGetElementPtr => {
+                if LLVMGetOperand(user, 0) != tracked {
+                    return Err(SkipReason::Untrackable);
+                }
+                enqueue_derived(user, DerivKind::Address, worklist)
+            }
+            LLVMOpcode::LLVMExtractElement => {
+                if LLVMGetOperand(user, 0) != tracked {
+                    return Err(SkipReason::Untrackable);
+                }
+                let ty = LLVMTypeOf(user);
+                if type_carries_address(ty) {
+                    worklist.push((user, DerivKind::Address));
+                    Ok(())
+                } else {
+                    Err(SkipReason::Untrackable)
+                }
+            }
+            LLVMOpcode::LLVMPtrToInt => {
+                let ty = LLVMTypeOf(user);
+                if type_is_integer(ty) {
+                    worklist.push((user, DerivKind::Int));
+                    Ok(())
+                } else {
+                    Err(SkipReason::Untrackable)
+                }
+            }
+            LLVMOpcode::LLVMIntToPtr | LLVMOpcode::LLVMAddrSpaceCast => {
+                enqueue_derived(user, DerivKind::Address, worklist)
+            }
+            LLVMOpcode::LLVMBitCast => {
+                let ty = LLVMTypeOf(user);
+                if type_carries_address(ty) {
+                    worklist.push((user, DerivKind::Address));
+                    Ok(())
+                } else if type_is_integer(ty) {
+                    worklist.push((user, DerivKind::Int));
+                    Ok(())
+                } else {
+                    Err(SkipReason::Untrackable)
+                }
+            }
+            LLVMOpcode::LLVMSelect | LLVMOpcode::LLVMPHI | LLVMOpcode::LLVMFreeze => {
+                enqueue_derived(user, kind, worklist)
+            }
+            _ => Err(SkipReason::Untrackable),
         }
     }
 }
 
-/// 沿 GEP/PHI/select 等指针派生链，降级所有超自然对齐的内存访问 align 及
-/// 调用参数 align 属性，避免对仅自然对齐的 Lazy 堆缓冲区提出高对齐假设。
-///
-/// 仅用 `visited` 防环，不限制链深度：深层 GEP/select/phi 链上的高对齐访问
-/// 与浅层同样会产生未对齐访问 UB。
-unsafe fn downgrade_pointer_alignment(
-    value_ref: LLVMValueRef,
-    natural_align: u32,
-    visited: &mut FxHashSet<usize>,
-) {
-    if !visited.insert(value_ref as usize) {
-        return;
+unsafe fn consider_user(
+    user: LLVMValueRef,
+    tracked: LLVMValueRef,
+    kind: DerivKind,
+    walk: &mut AlignWalk,
+    worklist: &mut Vec<(LLVMValueRef, DerivKind)>,
+) -> Result<(), SkipReason> {
+    if user.is_null() {
+        return Ok(());
     }
-    let mut users = Vec::new();
     unsafe {
-        for_each_user(value_ref, |user| {
-            if !LLVMIsAInstruction(user).is_null() {
-                users.push(user);
-            }
-        });
-        for user in users {
-            match LLVMGetInstructionOpcode(user) {
-                // `LLVMGetAlignment` / `LLVMSetAlignment` 对 load/store、
-                // atomicrmw/cmpxchg 读取/改写各自的 align 字段。
+        if !LLVMIsAInstruction(user).is_null() {
+            let opcode = LLVMGetInstructionOpcode(user);
+            return match opcode {
                 LLVMOpcode::LLVMLoad
                 | LLVMOpcode::LLVMStore
                 | LLVMOpcode::LLVMAtomicRMW
                 | LLVMOpcode::LLVMAtomicCmpXchg => {
-                    if LLVMGetAlignment(user) > natural_align {
-                        LLVMSetAlignment(user, natural_align as c_uint);
-                    }
+                    handle_memory_access(user, opcode, tracked, walk)
                 }
                 LLVMOpcode::LLVMCall | LLVMOpcode::LLVMInvoke => {
-                    // memcpy/memset 的 align 是实参上的参数属性（C API 不支持对其
-                    // 使用 LLVMGetAlignment），与普通调用参数属性一并降级。
-                    downgrade_call_arg_alignment(user, value_ref, natural_align);
+                    handle_call_alignment(user, tracked, walk)
                 }
-                LLVMOpcode::LLVMGetElementPtr
-                | LLVMOpcode::LLVMBitCast
-                | LLVMOpcode::LLVMAddrSpaceCast
-                | LLVMOpcode::LLVMSelect
-                | LLVMOpcode::LLVMPHI
-                | LLVMOpcode::LLVMIntToPtr
-                | LLVMOpcode::LLVMFreeze => {
-                    let ty = LLVMTypeOf(user);
-                    if !ty.is_null() && LLVMGetTypeKind(ty) == LLVMTypeKind::LLVMPointerTypeKind {
-                        downgrade_pointer_alignment(user, natural_align, visited);
-                    }
-                }
-                _ => {}
-            }
+                opcode if is_terminal_opcode(opcode) => Ok(()),
+                opcode => consider_propagator(user, opcode, tracked, kind, worklist),
+            };
         }
+        if !LLVMIsAConstantExpr(user).is_null() {
+            return consider_propagator(user, LLVMGetConstOpcode(user), tracked, kind, worklist);
+        }
+        // `<N x ptr>` 常量是向量 GEP 的基址，必须继续跟，否则 extractelement 后的 load 会漏掉。
+        if is_constant_aggregate(user) {
+            worklist.push((user, DerivKind::Address));
+            return Ok(());
+        }
+        // 全局常量表持有指针但不产生本函数内的对齐访问；指令级引用另行处理。
+        if !LLVMIsAGlobalValue(user).is_null() {
+            return Ok(());
+        }
+        Err(SkipReason::Untrackable)
     }
 }
 
-/// 计算常量及其直接/GEP 引用所需的最小内存对齐字节数（不低于元素自然字节对齐）
-unsafe fn compute_required_alignment(
-    global_ref: LLVMValueRef,
-    bit_width: u8,
-    inst_users: &[LLVMValueRef],
-) -> u32 {
-    let natural_align = u32::from(bit_width / 8).max(1);
-    let mut max_align = unsafe { LLVMGetAlignment(global_ref) }.max(natural_align);
-    unsafe {
-        let mut worklist: Vec<(LLVMValueRef, usize)> = inst_users.iter().map(|&u| (u, 0)).collect();
-        let mut visited = FxHashSet::default();
-        while let Some((inst, depth)) = worklist.pop() {
-            if !visited.insert(inst as usize) || depth > MAX_GEP_ESCAPE_DEPTH {
-                continue;
-            }
-            match LLVMGetInstructionOpcode(inst) {
-                LLVMOpcode::LLVMLoad | LLVMOpcode::LLVMStore => {
-                    max_align = max_align.max(LLVMGetAlignment(inst));
-                }
-                LLVMOpcode::LLVMCall | LLVMOpcode::LLVMInvoke => {
-                    max_align = max_align.max(call_required_align(inst));
-                }
-                LLVMOpcode::LLVMGetElementPtr => {
-                    for_each_user(inst, |u| {
-                        if !LLVMIsAInstruction(u).is_null() {
-                            worklist.push((u, depth + 1));
-                        }
-                    });
-                }
-                _ => {}
+/// 沿指针派生链检查或降级对齐。
+///
+/// 显式工作表加节点预算，环只靠 `visited` 截断。`ptrtoint`/`inttoptr` 与
+/// 结果为 `<N x ptr>` 的向量 GEP（再 `extractelement`）都算派生。未知操作码、
+/// 超预算或 ABI 敏感实参失败时，调用方必须放弃整段常量。
+unsafe fn walk_pointer_derivations(
+    root: LLVMValueRef,
+    walk: &mut AlignWalk,
+) -> Result<(), SkipReason> {
+    let mut worklist = vec![(root, DerivKind::Address)];
+    let mut visited = FxHashSet::default();
+    let mut nodes = 0usize;
+    while let Some((value, kind)) = worklist.pop() {
+        if value.is_null() || !visited.insert(value as usize) {
+            continue;
+        }
+        nodes += 1;
+        if nodes > ALIGN_DERIV_NODE_BUDGET {
+            return Err(SkipReason::Untrackable);
+        }
+        let mut users = Vec::new();
+        unsafe {
+            for_each_user(value, |user| users.push(user));
+            for user in users {
+                consider_user(user, value, kind, walk, &mut worklist)?;
             }
         }
     }
-    max_align
+    Ok(())
+}
+
+unsafe fn scan_pointer_uses(
+    root: LLVMValueRef,
+    dl: LLVMTargetDataRef,
+) -> Result<PointerUseFacts, SkipReason> {
+    let mut walk = AlignWalk {
+        apply: false,
+        natural_align: 1,
+        ctx: std::ptr::null_mut(),
+        dl,
+        declared_align: 1,
+        preserve_align: 1,
+    };
+    unsafe {
+        walk_pointer_derivations(root, &mut walk)?;
+    }
+    Ok(PointerUseFacts {
+        declared_align: walk.declared_align,
+        preserve_align: walk.preserve_align,
+    })
+}
+
+fn lazy_buffer_align(level: u8, bit_width: u8) -> u32 {
+    let elem = u32::from(bit_width / 8).max(1);
+    if level == 0 { 16u32.max(elem) } else { elem }
+}
+
+fn log_pointer_skip(tag: &str, module: &ModuleRef<'_>, name: &str, reason: SkipReason) {
+    match reason {
+        SkipReason::Abi => pdebug!(
+            tag,
+            module,
+            "常量 {} 跳过：存在 byval/inalloca/sret/preallocated 实参，保持原样。",
+            name
+        ),
+        SkipReason::Align => pdebug!(
+            tag,
+            module,
+            "常量 {} 跳过：对齐不足以覆盖内存访问，保持原样。",
+            name
+        ),
+        SkipReason::Untrackable => pdebug!(
+            tag,
+            module,
+            "常量 {} 跳过：无法跟踪指针派生链（未知操作码或超出节点预算），保持原样。",
+            name
+        ),
+    }
+}
+
+/// 在改写引用之前降级。失败表示预扫描与实际图不一致，调用方不得继续替换。
+unsafe fn apply_pointer_alignment(
+    root: LLVMValueRef,
+    natural_align: u32,
+    dl: LLVMTargetDataRef,
+    ctx: LLVMContextRef,
+) -> Result<(), SkipReason> {
+    let mut walk = AlignWalk {
+        apply: true,
+        natural_align: natural_align.max(1),
+        ctx,
+        dl,
+        declared_align: 1,
+        preserve_align: 1,
+    };
+    unsafe { walk_pointer_derivations(root, &mut walk) }
 }
 
 /// 判断指令是否位于 MSVC WinEH funclet 内
@@ -736,6 +1268,11 @@ unsafe fn is_call_safe_for_stack_decryption(
             }
             if is_readonly_mem_intrinsic && arg_idx == 1 {
                 continue;
+            }
+            // sret/byval/inalloca/preallocated 即使带 captures(none)，也不能在调用后
+            // memset 掉结果，也不能把实参换成另一块缓冲区。
+            if arg_is_abi_sensitive(call_inst, callee_fn, arg_idx) {
+                return false;
             }
             let attr_idx = (arg_idx + 1) as LLVMAttributeIndex;
             let callsite = callsite_param_nocapture(call_inst, attr_idx);
@@ -994,6 +1531,8 @@ impl ModulePass for SliceObfuscationPass {
         let inkwell_module = module.as_inkwell();
         let context = inkwell_module.get_context();
         let ctx_ref = unsafe { LLVMGetModuleContext(inkwell_module.as_mut_ptr()) };
+        // 模块自带的 DataLayout，不要 Dispose。
+        let data_layout = unsafe { LLVMGetModuleDataLayout(inkwell_module.as_mut_ptr()) };
 
         let mut raw_globals = Vec::new();
         for global in inkwell_module.get_globals() {
@@ -1079,6 +1618,7 @@ impl ModulePass for SliceObfuscationPass {
 
         let mut funclet_cache = FuncletCache::default();
         let mut candidates = Vec::with_capacity(raw_globals.len());
+        let mut skipped_for_safety = 0usize;
 
         for (global, name, bytes, bit_width, level) in raw_globals {
             let global_ref = global.as_value_ref();
@@ -1086,7 +1626,19 @@ impl ModulePass for SliceObfuscationPass {
             if inst_users.is_empty() {
                 continue;
             }
-            let align = unsafe { compute_required_alignment(global_ref, bit_width, &inst_users) };
+            // SAFETY: global_ref 是当前模块的常量；data_layout 是该模块的 DataLayout，
+            // 扫描只读 Use 链表，不改写 IR。
+            let facts = match unsafe { scan_pointer_uses(global_ref, data_layout) } {
+                Ok(facts) => facts,
+                Err(reason) => {
+                    log_pointer_skip(tag, module, &name, reason);
+                    skipped_for_safety += 1;
+                    continue;
+                }
+            };
+            let global_align = unsafe { LLVMGetAlignment(global_ref) };
+            let elem_align = u32::from(bit_width / 8).max(1);
+            let align = facts.declared_align.max(global_align).max(elem_align);
             let stack_eligible = is_eligible_for_stack_budget(
                 bytes.len(),
                 stack_budget,
@@ -1105,12 +1657,17 @@ impl ModulePass for SliceObfuscationPass {
                 align,
                 lazy: true,
                 stack_eligible,
+                preserve_align: facts.preserve_align,
                 inst_users,
             });
         }
 
         if candidates.is_empty() {
-            pdebug!(tag, module, "当前模块没有存在指令级引用的常量数组。");
+            if skipped_for_safety > 0 {
+                pdebug!(tag, module, "当前模块的常量数组因对齐或 ABI 约束保持原样。");
+            } else {
+                pdebug!(tag, module, "当前模块没有存在指令级引用的常量数组。");
+            }
             return PreservedAnalyses::All;
         }
 
@@ -1169,6 +1726,21 @@ impl ModulePass for SliceObfuscationPass {
                 }
                 c.lazy = false;
             }
+        }
+
+        let mut kept = Vec::with_capacity(candidates.len());
+        for c in candidates {
+            if c.lazy && c.preserve_align > lazy_buffer_align(c.level, c.bit_width) {
+                log_pointer_skip(tag, module, &c.name, SkipReason::Align);
+                skipped_for_safety += 1;
+                continue;
+            }
+            kept.push(c);
+        }
+        candidates = kept;
+        if candidates.is_empty() {
+            pdebug!(tag, module, "当前模块的常量数组因对齐或 ABI 约束保持原样。");
+            return PreservedAnalyses::All;
         }
 
         let non_lazy_count = candidates.iter().filter(|c| !c.lazy).count();
@@ -1323,17 +1895,27 @@ impl ModulePass for SliceObfuscationPass {
                     }
                 }
             } else {
-                // level 0 Lazy 桩返回 `repr(C, align(16))` 结构体内的数据指针，可保留
-                // 16 字节对齐；obfstr2 HeapBuffer 仅保证元素自然对齐。
-                let natural_align = if c.level == 0 {
-                    16u32.max(elem_bytes as u32)
-                } else {
-                    (elem_bytes as u32).max(1)
-                };
+                // level 0 桩保证 16 字节对齐；其余 Lazy 堆只保证元素自然对齐。
+                // 预扫描已确认可以降到该对齐；先降级再替换，避免堆指针留下高对齐访问。
+                let natural_align = lazy_buffer_align(c.level, c.bit_width);
+                // SAFETY: 预扫描已确认这条派生链可降级；global_ref / ctx_ref / data_layout
+                // 都属于当前模块，只改访问的 align 字段与调用点 align 属性。
+                if unsafe {
+                    apply_pointer_alignment(global_ref, natural_align, data_layout, ctx_ref)
+                }
+                .is_err()
+                {
+                    pwarn!(
+                        tag,
+                        module,
+                        "常量 {} 对齐降级失败，跳过改写并保持原引用。",
+                        c.name
+                    );
+                    continue;
+                }
                 let const_exprs = unsafe { collect_const_expr_users(global_ref) };
                 let seen_exprs: FxHashSet<usize> =
                     const_exprs.iter().map(|&expr| expr as usize).collect();
-                let mut align_visited: FxHashSet<usize> = FxHashSet::default();
                 for user in c.inst_users {
                     unsafe {
                         let opcode = LLVMGetInstructionOpcode(user);
@@ -1411,11 +1993,6 @@ impl ModulePass for SliceObfuscationPass {
                                 };
                                 LLVMSetOperand(user, idx, replacement);
                                 replaced_uses += 1;
-                                downgrade_pointer_alignment(
-                                    call_val_ref,
-                                    natural_align,
-                                    &mut align_visited,
-                                );
                             }
                         } else {
                             if is_non_insertable_eh_opcode(opcode) {
@@ -1448,12 +2025,6 @@ impl ModulePass for SliceObfuscationPass {
                             );
                             if count > 0 {
                                 replaced_uses += count;
-                                // HeapBuffer 仅保证元素自然对齐；沿派生链降级超对齐访问与调用参数属性。
-                                downgrade_pointer_alignment(
-                                    call_val_ref,
-                                    natural_align,
-                                    &mut align_visited,
-                                );
                             }
                         }
                     }
