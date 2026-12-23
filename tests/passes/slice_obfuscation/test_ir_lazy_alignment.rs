@@ -9,8 +9,8 @@
 // tests/passes/slice_obfuscation/test_ir_lazy_alignment.rs
 
 //
-// 场景：Lazy 堆缓冲区仅保证元素自然对齐（i8 为 1），经 GEP 派生链的
-// 超对齐 Load/Store 与调用参数 align 属性必须降级，避免对齐假设 UB / SIGSEGV。
+// 场景：level = 0 的 Lazy 桩返回 repr(C, align(16)) 结构体内的数据指针，
+// 16 字节对齐是真实保证，因此超对齐 Load 与调用参数 align 属性不得被过度降级。
 
 #[path = "../../common/mod.rs"]
 mod common;
@@ -43,18 +43,17 @@ fn run() {
     );
     for line in ir.lines().filter(|line| line.contains("load i8, ptr")) {
         assert!(
-            !line.contains("align 16"),
-            "Lazy 路径的 load 不得保留 align 16：{line}"
+            line.contains("align 16"),
+            "level 0 Lazy 缓冲区 16 字节对齐，应保留 align 16：{line}"
         );
     }
     assert!(
-        !ir.contains("declare void @consume(ptr align 16)"),
-        "被调函数参数 align 属性应被降级：\n{ir}"
+        ir.contains("declare void @consume(ptr align 16)"),
+        "被调函数参数 align 属性应保留：\n{ir}"
     );
     assert!(
-        !ir.lines()
+        ir.lines()
             .any(|line| line.contains("call void @consume(ptr align 16")),
-        "调用点参数 align 属性应被降级：\n{ir}"
+        "调用点参数 align 属性应保留：\n{ir}"
     );
-    assert!(ir.contains("call void @consume(ptr "));
 }

@@ -9,6 +9,8 @@
 enabled = true
 stack_budget = 4096
 other_pct = 20
+other_pct_wide = 0
+max_bytes = 4096
 other_level = 1
 
 [[slice_obfuscation.rules]]
@@ -24,8 +26,10 @@ level = 2
 |---|---|---|---|
 | `enabled` | `bool` | `true` | 关闭时输出跳过日志并返回 |
 | `stack_budget` | `usize` | `4096` | 单函数栈解密字节预算；上限 `65536`（越界截断），`0` 表示全部使用 Lazy 静态堆模式 |
-| `other_pct` | `u8` | `20` | 未命中显式规则时的抽样概率（`0..=100`，越界截断）；仅对 8-bit 字节串生效 |
-| `other_level` | `u8` | `1` | `other_pct` 命中时使用的等级，越界截断到 `0..=3` |
+| `other_pct` | `u8` | `20` | 未命中显式规则时 8-bit 字节串的抽样概率（`0..=100`，越界截断） |
+| `other_pct_wide` | `u8` | `0` | 未命中显式规则时 16/32/64/128-bit 元素的抽样概率（`0..=100`，越界截断）；默认 `0` 保持仅对 8-bit 抽样 |
+| `max_bytes` | `usize` | `4096` | 单个常量参与混淆的最大字节数；`0` 表示不限制。规则级 `max_bytes` 可覆盖 |
+| `other_level` | `u8` | `1` | 抽样命中时使用的等级，越界截断到 `0..=3` |
 | `rules` | `Vec<SliceRuleConfig>` | `[]` | 规则列表，别名 `rule` |
 
 ### `[[slice_obfuscation.rules]]`
@@ -44,6 +48,7 @@ level = 2
 | `with_nul` | `bool` | `false` | 要求数据以元素级 NUL 结尾；匹配时先剥离末尾 NUL |
 | `exclude` | `bool` | `false` | 排除规则，命中后直接跳过该常量 |
 | `level` | `u8` | `1` | 混淆等级，`0` = `obfstr`，`1..=3` = `obfstr2`，越界截断 |
+| `max_bytes` | 可选整数 | 继承全局 | 覆盖全局 `max_bytes`；`0` 表示该规则不限制长度 |
 
 规则约束：
 
@@ -54,12 +59,12 @@ level = 2
 
 ## 行为与限制
 
-- 仅候选纯常量全局数组（直接数组成员或单字段 struct 包裹的数组，地址空间为 0），且必须有指令级引用；无指令引用的常量会跳过。
+- 仅候选纯常量全局数组（直接数组成员或单字段 struct 包裹的数组，地址空间为 0），且必须有指令级引用；无指令引用的常量会跳过。元素类型支持 8/16/32/64/128 位整数，以及 `half` / `float` / `double`（按同宽整数位模式混淆，使用方仍按原类型读取）；`i1` 或非 8 倍位宽等不支持的元素形态会记录明确拒绝日志并保持不变。
 - 匹配判定顺序：`exclude` 规则优先（命中即排除）；否则取第一条命中的启用规则；未命中显式规则时仅对 8-bit 字节串按 `other_pct` 抽样。
 - 优先为每个父函数分别选择单函数栈预算内的非 Lazy 栈解密（按 `level` 降序、字节数升序、引用数升序分配预算；跨函数引用会分别计入各父函数预算并为每个父函数生成独立栈缓冲区）；任一父函数超出预算或存在不安全的跨函数/不可栈解密引用时，该常量使用 Lazy 静态堆解密。栈预算在生成运行期代码前按计划一次性预留，后续运行时构建失败只会跳过对应改写而不会超用预算。
-- 栈模式对调用点的安全判定会保守拒绝 `musttail` 调用与带 operand bundle 的调用（bundle 内可能捕获栈指针）；`llvm.memcpy.*` / `llvm.memmove.*` / `llvm.memcmp.*` 的只读豁免仅适用于无函数体的声明且符号名按 `.` 分段精确匹配这些前缀，其余调用仍要求对应指针参数带有 `nocapture` 属性（调用点或被调函数均可）。父函数内存在任何 `musttail` 调用时也整体回退 Lazy，避免返回前擦除插入破坏 `musttail` 必须紧邻 `ret` 的约束。
+- 栈模式对调用点的安全判定会保守拒绝 `musttail` 调用本身；operand bundle 不再一律拒绝，而是逐个输入检查是否等于或派生自缓冲区指针（真正捕获时才拒绝）。`llvm.memcpy.*` / `llvm.memmove.*` / `llvm.memcmp.*` 的只读豁免仅适用于无函数体的声明且符号名按 `.` 分段精确匹配这些前缀，其余调用仍要求对应指针参数带有不捕获属性（调用点或被调函数均可；LLVM 21/22 为 `nocapture`，LLVM 23 起为等价的 `captures(none)`）。函数内无关的 `musttail` 调用不再阻止其它候选使用栈模式；`musttail` 紧邻的 `ret` 会跳过收尾擦除以保持 IR 合法。
 - 栈模式改写后会在每个非 GEP 用户指令后以及父函数的每个 `ret` 前插入 volatile `llvm.memset` 清零栈缓冲区，覆盖经 GEP 派生读取等延迟到函数返回前才回收的路径，避免明文长期留在栈上。
 - 经 `ConstantExpr` 间接引用的常量在改写时会以运行期解密结果为叶子物化为普通指令（`getelementptr` / `ptrtoint` 等，含 PHI 入边）；因存在非直接指令引用，这类常量固定使用 Lazy 模式。
-- Lazy 模式的堆缓冲区仅保证元素自然对齐；沿 GEP / PHI / select 等指针派生链可达的 Load/Store 对齐会被降级到自然对齐，调用参数（调用点与被调函数）上高于自然对齐的 `align` 属性会被移除。
+- Lazy 模式的堆缓冲区仅保证元素自然对齐（`level = 0` 的桩返回 16 字节对齐结构体内的数据指针，可保留最高 16 字节对齐）；沿 GEP / PHI / select 等指针派生链可达的 Load/Store/atomicrmw/cmpxchg 对齐会被降级，调用参数（调用点与被调函数）上高于自然对齐的 `align` 属性会被移除，降级不限制派生链深度（仅防环）。
 - 链接 rs2ir 生成模块前会校验其 target triple / DataLayout 与宿主模块一致；不一致（例如交叉编译未配置 `[rust_toolchain] target`）时记录错误并跳过链接，不修改宿主模块。改写指令引用后，若内部/私有全局常量已无任何引用则删除明文符号，外部可见符号保留声明以保证链接合法。交叉编译配置见 [Windows 交叉编译指南](../cross-compile-windows.md)。
 - 插件生成运行期解密代码依赖 `src/utils/ir_utils/stubs/`、`src/utils/ir_utils/rs2ir/` 与 `[rust_toolchain]` 配置，需要匹配的 Rust 工具链；触发 `-Z build-std` 回退时还需 `rust-src`。
