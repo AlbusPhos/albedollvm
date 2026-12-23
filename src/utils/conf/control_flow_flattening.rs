@@ -66,6 +66,8 @@ pub struct ControlFlowFlatteningRuleConfig {
     #[serde(deserialize_with = "crate::utils::conf::clamped_de::opt_usize")]
     pub max_native_switch_cases: Option<usize>,
     #[serde(deserialize_with = "crate::utils::conf::clamped_de::opt_usize")]
+    pub max_total_switch_cases: Option<usize>,
+    #[serde(deserialize_with = "crate::utils::conf::clamped_de::opt_usize")]
     pub max_fix_stack_iters: Option<usize>,
     #[serde(deserialize_with = "crate::utils::conf::clamped_de::opt_u8")]
     pub decoy_cases_pct: Option<u8>,
@@ -81,6 +83,9 @@ impl ControlFlowFlatteningRuleConfig {
         }
         if let Some(v) = self.max_native_switch_cases {
             cfg.max_native_switch_cases = v;
+        }
+        if let Some(v) = self.max_total_switch_cases {
+            cfg.max_total_switch_cases = v;
         }
         if let Some(v) = self.max_fix_stack_iters {
             cfg.max_fix_stack_iters = v;
@@ -135,6 +140,9 @@ pub struct ControlFlowFlatteningConfig {
     /// 原生 switch 的 case 数超过该值时整函数跳过；0 表示不允许含 switch 的函数。
     #[serde(deserialize_with = "crate::utils::conf::clamped_de::usize")]
     pub max_native_switch_cases: usize,
+    /// 函数内全部原生 switch 的 case 总数上限（逐 case 线性展开的总预算）；0 表示无上限。
+    #[serde(deserialize_with = "crate::utils::conf::clamped_de::usize")]
+    pub max_total_switch_cases: usize,
     /// fixStack 降级 SSA 的最大迭代次数；有效下限为 2（0/1 归一为 2）。
     #[serde(deserialize_with = "crate::utils::conf::clamped_de::usize")]
     pub max_fix_stack_iters: usize,
@@ -152,6 +160,7 @@ impl Default for ControlFlowFlatteningConfig {
             other_pct: 65,
             skip_total_blocks: 4096,
             max_native_switch_cases: 2048,
+            max_total_switch_cases: 4096,
             max_fix_stack_iters: 1024,
             decoy_cases_pct: 25,
             dispatch: CffDispatch::Xoshiro,

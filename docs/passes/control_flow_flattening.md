@@ -10,6 +10,7 @@ enabled = true
 other_pct = 65
 skip_total_blocks = 4096
 max_native_switch_cases = 2048
+max_total_switch_cases = 4096
 max_fix_stack_iters = 1024
 decoy_cases_pct = 25
 dispatch = "xoshiro"
@@ -21,6 +22,7 @@ dispatch = "xoshiro"
 | `other_pct` | `u8` | `65` | 未命中 `target_func` 规则的函数参与平坦化的概率（`0..=100`，越界截断） |
 | `skip_total_blocks` | `usize` | `4096` | 函数原始基本块数超过该值时整函数跳过（安全阀）；`0` 表示无上限（负值告警后按 `0` 处理） |
 | `max_native_switch_cases` | `usize` | `2048` | 原生 switch 的 case 数超过该值时整函数跳过；`0` 表示不允许含 switch 的函数 |
+| `max_total_switch_cases` | `usize` | `4096` | 函数内全部原生 switch 的 case 总数上限（逐 case 线性展开的总预算）；`0` 表示无上限 |
 | `max_fix_stack_iters` | `usize` | `1024` | SSA 降级（PHI/跨块值降为栈槽）最大迭代次数；跨块使用的 PHI 结果需要两轮降级，有效下限为 `2`，`0` / `1` 修正为 `2` |
 | `decoy_cases_pct` | `u8` | `25` | 诱饵 case 数量占函数原始基本块数的百分比（`0..=100`，越界截断）；诱饵数 `= ceil(blocks * decoy_cases_pct / 100)`，`0` 表示不生成诱饵 |
 | `dispatch` | `"splitmix64"` / `"xoshiro"` / `"cwg"` | `"xoshiro"` | 直接指定使用的 PRNG 调度器：`SplitMix64` / `Xoshiro256PlusPlus` / `Cwg64` |
@@ -39,7 +41,7 @@ dispatch = "xoshiro"
 - 含 token 型指令（`catchpad` / `cleanuppad` 等）、`landingpad`、`musttail` 调用，或含 target extension / `x86_amx` 等不支持栈槽降级结果类型（含嵌套在聚合类型中）且该值会被降级（PHI 或逃出块）的函数；
 - 含 `returns_twice` 调用点（如 `setjmp` / `llvm.eh.sjlj.*`；经 `GlobalAlias` 链调用同样识别）或 `llvm.localescape` / `llvm.localrecover` / `llvm.coro.*` / `llvm.experimental.deoptimize` 等入口块/协程/去优化敏感 intrinsic 的函数；
 - 含 `invoke` / `catchswitch` / `cleanupret` / `catchret` / `resume` / `indirectbr` / `callbr` 或未知带后继终结指令的函数；
-- 含原生 switch 且其 case 数超过 `max_native_switch_cases` 的函数（`0` 表示禁止任何 switch，包括无 case 的 switch）；
+- 含原生 switch 且其 case 数超过 `max_native_switch_cases`（`0` 表示禁止任何 switch，包括无 case 的 switch），或全部 switch case 总数超过 `max_total_switch_cases` 的函数；
 - 缺少终结指令或终结符形态（switch 条件/默认目标/case、分支后继/条件）无法安全改写的函数；
 - `target_func` 命中 `exclude = true` 规则，或命中仅指定给其他 Pass 的规则；
 - 未命中 `target_func` 规则且未通过 `other_pct` 抽样的函数。
@@ -52,7 +54,7 @@ dispatch = "xoshiro"
 - 显式包含：强制启用并绕过 `other_pct`；
 - `exclude = true`：跳过匹配函数；
 - 未命中规则（`Abstain`）：按 `other_pct` 抽样；
-- 规则内可覆盖 `skip_total_blocks`、`max_native_switch_cases`、`max_fix_stack_iters`、`decoy_cases_pct`、`dispatch`；`enabled` 与 `other_pct` 只能放在全局 `[control_flow_flattening]`。
+- 规则内可覆盖 `skip_total_blocks`、`max_native_switch_cases`、`max_total_switch_cases`、`max_fix_stack_iters`、`decoy_cases_pct`、`dispatch`；`enabled` 与 `other_pct` 只能放在全局 `[control_flow_flattening]`。
 
 ```toml
 [[target_func.rules]]
@@ -95,6 +97,6 @@ dispatch = "splitmix64"
 - 本 Pass 依赖 `rs2ir` 编译 helper 桩，需要与当前工具链匹配的 Rust 工具链（触发 `-Z build-std` 回退时还需 `rust-src`）；测试配置中需提供 `[rust_toolchain] toolchain = "__TEST_TOOLCHAIN__"`；
 - 每次函数调用都会执行一次 helper init（`from_seed` 开销随生成器族不同），热路径极高频调用的小函数应结合 `target_func` 排除或选择轻量生成器；
 - 每个被平坦化函数固定增加上述 PRNG 状态槽以及若干 SSA 降级栈槽；深递归、中断/受限栈环境需评估栈帧膨胀风险；
-- 函数平坦化会显著增加基本块数量与编译时间，建议通过 `skip_total_blocks`、`decoy_cases_pct` 与 `other_pct` 控制规模；原生 switch 会按 case 数线性展开为 `icmp/select` 链，请关注 `max_native_switch_cases` 对指令数的影响；
+- 函数平坦化会显著增加基本块数量与编译时间，建议通过 `skip_total_blocks`、`decoy_cases_pct` 与 `other_pct` 控制规模；原生 switch 会按 case 数线性展开为 `icmp/select` 链，请关注 `max_native_switch_cases` 与函数级总量 `max_total_switch_cases` 对指令数的影响；
 - 完整且 ABI 兼容（函数类型、C 调用约定、无 `byval` / `sret` / `inalloca` 等 ABI 参数属性）的 `_llvm_cff_*` helper 定义会被复用；定义不完整或 ABI 不匹配时，只让该生成器族失效：以唯一 `_llvm_cff_*_<随机后缀>` internal 名字重新链接一份 helper 副本并告警，不影响其它族与整模块平坦化；仅有声明时会重新链接 helper 定义覆盖声明；
 - 改写涉及函数控制流图时必须返回 `PreservedAnalyses::None`。

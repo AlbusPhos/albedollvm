@@ -734,6 +734,7 @@ fn should_skip_shape(
         return (true, false);
     }
     let entry_block = func.get_first_basic_block();
+    let mut total_switch_cases = 0usize;
 
     for bb in func.get_basic_blocks() {
         let is_entry = Some(bb) == entry_block;
@@ -853,6 +854,18 @@ fn should_skip_shape(
         };
         if !unsafe { LLVMIsASwitchInst(term.as_value_ref()) }.is_null() {
             let cases = term.switch_num_cases() as usize;
+            total_switch_cases = total_switch_cases.saturating_add(cases);
+            if cfg.max_total_switch_cases != 0 && total_switch_cases > cfg.max_total_switch_cases {
+                pdebug!(
+                    tag,
+                    module,
+                    "函数 {} 跳过: switch case 总数 {} 超过函数级上限 {}",
+                    name,
+                    total_switch_cases,
+                    cfg.max_total_switch_cases
+                );
+                return (true, false);
+            }
             if cfg.max_native_switch_cases == 0 || cases > cfg.max_native_switch_cases {
                 pdebug!(
                     tag,
