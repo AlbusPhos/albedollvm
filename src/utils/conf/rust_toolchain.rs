@@ -449,7 +449,19 @@ mod tests {
                 ..Default::default()
             };
             cfg.finalize();
-            assert_eq!(cfg.target_dir(), expected, "输入 {input:?} 校验失败");
+            if cfg!(windows) {
+                assert!(
+                    !RustToolchainConfig::is_valid_target_dir(input),
+                    "Windows 宿主应拒绝无盘符的 POSIX 绝对路径: {input:?}"
+                );
+                assert_eq!(
+                    cfg.target_dir(),
+                    default_target_dir(),
+                    "输入 {input:?} 应回退默认"
+                );
+            } else {
+                assert_eq!(cfg.target_dir(), expected, "输入 {input:?} 校验失败");
+            }
         }
 
         let windows_dirs = [
@@ -694,8 +706,8 @@ mod tests {
             );
         }
 
-        // 两种分隔符混用在 Windows 上是合法 Path，在非 Windows 宿主上则不是绝对路径。
-        for mixed in [r"\\server\\cache", "C:/cache\\mixed"] {
+        // 两种分隔符混用的 Windows 绝对路径：仅在 Windows 宿主上合法。
+        for mixed in [r"\\server\share/mixed", "C:/cache\\mixed"] {
             assert_eq!(
                 RustToolchainConfig::is_valid_target_dir(mixed),
                 cfg!(windows),
@@ -717,9 +729,10 @@ mod tests {
         assert!(RustToolchainConfig::is_valid_toolchain("1.98.0"));
         assert!(RustToolchainConfig::is_valid_toolchain("custom.toolchain"));
         let absolute = "/var/cache/albedollvm";
-        assert!(
+        assert_eq!(
             RustToolchainConfig::is_valid_target_dir(absolute),
-            "应当接受绝对 target_dir: {absolute}"
+            !cfg!(windows),
+            "POSIX 绝对 target_dir 仅在非 Windows 宿主上合法: {absolute}"
         );
         for windows_absolute in [
             r"C:\cache\albedollvm",
