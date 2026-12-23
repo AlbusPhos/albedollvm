@@ -68,7 +68,12 @@ fn run() {
     assert!(phi_loop.contains("ae."), "循环算术应编码/解码:\n{phi_loop}");
 
     let gated = func_region(&ir, "i32", "gated_ops");
-    assert!(gated.contains("ae.addsub"), "i4 加法应被编码:\n{gated}");
+    // 输出密钥 b 可能随机为 0，此时编码域加法就是编码操作数的普通 add，
+    // 线性表达式的唯一结果会被重命名为原指令名，不再包含 `ae.addsub` 字样。
+    assert!(
+        gated.contains("ae.") && !gated.contains("add i4 %a, %b"),
+        "i4 加法应被编码:\n{gated}"
+    );
     assert!(
         gated.contains("%vadd = add <2 x i32>"),
         "向量加法不应被编码:\n{gated}"
