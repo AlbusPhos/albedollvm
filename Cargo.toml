@@ -526,6 +526,10 @@ path = "tests/passes/anti_disassembly/test_cargo_cross_windows_wsl2_x86_64-pc-wi
 # ---- control_flow_flattening ----
 
 [[test]]
+name = "control_flow_flattening_ir_skip_total_blocks_zero"
+path = "tests/passes/control_flow_flattening/test_ir_skip_total_blocks_zero.rs"
+
+[[test]]
 name = "control_flow_flattening_ir_disabled"
 path = "tests/passes/control_flow_flattening/test_ir_disabled.rs"
 

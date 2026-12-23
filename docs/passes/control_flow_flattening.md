@@ -19,7 +19,7 @@ dispatch = "xoshiro"
 |---|---|---:|---|
 | `enabled` | `bool` | `true` | 关闭时输出跳过日志并返回 |
 | `other_pct` | `u8` | `65` | 未命中 `target_func` 规则的函数参与平坦化的概率（`0..=100`，越界截断） |
-| `skip_total_blocks` | `usize` | `4096` | 函数原始基本块数超过该值时整函数跳过（安全阀）；`0` 表示跳过所有非空函数 |
+| `skip_total_blocks` | `usize` | `4096` | 函数原始基本块数超过该值时整函数跳过（安全阀）；`0` 表示无上限（负值告警后按 `0` 处理） |
 | `max_native_switch_cases` | `usize` | `2048` | 原生 switch 的 case 数超过该值时整函数跳过；`0` 表示不允许含 switch 的函数 |
 | `max_fix_stack_iters` | `usize` | `1024` | SSA 降级（PHI/跨块值降为栈槽）最大迭代次数；跨块使用的 PHI 结果需要两轮降级，有效下限为 `2`，`0` / `1` 修正为 `2` |
 | `decoy_cases_pct` | `u8` | `25` | 诱饵 case 数量占函数原始基本块数的百分比（`0..=100`，越界截断）；诱饵数 `= ceil(blocks * decoy_cases_pct / 100)`，`0` 表示不生成诱饵 |
@@ -31,7 +31,7 @@ dispatch = "xoshiro"
 整函数跳过：
 
 - 只有声明、没有任何基本块的函数；
-- 基本块数小于 2 或超过 `skip_total_blocks` 的函数；
+- 基本块数小于 2 或超过 `skip_total_blocks` 的函数（`skip_total_blocks = 0` 时不设上限）；
 - 存在不可达基本块的函数（不可达块内的 SSA 使用不满足常规支配关系，平坦化后会变为可达并触发 verifier 错误），或存在指向入口块后继的函数；
 - 含 `naked` / `returns_twice` / `presplitcoroutine` 属性、`_llvm_cff_*` PRNG helper 函数；
 - 入口块含非静态 alloca（动态大小、`inalloca` 等）的函数；这类 alloca 在切分入口块时会被移出入口块，无法保证跨块支配关系；

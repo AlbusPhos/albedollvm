@@ -381,7 +381,7 @@ fn should_skip_shape(
         );
         return true;
     }
-    if block_count > cfg.skip_total_blocks {
+    if cfg.skip_total_blocks != 0 && block_count > cfg.skip_total_blocks {
         pdebug!(
             tag,
             module,
