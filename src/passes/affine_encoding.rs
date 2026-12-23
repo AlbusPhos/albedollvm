@@ -23,17 +23,18 @@ use llvm_pass::inkwell::types::IntType;
 use llvm_pass::inkwell::values::{AsValueRef, FunctionValue, InstructionValue, IntValue};
 use llvm_pass::llvm_sys::LLVMTypeKind;
 use llvm_pass::llvm_sys::core::{
-    LLVMBuildFreeze, LLVMConstInt, LLVMConstIntGetZExtValue, LLVMConstSub, LLVMConstTrunc,
-    LLVMConstVector, LLVMCountIncoming, LLVMGetAggregateElement, LLVMGetBasicBlockTerminator,
-    LLVMGetElementType, LLVMGetEntryBasicBlock, LLVMGetFirstInstruction, LLVMGetICmpPredicate,
-    LLVMGetICmpSameSign, LLVMGetIncomingBlock, LLVMGetIncomingValue, LLVMGetInstructionOpcode,
-    LLVMGetInstructionParent, LLVMGetIntTypeWidth, LLVMGetNSW, LLVMGetNUW, LLVMGetNextInstruction,
-    LLVMGetNumOperandBundles, LLVMGetNumOperands, LLVMGetNumSuccessors, LLVMGetOperand,
-    LLVMGetPreviousInstruction, LLVMGetSuccessor, LLVMGetTailCallKind, LLVMGetTypeContext,
-    LLVMGetTypeKind, LLVMGetVectorSize, LLVMInt64TypeInContext, LLVMIsAArgument, LLVMIsAConstant,
-    LLVMIsAConstantAggregateZero, LLVMIsAConstantDataVector, LLVMIsAConstantInt,
-    LLVMIsAConstantVector, LLVMIsAInstruction, LLVMReplaceAllUsesWith, LLVMSetICmpSameSign,
-    LLVMSetNSW, LLVMSetNUW, LLVMSetOperand, LLVMTypeOf,
+    LLVMBuildFreeze, LLVMConstInt, LLVMConstIntGetZExtValue, LLVMConstVector, LLVMCountIncoming,
+    LLVMDisposeMessage, LLVMGetAggregateElement, LLVMGetBasicBlockTerminator, LLVMGetElementType,
+    LLVMGetEntryBasicBlock, LLVMGetFirstInstruction, LLVMGetICmpPredicate, LLVMGetICmpSameSign,
+    LLVMGetIncomingBlock, LLVMGetIncomingValue, LLVMGetInstructionOpcode, LLVMGetInstructionParent,
+    LLVMGetIntTypeWidth, LLVMGetNSW, LLVMGetNUW, LLVMGetNextInstruction, LLVMGetNumOperandBundles,
+    LLVMGetNumOperands, LLVMGetNumSuccessors, LLVMGetOperand, LLVMGetPreviousInstruction,
+    LLVMGetSuccessor, LLVMGetTailCallKind, LLVMGetTypeContext, LLVMGetTypeKind, LLVMGetVectorSize,
+    LLVMInt64TypeInContext, LLVMIsAArgument, LLVMIsAConstant, LLVMIsAConstantAggregateZero,
+    LLVMIsAConstantDataVector, LLVMIsAConstantInt, LLVMIsAConstantVector, LLVMIsAInstruction,
+    LLVMPrintValueToString, LLVMReplaceAllUsesWith, LLVMSetICmpSameSign, LLVMSetNSW,
+    LLVMSetNUW, LLVMSetOperand,
+    LLVMTypeOf, LLVMVectorType,
 };
 use llvm_pass::llvm_sys::prelude::{LLVMBasicBlockRef, LLVMTypeRef, LLVMValueRef};
 use llvm_pass::llvm_sys::{LLVMIntPredicate, LLVMOpcode, LLVMTailCallKind};
@@ -144,7 +145,7 @@ fn is_eligible_width(width: u32) -> bool {
     (2..=MAX_AFFINE_BIT_WIDTH).contains(&width)
 }
 
-/// 读取整数标量常量；宽于 64 位的常量按 `x - zext(trunc(x))` 拆分高低 64 位，
+/// 读取整数标量常量；宽于 64 位的常量从 IR 文本按有符号十进制解析为 `u128`，
 /// 避免 [`LLVMConstIntGetZExtValue`] 在活跃位超过 64 时断言。
 fn scalar_constant_value(raw: LLVMValueRef, width: u32) -> Option<u128> {
     if unsafe { LLVMIsAConstantInt(raw) }.is_null() {
@@ -153,18 +154,18 @@ fn scalar_constant_value(raw: LLVMValueRef, width: u32) -> Option<u128> {
     if width <= 64 {
         return Some((unsafe { LLVMConstIntGetZExtValue(raw) } as u128) & width_mask(width));
     }
-    // SAFETY: raw 已确认是整数常量；对同上下文类型做的常量运算只读。
-    unsafe {
-        let ty = LLVMTypeOf(raw);
-        let ctx = LLVMGetTypeContext(ty);
-        let i64_ty = LLVMInt64TypeInContext(ctx);
-        let low64 = LLVMConstIntGetZExtValue(LLVMConstTrunc(raw, i64_ty));
-        let low = low64 as u128;
-        // raw - zext(low) 只保留高 64 位，trunc 回 i64 即得高位。
-        let high_part = LLVMConstSub(raw, LLVMConstInt(ty, low64, 0));
-        let high = LLVMConstIntGetZExtValue(LLVMConstTrunc(high_part, i64_ty)) as u128;
-        Some((low | (high << 64)) & width_mask(width))
+    // LLVM 把 i128 常量打印为有符号十进制（如 `i128 -1`），i128 解析覆盖全部位型。
+    let msg = unsafe { LLVMPrintValueToString(raw) };
+    if msg.is_null() {
+        return None;
     }
+    let text = unsafe { std::ffi::CStr::from_ptr(msg) }
+        .to_string_lossy()
+        .into_owned();
+    unsafe { LLVMDisposeMessage(msg) };
+    let token = text.rsplit(' ').next()?;
+    let value = token.parse::<i128>().ok()? as u128;
+    Some(value & width_mask(width))
 }
 
 /// 读取整数常量（标量或 splat 向量）；非 splat 向量返回 `None`，交由边界解码。
@@ -1588,6 +1589,29 @@ impl ModulePass for AffineEncodingPass {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use llvm_pass::inkwell::context::Context;
+
+    #[test]
+    fn i128_constant_extraction_keeps_high_word() {
+        let ctx = Context::create();
+        let ty = ctx.i128_type();
+        for value in [
+            0u128,
+            1,
+            0xffff_ffff_ffff_ffff,
+            0x1_0000_0000_0000_0000,
+            0x0123_4567_89ab_cdef_fedc_ba98_7654_3211,
+            0x048d_159e_26af_37c2_f809_1a2b_3c4d_5e77,
+            u128::MAX,
+        ] {
+            let c = ty.const_int_arbitrary_precision(&[value as u64, (value >> 64) as u64]);
+            assert_eq!(
+                constant_int_value(c.as_value_ref(), 128),
+                Some(value),
+                "value={value:#x}"
+            );
+        }
+    }
 
     #[test]
     fn replacement_key_mapping_never_overwrites_existing_entry() {

@@ -28,14 +28,17 @@ use llvm_pass::inkwell::values::{
 #[allow(deprecated)]
 use llvm_pass::llvm_sys::core::LLVMIsABranchInst;
 use llvm_pass::llvm_sys::core::{
-    LLVMAliasGetAliasee, LLVMCountStructElementTypes, LLVMGetCalledValue, LLVMGetElementType,
-    LLVMGetFirstUse, LLVMGetInstructionOpcode, LLVMGetInstructionParent, LLVMGetNextUse,
-    LLVMGetTailCallKind, LLVMGetTypeKind, LLVMGetUser, LLVMIsAFunction, LLVMIsAGlobalAlias,
-    LLVMIsAInstruction, LLVMIsASwitchInst, LLVMIsOpaqueStruct, LLVMSetAlignment, LLVMSetVolatile,
+    LLVMAddIncoming, LLVMAliasGetAliasee, LLVMBuildPhi, LLVMCountIncoming,
+    LLVMCountStructElementTypes, LLVMDeleteBasicBlock, LLVMDisposeMessage, LLVMGetCalledValue,
+    LLVMGetElementType, LLVMGetFirstUse, LLVMGetIncomingBlock, LLVMGetIncomingValue,
+    LLVMGetInstructionOpcode, LLVMGetInstructionParent, LLVMGetNextUse, LLVMGetPoison,
+    LLVMGetTailCallKind, LLVMGetTypeKind, LLVMGetUser, LLVMGetValueKind, LLVMIsAFunction,
+    LLVMIsAGlobalAlias, LLVMIsAInstruction, LLVMIsASwitchInst, LLVMIsOpaqueStruct,
+    LLVMPrintValueToString, LLVMReplaceAllUsesWith, LLVMSetAlignment, LLVMSetVolatile,
     LLVMStructGetTypeAtIndex, LLVMTypeOf,
 };
 use llvm_pass::llvm_sys::prelude::LLVMTypeRef;
-use llvm_pass::llvm_sys::{LLVMOpcode, LLVMTailCallKind, LLVMTypeKind};
+use llvm_pass::llvm_sys::{LLVMOpcode, LLVMTailCallKind, LLVMTypeKind, LLVMValueKind};
 use llvm_pass::{BasicBlockExt, InstructionExt, ModulePass, ModuleRef, PreservedAnalyses};
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -339,14 +342,247 @@ fn helper_signatures_match(module: &Module<'_>, family: CffRngFamily) -> bool {
     init_ok && peek_ok && consume_ok
 }
 
+/// 从入口块出发的可达块集合（键为块指针）。
+fn reachable_blocks(func: FunctionValue<'_>) -> FxHashSet<usize> {
+    let mut reachable: FxHashSet<usize> = FxHashSet::default();
+    let Some(entry) = func.get_first_basic_block() else {
+        return reachable;
+    };
+    let mut stack = vec![entry];
+    while let Some(bb) = stack.pop() {
+        if !reachable.insert(bb.as_mut_ptr() as usize) {
+            continue;
+        }
+        if let Some(term) = bb.get_terminator() {
+            for idx in 0..term.num_successors() {
+                if let Some(succ) = term.get_successor(idx)
+                    && !reachable.contains(&(succ.as_mut_ptr() as usize))
+                {
+                    stack.push(succ);
+                }
+            }
+        }
+    }
+    reachable
+}
+
+/// 是否有 `blockaddress` 取用了本函数的块地址（取用时不可删除不可达块）。
+fn block_address_taken(func: FunctionValue<'_>) -> bool {
+    let mut use_ref = unsafe { LLVMGetFirstUse(func.as_value_ref()) };
+    while !use_ref.is_null() {
+        let user = unsafe { LLVMGetUser(use_ref) };
+        if !user.is_null()
+            && unsafe { LLVMGetValueKind(user) } == LLVMValueKind::LLVMBlockAddressValueKind
+        {
+            return true;
+        }
+        use_ref = unsafe { LLVMGetNextUse(use_ref) };
+    }
+    false
+}
+
+/// 从 `phi` 中删除前驱属于 `dead` 的入边；有变化时重建 PHI。
+fn drop_phi_incoming_from(
+    builder: &Builder<'_>,
+    phi: InstructionValue<'_>,
+    dead: &FxHashSet<usize>,
+) {
+    let raw = phi.as_value_ref();
+    let count = unsafe { LLVMCountIncoming(raw) };
+    let mut values = Vec::with_capacity(count as usize);
+    let mut blocks = Vec::with_capacity(count as usize);
+    for idx in 0..count {
+        let block = unsafe { LLVMGetIncomingBlock(phi.as_value_ref(), idx) };
+        if dead.contains(&(block as usize)) {
+            continue;
+        }
+        values.push(unsafe { LLVMGetIncomingValue(raw, idx) });
+        blocks.push(block);
+    }
+    if values.len() as u32 == count {
+        return;
+    }
+    debug_assert!(
+        !values.is_empty(),
+        "可达块的 PHI 至少保留一个来自可达前驱的入边"
+    );
+    if values.is_empty() {
+        return;
+    }
+    unsafe {
+        let ty = LLVMTypeOf(raw);
+        builder.position_before(&phi);
+        let new_raw = LLVMBuildPhi(builder.as_mut_ptr(), ty, c"".as_ptr());
+        LLVMAddIncoming(
+            new_raw,
+            values.as_mut_ptr(),
+            blocks.as_mut_ptr(),
+            values.len() as u32,
+        );
+        LLVMReplaceAllUsesWith(raw, new_raw);
+    }
+    phi.erase_from_basic_block();
+}
+
+/// 删除不可达基本块，返回删除数量；块地址被取用或死块含 EH 指令时返回 `None`。
+///
+/// 先断开不可达块内部的值依赖（PHI 删除、其余结果 RAUW 为 poison、终结符改
+/// `unreachable`），再重建可达块 PHI，最后删除，避免删除顺序造成悬挂引用。
+fn remove_unreachable_blocks(builder: &Builder<'_>, func: FunctionValue<'_>) -> Option<usize> {
+    let reachable = reachable_blocks(func);
+    let dead: Vec<BasicBlock<'_>> = func
+        .get_basic_blocks()
+        .into_iter()
+        .filter(|bb| !reachable.contains(&(bb.as_mut_ptr() as usize)))
+        .collect();
+    if dead.is_empty() {
+        return Some(0);
+    }
+    if block_address_taken(func) {
+        return None;
+    }
+    for bb in &dead {
+        for inst in bb.get_instructions() {
+            let opcode = unsafe { LLVMGetInstructionOpcode(inst.as_value_ref()) };
+            if matches!(
+                opcode,
+                LLVMOpcode::LLVMInvoke
+                    | LLVMOpcode::LLVMCatchSwitch
+                    | LLVMOpcode::LLVMCatchPad
+                    | LLVMOpcode::LLVMCleanupPad
+                    | LLVMOpcode::LLVMCatchRet
+                    | LLVMOpcode::LLVMCleanupRet
+                    | LLVMOpcode::LLVMResume
+                    | LLVMOpcode::LLVMLandingPad
+            ) {
+                return None;
+            }
+        }
+    }
+
+    let dead_keys: FxHashSet<usize> = dead.iter().map(|bb| bb.as_mut_ptr() as usize).collect();
+    for &bb in &dead {
+        let mut phis = Vec::new();
+        for inst in bb.get_instructions() {
+            if unsafe { LLVMGetInstructionOpcode(inst.as_value_ref()) } == LLVMOpcode::LLVMPHI {
+                phis.push(inst);
+                continue;
+            }
+            let ty = unsafe { LLVMTypeOf(inst.as_value_ref()) };
+            if unsafe { LLVMGetTypeKind(ty) } == LLVMTypeKind::LLVMVoidTypeKind {
+                continue;
+            }
+            // SAFETY: ty 是存活指令的结果类型；poison 是该类型的合法值。
+            unsafe {
+                let poison = LLVMGetPoison(ty);
+                LLVMReplaceAllUsesWith(inst.as_value_ref(), poison);
+            }
+        }
+        for phi in phis {
+            // SAFETY: phi 是存活 PHI；poison 是其结果类型的合法值。
+            unsafe {
+                let poison = LLVMGetPoison(LLVMTypeOf(phi.as_value_ref()));
+                LLVMReplaceAllUsesWith(phi.as_value_ref(), poison);
+            }
+            phi.erase_from_basic_block();
+        }
+    }
+    for &bb in &dead {
+        if let Some(term) = bb.get_terminator() {
+            term.erase_from_basic_block();
+            builder.position_at_end(bb);
+            let _ = builder.build_unreachable();
+        }
+    }
+    for bb in func.get_basic_blocks() {
+        if dead_keys.contains(&(bb.as_mut_ptr() as usize)) {
+            continue;
+        }
+        let phis: Vec<InstructionValue<'_>> = bb
+            .get_instructions()
+            .take_while(|inst| {
+                (unsafe { LLVMGetInstructionOpcode(inst.as_value_ref()) }) == LLVMOpcode::LLVMPHI
+            })
+            .collect();
+        for phi in phis {
+            drop_phi_incoming_from(builder, phi, &dead_keys);
+        }
+    }
+    let count = dead.len();
+    for bb in dead {
+        // SAFETY: 已断开全部值与块引用，bb 无使用者。
+        unsafe { LLVMDeleteBasicBlock(bb.as_mut_ptr()) };
+    }
+    Some(count)
+}
+
+/// alloca 指针是否被要求“操作数直接指向 alloca”的结构约束 intrinsic 使用。
+fn alloca_has_structural_users(inst: InstructionValue<'_>) -> bool {
+    let mut use_ref = unsafe { LLVMGetFirstUse(inst.as_value_ref()) };
+    while !use_ref.is_null() {
+        let user = unsafe { LLVMGetUser(use_ref) };
+        let inst_user = unsafe { LLVMIsAInstruction(user) };
+        if !inst_user.is_null()
+            && unsafe { LLVMGetInstructionOpcode(inst_user) } == LLVMOpcode::LLVMCall
+        {
+            let user_inst = unsafe { InstructionValue::new(inst_user) };
+            if let Some(name) = called_function_name(user_inst)
+                && (name.starts_with("llvm.lifetime.")
+                    || name.starts_with("llvm.gcroot")
+                    || name.starts_with("llvm.stackprotector")
+                    || name.starts_with("llvm.localescape")
+                    || name.starts_with("llvm.localrecover")
+                    || name.starts_with("llvm.invariant."))
+            {
+                return true;
+            }
+        }
+        use_ref = unsafe { LLVMGetNextUse(use_ref) };
+    }
+    false
+}
+
+/// C API 未暴露 `AllocaInst::isUsedWithInAlloca`，只能检查打印文本中的关键字。
+fn alloca_is_inalloca(inst: InstructionValue<'_>) -> bool {
+    let msg = unsafe { LLVMPrintValueToString(inst.as_value_ref()) };
+    if msg.is_null() {
+        return true;
+    }
+    let text = unsafe { std::ffi::CStr::from_ptr(msg) }
+        .to_string_lossy()
+        .into_owned();
+    unsafe { LLVMDisposeMessage(msg) };
+    text.contains("inalloca")
+}
+
+/// 入口块切分点：保证全部 alloca（含动态大小与 inalloca）留在入口块。
+fn entry_split_point(entry: BasicBlock<'_>) -> Option<InstructionValue<'_>> {
+    let mut seen_alloca = false;
+    let mut after_last_alloca: Option<InstructionValue<'_>> = None;
+    for inst in entry.get_instructions() {
+        if unsafe { LLVMGetInstructionOpcode(inst.as_value_ref()) } == LLVMOpcode::LLVMAlloca {
+            seen_alloca = true;
+            after_last_alloca = None;
+        } else if seen_alloca && after_last_alloca.is_none() {
+            after_last_alloca = Some(inst);
+        }
+    }
+    if seen_alloca {
+        after_last_alloca.or_else(|| entry.get_terminator())
+    } else {
+        entry.first_non_phi_or_dbg_or_alloca()
+    }
+}
+
 /// 终结符/指令形态门控：不满足平坦化前提的整函数跳过。
+/// 返回 `(是否跳过, 是否已修改函数)`。
 fn should_skip_shape(
     tag: &str,
     module: &ModuleRef<'_>,
     func: FunctionValue<'_>,
     name: &str,
     cfg: &ControlFlowFlatteningConfig,
-) -> bool {
+) -> (bool, bool) {
     if name.starts_with("_llvm_cff_") {
         pdebug!(
             tag,
@@ -354,7 +590,7 @@ fn should_skip_shape(
             "函数 {} 跳过: CFF PRNG helper 自身不参与平坦化",
             name
         );
-        return true;
+        return (true, false);
     }
     if function_has_enum_attribute(func, "naked")
         || function_has_enum_attribute(func, "returns_twice")
@@ -365,11 +601,35 @@ fn should_skip_shape(
             "函数 {} 跳过: 含 naked/returns_twice 属性",
             name
         );
-        return true;
+        return (true, false);
     }
     if function_has_enum_attribute(func, "presplitcoroutine") {
         pdebug!(tag, module, "函数 {} 跳过: 含 presplitcoroutine 属性", name);
-        return true;
+        return (true, false);
+    }
+    let builder = module.as_inkwell().get_context().create_builder();
+    let mut modified = false;
+    match remove_unreachable_blocks(&builder, func) {
+        Some(0) => {}
+        Some(count) => {
+            pdebug!(
+                tag,
+                module,
+                "函数 {} 先删除 {} 个不可达基本块再平坦化",
+                name,
+                count
+            );
+            modified = true;
+        }
+        None => {
+            pdebug!(
+                tag,
+                module,
+                "函数 {} 跳过: 存在不可达基本块且无法安全删除（blockaddress 或含 EH 指令）",
+                name
+            );
+            return (true, false);
+        }
     }
     let block_count = func.count_basic_blocks() as usize;
     if block_count < 2 {
@@ -379,7 +639,7 @@ fn should_skip_shape(
             "函数 {} 跳过: 只有 1 个基本块, 无需平坦化",
             name
         );
-        return true;
+        return (true, false);
     }
     if cfg.skip_total_blocks != 0 && block_count > cfg.skip_total_blocks {
         pdebug!(
@@ -390,7 +650,7 @@ fn should_skip_shape(
             block_count,
             cfg.skip_total_blocks
         );
-        return true;
+        return (true, false);
     }
     let entry_block = func.get_first_basic_block();
 
@@ -399,29 +659,26 @@ fn should_skip_shape(
         for inst in bb.get_instructions() {
             let opcode = unsafe { LLVMGetInstructionOpcode(inst.as_value_ref()) };
             if opcode == LLVMOpcode::LLVMAlloca {
-                // entry 内的动态大小 / inalloca 等非静态 alloca 会在 split 时被移出
-                // entry，且 fix_stack 无法保证其跨块使用的支配关系。
-                if is_entry && !inst.is_static_alloca() {
-                    pdebug!(
-                        tag,
-                        module,
-                        "函数 {} 跳过: 入口块含非静态 alloca（动态大小/inalloca 等）",
-                        name
-                    );
-                    return true;
+                // 切分点保证全部 alloca 留在入口块；只有 inalloca 的栈布局约束
+                // 不允许入口块再被改写。
+                if is_entry && !inst.is_static_alloca() && alloca_is_inalloca(inst) {
+                    pdebug!(tag, module, "函数 {} 跳过: 入口块含 inalloca", name);
+                    return (true, false);
                 }
-                // 非 entry 块 alloca 无法安全提升，且 fix_stack 会将其指针结果
-                // 降级为栈槽，导致 llvm.lifetime / gcroot / stackprotector 等
-                // 要求操作数直接指向 alloca 的结构约束被破坏。
+                // 非 entry 块 alloca 的指针若逃出块且被结构约束 intrinsic 使用，
+                // fix_stack 的栈槽降级会破坏“操作数必须直接指向 alloca”。
                 if !is_entry {
-                    pdebug!(
-                        tag,
-                        module,
-                        "函数 {} 跳过: 非 entry 块 {} 含 alloca",
-                        name,
-                        bb.get_name().to_string_lossy()
-                    );
-                    return true;
+                    let escapes = value_escapes(inst, bb) || inst.is_used_outside_of_block(bb);
+                    if escapes && alloca_has_structural_users(inst) {
+                        pdebug!(
+                            tag,
+                            module,
+                            "函数 {} 跳过: 非 entry 块 {} 的 alloca 逃逸且被结构约束 intrinsic 使用",
+                            name,
+                            bb.get_name().to_string_lossy()
+                        );
+                        return (true, false);
+                    }
                 }
             }
             if inst.is_token_type()
@@ -438,9 +695,12 @@ fn should_skip_shape(
                     "函数 {} 跳过: 含 token/EH pad 类型指令, 暂不支持异常路径",
                     name
                 );
-                return true;
+                return (true, false);
             }
-            if !instruction_result_type_supports_stack_slot(inst) {
+            let demotable = opcode == LLVMOpcode::LLVMPHI
+                || value_escapes(inst, bb)
+                || inst.is_used_outside_of_block(bb);
+            if demotable && !instruction_result_type_supports_stack_slot(inst) {
                 pdebug!(
                     tag,
                     module,
@@ -448,19 +708,19 @@ fn should_skip_shape(
                     name,
                     bb.get_name().to_string_lossy()
                 );
-                return true;
+                return (true, false);
             }
             if opcode == LLVMOpcode::LLVMCall
                 && unsafe { LLVMGetTailCallKind(inst.as_value_ref()) }
                     == LLVMTailCallKind::LLVMTailCallKindMustTail
             {
                 pdebug!(tag, module, "函数 {} 跳过: 含 musttail 调用", name);
-                return true;
+                return (true, false);
             }
             if opcode == LLVMOpcode::LLVMCall {
                 if call_is_returns_twice(inst) {
                     pdebug!(tag, module, "函数 {} 跳过: 含 returns_twice 调用点", name);
-                    return true;
+                    return (true, false);
                 }
                 if let Some(callee_name) = called_function_name(inst)
                     && (callee_name.starts_with("llvm.localescape")
@@ -476,7 +736,7 @@ fn should_skip_shape(
                         name,
                         callee_name
                     );
-                    return true;
+                    return (true, false);
                 }
             }
             if matches!(
@@ -496,7 +756,7 @@ fn should_skip_shape(
                     name,
                     bb.get_name().to_string_lossy()
                 );
-                return true;
+                return (true, false);
             }
         }
 
@@ -508,7 +768,7 @@ fn should_skip_shape(
                 name,
                 bb.get_name().to_string_lossy()
             );
-            return true;
+            return (true, false);
         };
         if !unsafe { LLVMIsASwitchInst(term.as_value_ref()) }.is_null() {
             let cases = term.switch_num_cases() as usize;
@@ -521,7 +781,7 @@ fn should_skip_shape(
                     cases,
                     cfg.max_native_switch_cases
                 );
-                return true;
+                return (true, false);
             }
             if extract_condition(term).is_none()
                 || term.switch_default_dest().is_none()
@@ -534,7 +794,7 @@ fn should_skip_shape(
                     name,
                     bb.get_name().to_string_lossy()
                 );
-                return true;
+                return (true, false);
             }
         } else if is_branch_inst(term) {
             let num_succ = term.num_successors();
@@ -549,7 +809,7 @@ fn should_skip_shape(
                     name,
                     bb.get_name().to_string_lossy()
                 );
-                return true;
+                return (true, false);
             }
         } else if term.num_successors() > 0 {
             pdebug!(
@@ -559,7 +819,7 @@ fn should_skip_shape(
                 name,
                 bb.get_name().to_string_lossy()
             );
-            return true;
+            return (true, false);
         }
     }
 
@@ -567,7 +827,7 @@ fn should_skip_shape(
     // 可达并触发 verifier 错误（如非 PHI 自引用/前向引用），必须整函数跳过。
     let Some(entry_block) = entry_block else {
         pdebug!(tag, module, "函数 {} 跳过: 函数没有入口块", name);
-        return true;
+        return (true, false);
     };
     let mut reachable: FxHashSet<usize> = FxHashSet::default();
     let mut stack = vec![entry_block];
@@ -598,19 +858,9 @@ fn should_skip_shape(
             "函数 {} 跳过: 基本块存在指向入口块的后继",
             name
         );
-        return true;
+        return (true, false);
     }
-    if reachable.len() != block_count {
-        pdebug!(
-            tag,
-            module,
-            "函数 {} 跳过: 存在 {} 个不可达基本块",
-            name,
-            block_count - reachable.len()
-        );
-        return true;
-    }
-    false
+    (false, modified)
 }
 
 /// 跨 LLVM 21~23 判定分支指令：`LLVMIsABranchInst` 均可用，LLVM 23 仅产生 deprecated 警告。
@@ -1066,6 +1316,7 @@ impl ModulePass for ControlFlowFlatteningPass {
         let inkwell_module = module.as_inkwell();
         let mut planned: Vec<PlannedFunction> = Vec::new();
         let mut skipped = 0usize;
+        let mut any_modified_pre = false;
         for func in inkwell_module.get_functions() {
             let func_name = func.get_name().to_string_lossy().into_owned();
             if func.as_global_value().is_declaration() {
@@ -1094,7 +1345,10 @@ impl ModulePass for ControlFlowFlatteningPass {
                 }
                 TargetDecision::Abstain => (cfg.clone(), false),
             };
-            if should_skip_shape(tag, module, func, &func_name, &effective_cfg) {
+            let (skip_shape, shape_modified) =
+                should_skip_shape(tag, module, func, &func_name, &effective_cfg);
+            any_modified_pre |= shape_modified;
+            if skip_shape {
                 skipped += 1;
                 continue;
             }
@@ -1223,7 +1477,7 @@ impl ModulePass for ControlFlowFlatteningPass {
         }
 
         let mut flattened = 0usize;
-        let mut any_modified = linked_any;
+        let mut any_modified = linked_any || any_modified_pre;
         for planned_fn in &planned {
             let Some(func) = inkwell_module.get_function(&planned_fn.func_name) else {
                 continue;
