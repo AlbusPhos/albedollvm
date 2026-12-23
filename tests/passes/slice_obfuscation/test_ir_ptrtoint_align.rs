@@ -62,8 +62,5 @@ fn run() {
         body.contains("load i8, ptr") && !body.contains("align 16"),
         "Lazy 堆不能对 ptrtoint 往返后的 load 保留 align 16：\n{body}"
     );
-    assert!(
-        !ir.contains("sk-live-0123456"),
-        "明文常量应被抹除：\n{ir}"
-    );
+    assert!(!ir.contains("sk-live-0123456"), "明文常量应被抹除：\n{ir}");
 }

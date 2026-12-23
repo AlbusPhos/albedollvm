@@ -44,8 +44,5 @@ fn run() {
     );
     assert!(!ir.contains("@exit("), "不得改写成 exit:\n{ir}");
     assert!(!ir.contains("@llvm.trap"), "不得改写成 trap:\n{ir}");
-    assert!(
-        !logs.contains("阻断了"),
-        "不应改写 panicking:\n{logs}"
-    );
+    assert!(!logs.contains("阻断了"), "不应改写 panicking:\n{logs}");
 }

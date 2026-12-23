@@ -47,7 +47,12 @@ fn run() {
         level = 2
     "#;
 
-    let (ir, logs) = common::run_opt("slice_obfuscation", "vector_gep_align.ll", "so,verify", toml);
+    let (ir, logs) = common::run_opt(
+        "slice_obfuscation",
+        "vector_gep_align.ll",
+        "so,verify",
+        toml,
+    );
 
     assert!(
         logs.contains("发现 1 个待混淆常量数组"),
@@ -62,8 +67,5 @@ fn run() {
         body.contains("load i8, ptr") && !body.contains("align 16"),
         "向量 GEP 后再 extractelement 的 load 不得保留 align 16：\n{body}"
     );
-    assert!(
-        !ir.contains("sk-live-0123456"),
-        "明文常量应被抹除：\n{ir}"
-    );
+    assert!(!ir.contains("sk-live-0123456"), "明文常量应被抹除：\n{ir}");
 }
