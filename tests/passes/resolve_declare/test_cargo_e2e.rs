@@ -118,6 +118,8 @@ fn build_stress(suite_tag: &str, custom_toml: &str) -> PathBuf {
         suite_tag,
         passes: "rd",
         custom_toml: Some(custom_toml),
+        // 动态符号差分要求插件同时改写 std CGU，否则预编译 std 导入保持原样。
+        force_build_std: true,
         ..Default::default()
     })
 }

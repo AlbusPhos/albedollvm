@@ -29,7 +29,7 @@ Cargo 目标名统一为 `<pass>_<layer>_<scenario>`；场景配置就近内联�
 | 语义压测 | `tests/samples/stress_cargo` + `test_cargo_stress.rs` | 验证**不破坏程序语义**：控制流与 PHI、并发与 TLS、原子操作、FFI 与 C++ 桥接、内联汇编、SIMD、unwind、正则与压缩、本地 HTTP 服务、内嵌字节码 VM/解释器 | 每次改动 Pass 本体或共享 `ir_utils` |
 
 - `demo_cargo` 是各 Pass 独立的最小 Cargo 工程，使用与所选 LLVM 版本匹配的 Rust 工具链（自动探测，可用 `OLLVM_TEST_TOOLCHAIN` 覆盖）编译。
-- `-Z build-std` 仅在目标标准库未安装时启用（按 `(toolchain, target)` 探测 `<target-libdir>` 并进程内缓存），因此宿主目标用例通常无需 `rust-src`；交叉目标缺少标准库时仍会回退到 `-Z build-std`。设置 `OLLVM_TEST_FORCE_BUILD_STD=1` 可强制启用，CI 的 Linux LLVM 21 任务据此保留全量 build-std 覆盖。
+- `-Z build-std` 仅在目标标准库未安装时启用（按 `(toolchain, target)` 探测 `<target-libdir>` 并进程内缓存），因此宿主目标用例通常无需 `rust-src`；交叉目标缺少标准库时仍会回退到 `-Z build-std`。设置 `OLLVM_TEST_FORCE_BUILD_STD=1` 可强制启用，CI 的 Linux LLVM 21 任务据此保留全量 build-std 覆盖；`resolve_declare` 的零导入 / 动态符号差分 / `stub_mem_builtins` 用例自身也会强制 `-Z build-std`，因为插件只能改写被编译进 run 的标准库 CGU，预编译 std 中的 libc 引用不会经过插件。
 - `stress_cargo` 是独立于所有 Pass 的真实负载工程，使用 `gate` profile：`opt-level = 3` + fat LTO + 单 CGU + `panic = "unwind"`。
 - `stress_cargo` 默认开启 `panic-probes` feature（含依赖 `catch_unwind` 的探测项）；会剥离 panic 机制的 Pass（如 `rust_remove_panic`）压测时需用 `--no-default-features` 关闭。
 

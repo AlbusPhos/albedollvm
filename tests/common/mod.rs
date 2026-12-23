@@ -520,6 +520,8 @@ pub struct CargoBuildOptions<'a> {
     pub cargo_features: &'a [&'a str],
     /// 是否传入 `--no-default-features`
     pub no_default_features: bool,
+    /// 是否强制启用 `-Z build-std`（零导入等需要插件改写 std CGU 的用例）
+    pub force_build_std: bool,
 }
 
 /// 压测样例的单次构建配置。
@@ -537,6 +539,8 @@ pub struct StressOptions<'a> {
     pub cargo_features: &'a [&'a str],
     /// 是否传入 `--no-default-features`（关闭依赖 panic / unwind 的探测项）
     pub no_default_features: bool,
+    /// 是否强制启用 `-Z build-std`（零导入等需要插件改写 std CGU 的用例）
+    pub force_build_std: bool,
     /// 目标三元组；`None` 时回退到 `OLLVM_TEST_TARGET` 环境变量或 `default_target()`。
     /// 交叉编译时传入例如 `Some("x86_64-pc-windows-gnu")`。
     pub target: Option<&'a str>,
@@ -567,6 +571,7 @@ pub fn build_demo_for_target(
         extra_rustflags: "",
         cargo_features: &[],
         no_default_features: false,
+        force_build_std: false,
     })
 }
 
@@ -592,6 +597,7 @@ pub fn build_stress_sample(opts: StressOptions<'_>) -> PathBuf {
         extra_rustflags: opts.extra_rustflags,
         cargo_features: opts.cargo_features,
         no_default_features: opts.no_default_features,
+        force_build_std: opts.force_build_std,
     })
 }
 
@@ -617,14 +623,16 @@ pub fn build_cargo_project(opts: CargoBuildOptions<'_>) -> PathBuf {
         extra_rustflags,
         cargo_features,
         no_default_features,
+        force_build_std,
     } = opts;
     let root = manifest_dir();
     let target = target.map(ToOwned::to_owned).unwrap_or_else(|| {
         env::var("OLLVM_TEST_TARGET").unwrap_or_else(|_| default_target().to_string())
     });
-    // `-Z build-std` 需要 rust-src；仅在目标 std 缺失或显式强制时启用。
-    let force_build_std =
-        env::var("OLLVM_TEST_FORCE_BUILD_STD").is_ok_and(|value| !value.is_empty() && value != "0");
+    // `-Z build-std` 需要 rust-src；仅在目标 std 缺失、显式强制或单个用例要求时启用。
+    let force_build_std = force_build_std
+        || env::var("OLLVM_TEST_FORCE_BUILD_STD")
+            .is_ok_and(|value| !value.is_empty() && value != "0");
     let use_build_std =
         force_build_std || !toolchain::target_std_installed(test_toolchain(), &target);
     let toolchain_name = if use_build_std {

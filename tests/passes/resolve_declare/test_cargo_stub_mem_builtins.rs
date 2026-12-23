@@ -39,6 +39,8 @@ fn run() {
         suite_tag: "rd-stubmem",
         passes: "rd",
         custom_toml: Some(RD_E2E_TOML_MEM_BUILTINS),
+        // mem/str 符号本地化需覆盖 std CGU 的调用，强制 build-std。
+        force_build_std: true,
         ..Default::default()
     });
 

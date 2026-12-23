@@ -53,6 +53,7 @@ fn run() {
         extra_rustflags: "",
         cargo_features: &[],
         no_default_features: false,
+        force_build_std: true,
     });
 
     run_self_check(&bin);
