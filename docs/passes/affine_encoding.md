@@ -20,6 +20,7 @@ skip_total_insts = 20000
 max_replaced_insts = 4096
 encode_pct = 90
 rekey_pct = 75
+poison_refinement_enabled = false
 ```
 
 | 字段 | 类型 | 默认值 | 说明 |
@@ -30,6 +31,7 @@ rekey_pct = 75
 | `max_replaced_insts` | `usize` | `4096` | 单函数最大指令替换数（最多替换的非 `icmp eq/ne` 原始指令数，`icmp` 不计入该预算）；达到后其余指令按边界解码处理（`icmp eq/ne` 仍可在已编码操作数上做编码域比较改写）；`0` 修正为 `1` |
 | `encode_pct` | `u8` | `90` | 候选指令进入编码域的概率（`0..=100`，越界截断） |
 | `rekey_pct` | `u8` | `75` | 新密钥生成概率（`0..=100`，越界截断）；未命中时优先继承首个已编码操作数的密钥 |
+| `poison_refinement_enabled` | `bool` | `false` | 是否允许合法的 poison refinement：丢弃 `nsw` / `nuw` 改写带标志的 `add` / `sub` / `mul` / `shl` / `trunc`，并允许 `samesign` 的 `icmp eq/ne`（改写时清除 `samesign` 标志） |
 
 全局配置与规则覆盖配置均启用 `deny_unknown_fields`，未列出的字段会导致解析失败。
 
@@ -39,7 +41,7 @@ rekey_pct = 75
 - 显式包含：强制编码匹配函数（绕过 `other_pct`）；
 - `exclude = true`：跳过匹配函数；
 - 未命中规则（`Abstain`）：按 `other_pct` 抽样；
-- 规则内可覆盖 `skip_total_insts`、`max_replaced_insts`、`encode_pct`、`rekey_pct`；`enabled` 与 `other_pct` 只能放在全局 `[affine_encoding]`。
+- 规则内可覆盖 `skip_total_insts`、`max_replaced_insts`、`encode_pct`、`rekey_pct`、`poison_refinement_enabled`；`enabled` 与 `other_pct` 只能放在全局 `[affine_encoding]`。
 
 ```toml
 [[target_func.rules]]
@@ -75,8 +77,8 @@ exclude = false
 - 含 `naked` / `returns_twice` 属性或 `rust_eh_personality` 的函数；
 - 位宽不在 `2..=64` 的标量整数指令；
 - 向量、指针、浮点、`i1` 值（`i1` 比较结果保持明文）；
-- 带 `nsw` / `nuw` 标志的加减乘、移位与 `trunc` 指令（保持原指令并按边界解码操作数）；`trunc` 若保留原有标志作用在编码操作数上会错误引入 poison；
-- 带 `samesign` 标志的 `icmp`（保持原指令与标志，按边界解码操作数，避免编码改变符号位后产生错误 poison）；
+- 带 `nsw` / `nuw` 标志的加减乘、移位与 `trunc` 指令（`poison_refinement_enabled = false` 时保持原指令并按边界解码操作数；`trunc` 若保留原有标志作用在编码操作数上会错误引入 poison）；
+- 带 `samesign` 标志的 `icmp`（`poison_refinement_enabled = false` 或非 `eq/ne` 时保持原指令与标志，按边界解码操作数，避免编码改变符号位后产生错误 poison）；
 - 未命中 `encode_pct` 抽样的可编码运算/转换候选，或达到 `max_replaced_insts` 后的非 `icmp eq/ne` 指令（`icmp eq/ne` 只要存在已编码操作数仍按编码域比较改写）。
 
 ## 块级门控
@@ -89,6 +91,13 @@ exclude = false
 - 不可达块：只做边界解码，不改写其中的非 PHI 指令。
 
 边界块中定义的值只有在紧跟定义、且插入点不在 pad 指令之前时才可被其它块带入编码域；PHI 入边仍由 `fix_phi_incoming` 统一解码。
+
+## Poison refinement
+
+`poison_refinement_enabled = true` 时允许两类合法精化（新语义是原语义的子集，只会把原程序的 poison 精化为确定值，不会引入新 poison）：
+
+- 丢弃 `nsw` / `nuw`：带标志的 `add` / `sub` / `mul` / `shl` 被整体替换为无标志的编码域运算；`trunc` 就地改写前清除 `nsw` / `nuw`。原指令溢出时产生 poison，新指令给出确定值，属于精化。
+- `samesign` 的 `icmp eq/ne`：编码是双射，`eq/ne` 结果不变；但 `samesign` 的 poison 条件依赖明文符号位，编码后符号位改变，因此改写时必须清除 `samesign`（清除后只会在原程序已 poison 时给出确定值）。
 
 ## 边界与不支持操作
 

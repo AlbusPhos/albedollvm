@@ -28,7 +28,8 @@ use llvm_pass::llvm_sys::core::{
     LLVMGetIntTypeWidth, LLVMGetNSW, LLVMGetNUW, LLVMGetNextInstruction, LLVMGetNumOperandBundles,
     LLVMGetNumOperands, LLVMGetNumSuccessors, LLVMGetOperand, LLVMGetPreviousInstruction,
     LLVMGetSuccessor, LLVMGetTailCallKind, LLVMGetTypeKind, LLVMIsAArgument, LLVMIsAConstant,
-    LLVMIsAConstantInt, LLVMIsAInstruction, LLVMReplaceAllUsesWith, LLVMSetOperand, LLVMTypeOf,
+    LLVMIsAConstantInt, LLVMIsAInstruction, LLVMReplaceAllUsesWith, LLVMSetICmpSameSign,
+    LLVMSetNSW, LLVMSetNUW, LLVMSetOperand, LLVMTypeOf,
 };
 use llvm_pass::llvm_sys::prelude::{LLVMBasicBlockRef, LLVMValueRef};
 use llvm_pass::llvm_sys::{LLVMIntPredicate, LLVMOpcode, LLVMTailCallKind};
@@ -987,6 +988,14 @@ impl<'a, 'ctx> FunctionRewriter<'a, 'ctx> {
         if is_constant(src) {
             return false;
         }
+        // 仅在 poison_refinement_enabled 时带标志的 trunc 才会走到这里；保留原标志
+        // 作用在编码操作数上会引入错误 poison，因此改写前清除。
+        if has_overflow_flags(raw) {
+            unsafe {
+                LLVMSetNSW(raw, 0);
+                LLVMSetNUW(raw, 0);
+            }
+        }
         let src_key = if let Some(key) = self.encoded.get(&raw_key(src)).copied() {
             key
         } else {
@@ -1013,15 +1022,19 @@ impl<'a, 'ctx> FunctionRewriter<'a, 'ctx> {
     }
 
     fn process_icmp(&mut self, raw: LLVMValueRef) {
-        if unsafe { LLVMGetICmpSameSign(raw) != 0 } {
-            self.decode_operands_boundary(raw);
-            return;
-        }
+        let same_sign = unsafe { LLVMGetICmpSameSign(raw) } != 0;
         let pred = unsafe { LLVMGetICmpPredicate(raw) };
         let is_eq_ne = matches!(
             pred,
             LLVMIntPredicate::LLVMIntEQ | LLVMIntPredicate::LLVMIntNE
         );
+        // samesign 的 poison 条件依赖明文符号位；编码改变符号位后必须清除该标志，
+        // 否则可能引入原程序不存在的 poison（非精化）。仅在显式开启时处理 eq/ne。
+        let refine_same_sign = same_sign && self.cfg.poison_refinement_enabled && is_eq_ne;
+        if same_sign && !refine_same_sign {
+            self.decode_operands_boundary(raw);
+            return;
+        }
         if !is_eq_ne {
             self.decode_operands_boundary(raw);
             return;
@@ -1064,6 +1077,9 @@ impl<'a, 'ctx> FunctionRewriter<'a, 'ctx> {
         unsafe {
             LLVMSetOperand(raw, 0, enc0);
             LLVMSetOperand(raw, 1, enc1);
+            if refine_same_sign {
+                LLVMSetICmpSameSign(raw, 0);
+            }
         }
         self.modified = true;
         self.rewrites += 1;
@@ -1104,7 +1120,8 @@ impl<'a, 'ctx> FunctionRewriter<'a, 'ctx> {
                     | LLVMOpcode::LLVMShl
                     | LLVMOpcode::LLVMTrunc
             ) && has_overflow_flags(raw);
-            if eligible_op && pct_hit(self.cfg.encode_pct) && !has_checked_flags {
+            let flags_block = has_checked_flags && !self.cfg.poison_refinement_enabled;
+            if eligible_op && pct_hit(self.cfg.encode_pct) && !flags_block {
                 let changed = match opcode {
                     LLVMOpcode::LLVMAdd => self.rewrite_add_sub(raw, width, ty, false),
                     LLVMOpcode::LLVMSub => self.rewrite_add_sub(raw, width, ty, true),
