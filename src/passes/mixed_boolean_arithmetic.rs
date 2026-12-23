@@ -482,16 +482,16 @@ fn is_eligible_integer_value(raw: LLVMValueRef, cfg: &MixedBooleanArithmeticConf
     // SAFETY: raw 是当前基本块/操作数中的有效 LLVM 值；此处只读取类型信息。
     unsafe {
         let ty = LLVMTypeOf(raw);
-        let is_simd = match LLVMGetTypeKind(ty) {
-            LLVMTypeKind::LLVMIntegerTypeKind => false,
+        match LLVMGetTypeKind(ty) {
+            LLVMTypeKind::LLVMIntegerTypeKind => true,
             LLVMTypeKind::LLVMVectorTypeKind | LLVMTypeKind::LLVMScalableVectorTypeKind => {
                 let elem_ty = LLVMGetElementType(ty);
-                !(elem_ty.is_null()
-                    || LLVMGetTypeKind(elem_ty) != LLVMTypeKind::LLVMIntegerTypeKind)
+                !elem_ty.is_null()
+                    && LLVMGetTypeKind(elem_ty) == LLVMTypeKind::LLVMIntegerTypeKind
+                    && cfg.simd_enabled
             }
-            _ => return false,
-        };
-        !is_simd || cfg.simd_enabled
+            _ => false,
+        }
     }
 }
 
