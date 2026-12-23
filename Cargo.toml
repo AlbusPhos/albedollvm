@@ -57,6 +57,10 @@ codegen-units = 1
 # ---- remove_leak ----
 
 [[test]]
+name = "remove_leak_ir_nested_constants"
+path = "tests/passes/remove_leak/test_ir_nested_constants.rs"
+
+[[test]]
 name = "remove_leak_ir_scrub"
 path = "tests/passes/remove_leak/test_ir_scrub.rs"
 

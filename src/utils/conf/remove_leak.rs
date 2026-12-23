@@ -99,28 +99,76 @@ impl RemoveLeakConfig {
         bytes.len() >= self.global_min_len
     }
 
+    /// 收集内置 `HomeDir` 规则使用的主目录候选：`HOME` / `USERPROFILE` /
+    /// `HOMEDRIVE` + `HOMEPATH`，并为每个路径生成正反斜杠两种变体。
+    ///
+    /// Windows 产物常同时出现 `C:\\Users\\name` 与 `C:/Users/name`，只匹配原始写法会漏擦。
+    fn home_dir_variants() -> Vec<String> {
+        let mut raw: Vec<String> = Vec::new();
+        for var in ["HOME", "USERPROFILE"] {
+            if let Some(value) = env::var_os(var) {
+                raw.push(value.to_string_lossy().into_owned());
+            }
+        }
+        if let (Some(drive), Some(path)) = (env::var_os("HOMEDRIVE"), env::var_os("HOMEPATH")) {
+            raw.push(format!(
+                "{}{}",
+                drive.to_string_lossy(),
+                path.to_string_lossy()
+            ));
+        }
+
+        let mut variants: Vec<String> = Vec::new();
+        for home in raw {
+            let trimmed = home.trim_end_matches(['/', '\\']);
+            if trimmed.len() <= 1 {
+                continue;
+            }
+            let mut push = |candidate: String| {
+                if !variants.contains(&candidate) {
+                    variants.push(candidate);
+                }
+            };
+            push(trimmed.to_owned());
+            if trimmed.contains('\\') {
+                push(trimmed.replace('\\', "/"));
+            }
+            if trimmed.contains('/') {
+                push(trimmed.replace('/', "\\"));
+            }
+        }
+        variants
+    }
+
     /// 内置默认规则集
     pub fn builtin_rules() -> Vec<LeakRuleConfig> {
         const BUILTIN_LEAK_MAX_LEN: usize = 1024;
 
         let mut builtins = Vec::with_capacity(5);
 
-        let home_dir = env::var_os("HOME")
-            .or_else(|| env::var_os("USERPROFILE"))
-            .map(|value| value.to_string_lossy().into_owned())
-            .filter(|home| home.len() > 1);
-        if let Some(home_dir) = home_dir {
-            let regex = format!("({}[a-zA-Z0-9_./\\-]{{0,250}})", regex::escape(&home_dir));
-            let min_len = home_dir.len();
+        let home_dirs = Self::home_dir_variants();
+        if home_dirs.is_empty() {
+            pwarn!(TAG, "无法获取有效用户主目录，跳过内置 HomeDir 规则。");
+        } else {
+            // 多种主目录来源与斜杠变体合并为单个 alternation，最短变体决定匹配下界。
+            let alternation = home_dirs
+                .iter()
+                .map(|home| regex::escape(home))
+                .collect::<Vec<_>>()
+                .join("|");
+            let regex = format!("((?:{alternation})[a-zA-Z0-9_./\\@+~,=-]{{0,250}})");
+            let min_len = home_dirs
+                .iter()
+                .map(String::len)
+                .min()
+                .unwrap_or(BUILTIN_LEAK_MAX_LEN);
             builtins.push(LeakRuleConfig::new(
                 "HomeDir",
                 min_len,
                 Some(BUILTIN_LEAK_MAX_LEN),
-                vec![home_dir],
+                home_dirs,
                 regex,
             ));
-        } else {
-            pwarn!(TAG, "无法获取有效用户主目录，跳过内置 HomeDir 规则。");
         }
 
         builtins.push(LeakRuleConfig::new(
@@ -136,7 +184,7 @@ impl RemoveLeakConfig {
             7, // "src/.rs"
             Some(BUILTIN_LEAK_MAX_LEN),
             vec!["src/".to_owned(), r"src\".to_owned()],
-            r"(src[/\\][a-zA-Z0-9_./\\\-]{0,200}\.rs)",
+            r"(src[/\\][a-zA-Z0-9_./\\@+~,=-]{0,200}\.rs)",
         ));
 
         builtins.push(LeakRuleConfig::new(
@@ -337,6 +385,26 @@ impl LeakRuleConfig {
     #[inline]
     pub fn find_at<'a>(&self, bytes: &'a [u8], start: usize) -> Option<BytesMatch<'a>> {
         self.compiled_regex.as_ref()?.find_at(bytes, start)
+    }
+
+    /// 在 `[start, start + max_len)` 窗口内寻找从 `start` 起始的更短匹配，
+    /// 返回绝对 `(start, end)`；窗口内首个匹配不从起点开始时视为无匹配。
+    ///
+    /// 用于贪婪尾部让同一起点匹配超出 `max_len` 时回收可接受的前缀匹配。
+    #[inline]
+    pub fn find_prefix_within(
+        &self,
+        bytes: &[u8],
+        start: usize,
+        max_len: usize,
+    ) -> Option<(usize, usize)> {
+        let re = self.compiled_regex.as_ref()?;
+        let end = start.checked_add(max_len)?.min(bytes.len());
+        if end <= start {
+            return None;
+        }
+        let found = re.find(&bytes[start..end])?;
+        (found.start() == 0).then_some((start, start + found.end()))
     }
 }
 
