@@ -19,6 +19,19 @@ use crate::pwarn;
 const MIN_OBF_LEVEL: u8 = 0;
 const MAX_OBF_LEVEL: u8 = 3;
 
+/// 系统库白名单的强制程度。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WhitelistMode {
+    /// 只解析位于目标平台系统库白名单中的符号（默认）。
+    #[default]
+    Strict,
+    /// 白名单之外的符号仅在 `target_func` 显式启用本 Pass 时解析。
+    Extra,
+    /// 关闭白名单闸门（仍拦截 Mangled 声明、`llvm.*` 内部符号与 delayed-load 槽）。
+    Off,
+}
+
 /// `target_func` 规则中 `resolve_declare` 的专有覆盖配置。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -53,6 +66,12 @@ pub struct ResolveDeclareConfig {
     pub stub_mem_builtins: bool,
     /// 将 `llvm.pow` 等数学内建提升为 libm 动态解析（默认 false）。
     pub resolve_math_intrinsics: bool,
+    /// 系统库白名单强制程度（默认 `strict`）。
+    pub whitelist: WhitelistMode,
+    /// 是否解析标记为 `dso_local` 的外部声明（默认 false，保持跳过）。
+    pub resolve_dso_local: bool,
+    /// 是否解析 delayed-load 槽（`__imp_load_*`，默认 false）。
+    pub resolve_delay_load: bool,
 }
 
 impl Default for ResolveDeclareConfig {
@@ -63,6 +82,9 @@ impl Default for ResolveDeclareConfig {
             other_pct: 100,
             stub_mem_builtins: false,
             resolve_math_intrinsics: false,
+            whitelist: WhitelistMode::Strict,
+            resolve_dso_local: false,
+            resolve_delay_load: false,
         }
     }
 }
@@ -127,5 +149,27 @@ mod tests {
         assert_eq!(cfg.effective_level(None), 2);
         assert_eq!(cfg.effective_level(Some(0)), 0);
         assert_eq!(cfg.effective_level(Some(9)), 3);
+    }
+
+    #[test]
+    fn test_whitelist_mode_default_and_parsing() {
+        let default: ResolveDeclareConfig = toml::from_str("").expect("空配置");
+        assert_eq!(default.whitelist, WhitelistMode::Strict);
+        assert!(!default.resolve_dso_local);
+        assert!(!default.resolve_delay_load);
+
+        let cfg: ResolveDeclareConfig = toml::from_str(
+            r#"
+            whitelist = "extra"
+            resolve_dso_local = true
+            resolve_delay_load = true
+            "#,
+        )
+        .expect("新字段应可解析");
+        assert_eq!(cfg.whitelist, WhitelistMode::Extra);
+        assert!(cfg.resolve_dso_local);
+        assert!(cfg.resolve_delay_load);
+
+        assert!(toml::from_str::<ResolveDeclareConfig>(r#"whitelist = "bogus""#).is_err());
     }
 }

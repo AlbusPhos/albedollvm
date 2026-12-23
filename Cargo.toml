@@ -119,6 +119,14 @@ name = "resolve_declare_ir_thunk_fallback"
 path = "tests/passes/resolve_declare/test_ir_thunk_fallback.rs"
 
 [[test]]
+name = "resolve_declare_ir_param_attrs"
+path = "tests/passes/resolve_declare/test_ir_param_attrs.rs"
+
+[[test]]
+name = "resolve_declare_ir_whitelist_modes"
+path = "tests/passes/resolve_declare/test_ir_whitelist_modes.rs"
+
+[[test]]
 name = "resolve_declare_ir_weak_constexpr"
 path = "tests/passes/resolve_declare/test_ir_weak_constexpr.rs"
 
@@ -185,12 +193,32 @@ name = "rust_remove_panic_ir_exit"
 path = "tests/passes/rust_remove_panic/test_ir_exit.rs"
 
 [[test]]
+name = "rust_remove_panic_ir_exit_signature"
+path = "tests/passes/rust_remove_panic/test_ir_exit_signature.rs"
+
+[[test]]
 name = "rust_remove_panic_ir_indirect_only"
 path = "tests/passes/rust_remove_panic/test_ir_indirect_only.rs"
 
 [[test]]
+name = "rust_remove_panic_ir_disabled"
+path = "tests/passes/rust_remove_panic/test_ir_disabled.rs"
+
+[[test]]
+name = "rust_remove_panic_ir_invoke"
+path = "tests/passes/rust_remove_panic/test_ir_invoke.rs"
+
+[[test]]
+name = "rust_remove_panic_ir_indirect_redirect"
+path = "tests/passes/rust_remove_panic/test_ir_indirect_redirect.rs"
+
+[[test]]
 name = "rust_remove_panic_cargo_e2e"
 path = "tests/passes/rust_remove_panic/test_cargo_e2e.rs"
+
+[[test]]
+name = "rust_remove_panic_cargo_e2e_trap"
+path = "tests/passes/rust_remove_panic/test_cargo_e2e_trap.rs"
 
 [[test]]
 name = "rust_remove_panic_cargo_stress"
