@@ -9,19 +9,20 @@
 // src/passes/remove_leak.rs
 
 //! 字符串常量擦除：递归遍历全局初始化器与指令内联常量树，按规则擦除 i8
-//! 字节串、ASCII 可映射的宽字符（UTF-16/32）序列中的敏感内容。
+//! 字节串、含 0 码元且 ASCII 可映射的宽字符（UTF-16/32）序列中的敏感内容。
 //! 元数据（`source_filename`、`MDString`、debug info）不在本 Pass 的改写范围。
 
 use lib_unknown::rand::core::fill_bytes;
 use llvm_pass::inkwell::values::AsValueRef;
 use llvm_pass::llvm_sys::LLVMTypeKind;
 use llvm_pass::llvm_sys::core::{
-    LLVMConstArray2, LLVMConstInt, LLVMConstIntGetZExtValue, LLVMConstStringInContext2,
-    LLVMConstStructInContext, LLVMConstVector, LLVMCountStructElementTypes,
-    LLVMGetAggregateElement, LLVMGetArrayLength2, LLVMGetElementType, LLVMGetInitializer,
-    LLVMGetIntTypeWidth, LLVMGetModuleContext, LLVMGetNumOperands, LLVMGetOperand, LLVMGetTypeKind,
-    LLVMGetVectorSize, LLVMIsAConstant, LLVMIsAConstantAggregateZero, LLVMIsAConstantInt,
-    LLVMIsAUndefValue, LLVMIsPackedStruct, LLVMSetInitializer, LLVMSetOperand, LLVMTypeOf,
+    LLVMConstArray2, LLVMConstInt, LLVMConstIntGetZExtValue, LLVMConstNamedStruct,
+    LLVMConstStringInContext2, LLVMConstStructInContext, LLVMConstVector,
+    LLVMCountStructElementTypes, LLVMGetAggregateElement, LLVMGetArrayLength2, LLVMGetElementType,
+    LLVMGetInitializer, LLVMGetIntTypeWidth, LLVMGetModuleContext, LLVMGetNumOperands,
+    LLVMGetOperand, LLVMGetStructName, LLVMGetTypeKind, LLVMGetVectorSize, LLVMIsAConstant,
+    LLVMIsAConstantAggregateZero, LLVMIsAConstantInt, LLVMIsAUndefValue, LLVMIsPackedStruct,
+    LLVMSetInitializer, LLVMSetOperand, LLVMTypeOf,
 };
 use llvm_pass::llvm_sys::prelude::{LLVMContextRef, LLVMTypeRef, LLVMValueRef};
 use llvm_pass::{ModulePass, ModuleRef, PreservedAnalyses};
@@ -176,12 +177,23 @@ unsafe fn rebuild_aggregate(
                 elems.as_mut_ptr(),
                 elems.len() as u64,
             ),
-            LLVMTypeKind::LLVMStructTypeKind => LLVMConstStructInContext(
-                ctx_ref,
-                elems.as_mut_ptr(),
-                elems.len() as std::ffi::c_uint,
-                LLVMIsPackedStruct(ty),
-            ),
+            LLVMTypeKind::LLVMStructTypeKind => {
+                let name = LLVMGetStructName(ty);
+                // LLVMConstStructInContext 只造匿名结构体。名字非空时必须用
+                // LLVMConstNamedStruct，否则初始化器类型与全局类型不一致。
+                if !name.is_null() && *name != 0 {
+                    LLVMConstNamedStruct(ty, elems.as_mut_ptr(), elems.len() as std::ffi::c_uint)
+                } else {
+                    LLVMConstStructInContext(
+                        ctx_ref,
+                        elems.as_mut_ptr(),
+                        elems.len() as std::ffi::c_uint,
+                        LLVMIsPackedStruct(ty),
+                    )
+                }
+            }
+            // 可扩展向量不能用 LLVMConstVector 重建。LLVMGetAggregateElement 为空时
+            // 调用方已放弃该子树，保持该行为，这里不会被可扩展向量走到。
             LLVMTypeKind::LLVMVectorTypeKind | LLVMTypeKind::LLVMScalableVectorTypeKind => {
                 LLVMConstVector(elems.as_mut_ptr(), elems.len() as std::ffi::c_uint)
             }
@@ -190,12 +202,21 @@ unsafe fn rebuild_aggregate(
     }
 }
 
+/// 写回前核对类型。空指针或类型漂移时拒绝，避免写入触发初始化器类型断言。
+fn replacement_type_matches(new_ref: LLVMValueRef, old_ref: LLVMValueRef) -> bool {
+    if new_ref.is_null() || old_ref.is_null() {
+        return false;
+    }
+    // SAFETY: 两者均非空，且同属当前模块上下文；LLVMTypeOf 只读类型指针，不改常量池。
+    unsafe { LLVMTypeOf(new_ref) == LLVMTypeOf(old_ref) }
+}
+
 /// 递归擦除常量子树中的敏感字节；返回 `Some(新常量)` 表示子树发生变化。
 ///
 /// - i8 数组 / 向量按字节串擦除，数组保持 `ConstantDataArray` 形态；
-/// - 16/32/64 位整数聚合仅当所有元素的高字节为 0（ASCII 可映射宽字符串）时
-///   按低字节擦除，非 ASCII 元素整体跳过；
-/// - 结构体 / 嵌套数组 / 向量逐元素递归，仅在子元素变化时重建。
+/// - 16/32/64 位整数聚合仅当序列含 0 码元且所有元素高字节为 0 时按低字节擦除；
+///   没有 NUL 整段跳过，不按“全体 <= 255”擦除；非 ASCII 元素也不按宽字符串擦除；
+/// - 结构体 / 嵌套数组 / 向量逐元素递归，仅在子元素变化时重建。具名结构体保持原类型。
 unsafe fn scrub_constant(
     ctx_ref: LLVMContextRef,
     value: LLVMValueRef,
@@ -264,13 +285,15 @@ unsafe fn scrub_constant(
             }
         }
 
-        // 2. 宽字符序列（UTF-16/32 等）：仅在整段可映射为 ASCII 低字节时处理。
+        // 2. 宽字符序列（UTF-16/32 等）：整段可映射为 ASCII 且含 0 码元才按低字节擦除。
+        //    没有 NUL 不是 C 宽字符串，整段跳过，不能退回“全体 <= 255 就擦”。
         if !elem_ty.is_null() && LLVMGetTypeKind(elem_ty) == LLVMTypeKind::LLVMIntegerTypeKind {
             let width = LLVMGetIntTypeWidth(elem_ty);
             if matches!(width, 16 | 32 | 64) {
                 let count = aggregate_len(ty, ty_kind);
                 let mut low_bytes = Vec::with_capacity(count);
                 let mut ascii_only = true;
+                let mut has_nul = false;
                 for idx in 0..count {
                     let elem = LLVMGetAggregateElement(value, idx as std::ffi::c_uint);
                     if elem.is_null() || LLVMIsAConstantInt(elem).is_null() {
@@ -282,9 +305,15 @@ unsafe fn scrub_constant(
                         ascii_only = false;
                         break;
                     }
+                    if v == 0 {
+                        has_nul = true;
+                    }
                     low_bytes.push(v as u8);
                 }
                 if ascii_only {
+                    if !has_nul {
+                        return None;
+                    }
                     let scrubbed = scrub_bytes(&low_bytes, scratch_buf, cfg, tag, module)?;
                     let new_elems: Vec<LLVMValueRef> = scrubbed
                         .iter()
@@ -309,6 +338,7 @@ unsafe fn scrub_constant(
             for idx in 0..count {
                 let elem = LLVMGetAggregateElement(value, idx as std::ffi::c_uint);
                 if elem.is_null() {
+                    // 可扩展向量无法按固定下标取元素。放弃整段，不要强行 LLVMConstVector。
                     return None;
                 }
                 match scrub_constant(ctx_ref, elem, cfg, scratch_buf, tag, module) {
@@ -371,7 +401,15 @@ impl ModulePass for RemoveLeakPass {
             let rewritten =
                 unsafe { scrub_constant(ctx_ref, initializer, cfg, &mut scratch_buf, tag, module) };
             if let Some(new_ref) = rewritten {
-                // SAFETY: new_ref 由同一上下文常量池构造，类型与原初始化器一致。
+                if !replacement_type_matches(new_ref, initializer) {
+                    pwarn!(
+                        tag,
+                        module,
+                        "重建的全局初始化器类型与原类型不匹配，已跳过写入。"
+                    );
+                    continue;
+                }
+                // SAFETY: new_ref 由同一上下文常量池构造，且已核对与原初始化器类型相同。
                 unsafe { LLVMSetInitializer(global_ref, new_ref) };
                 scrubbed_globals += 1;
             }
@@ -405,7 +443,15 @@ impl ModulePass for RemoveLeakPass {
                             scrub_constant(ctx_ref, op_ref, cfg, &mut scratch_buf, tag, module)
                         };
                         if let Some(new_ref) = rewritten {
-                            // SAFETY: new_ref 与 op_ref 类型相同（重建保持聚合类型）。
+                            if !replacement_type_matches(new_ref, op_ref) {
+                                pwarn!(
+                                    tag,
+                                    module,
+                                    "重建的指令操作数类型与原类型不匹配，已跳过写入。"
+                                );
+                                continue;
+                            }
+                            // SAFETY: new_ref 与 op_ref 类型已核对相同，索引在合法范围内。
                             unsafe { LLVMSetOperand(inst_ref, idx, new_ref) };
                             scrubbed_operands += 1;
                         }
