@@ -27,24 +27,43 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
-use crate::{pdebug, pinfo, pwarn};
+use crate::{pdebug, perror, pinfo, pwarn};
 use serde::Deserialize;
 
-/// 宽容数值反序列化：以有符号整数读取，负值与 `u8` 越界值饱和到 `u8` 范围；`usize` 超出当前平台范围时返回反序列化错误。
+/// 宽容数值反序列化：以有符号整数读取，负值告警后按字段语义归一：
+/// `u8` 饱和到 `0..=255`；`usize` 负值按 `0` 处理（阈值类字段的 `0` 表示「无上限」）；
+/// `Option<usize>` 负值回退为 `None`（继承全局默认）；`usize` 超出当前平台范围时返回反序列化错误。
 pub(crate) mod clamped_de {
     use serde::de::Error as _;
     use serde::{Deserialize, Deserializer};
 
-    /// 有符号整数饱和到 `u8` 范围（负数截为 0，过大截为 255），具体上限交由 `finalize()` 处理。
+    use super::TAG;
+    use crate::pwarn;
+
+    /// 负值不再静默截断：统一告警并说明归一结果，具体语义由字段在 `finalize()` 中解释。
+    fn warn_negative(value: i64, fallback: &str) {
+        pwarn!(
+            TAG,
+            "配置数值 {} 为负数，已{}（阈值类字段中 0 表示「无上限」）。",
+            value,
+            fallback
+        );
+    }
+
+    /// 有符号整数饱和到 `u8` 范围（负数告警后截为 0，过大截为 255），具体上限交由 `finalize()` 处理。
     pub fn u8<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u8, D::Error> {
         let value = i64::deserialize(deserializer)?;
+        if value < 0 {
+            warn_negative(value, "按 0 处理");
+        }
         Ok(value.clamp(0, i64::from(u8::MAX)) as u8)
     }
 
-    /// 有符号整数转为 `usize`（负数截为 0；超过当前平台 `usize::MAX` 时返回反序列化错误）。
+    /// 有符号整数转为 `usize`（负值告警后按 0 处理；超过当前平台 `usize::MAX` 时返回反序列化错误）。
     pub fn usize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<usize, D::Error> {
         let value = i64::deserialize(deserializer)?;
-        if value <= 0 {
+        if value < 0 {
+            warn_negative(value, "按 0 处理");
             return Ok(0);
         }
         usize::try_from(value).map_err(D::Error::custom)
@@ -53,17 +72,26 @@ pub(crate) mod clamped_de {
     /// `Option<u8>` 版本：缺失保持 `None`，存在值饱和到 `u8` 范围。
     pub fn opt_u8<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<u8>, D::Error> {
         let value = Option::<i64>::deserialize(deserializer)?;
-        Ok(value.map(|v| v.clamp(0, i64::from(u8::MAX)) as u8))
+        Ok(value.map(|v| {
+            if v < 0 {
+                warn_negative(v, "按 0 处理");
+            }
+            v.clamp(0, i64::from(u8::MAX)) as u8
+        }))
     }
 
-    /// `Option<usize>` 版本：缺失保持 `None`，负值截为 0，超过当前平台 `usize::MAX` 时返回反序列化错误。
+    /// `Option<usize>` 版本：缺失保持 `None`，负值告警后回退为 `None`（继承全局默认），
+    /// 超过当前平台 `usize::MAX` 时返回反序列化错误。
     pub fn opt_usize<'de, D: Deserializer<'de>>(
         deserializer: D,
     ) -> Result<Option<usize>, D::Error> {
         let value = Option::<i64>::deserialize(deserializer)?;
         match value {
             None => Ok(None),
-            Some(v) if v <= 0 => Ok(Some(0)),
+            Some(v) if v < 0 => {
+                warn_negative(v, "回退为未设置并继承全局默认");
+                Ok(None)
+            }
             Some(v) => usize::try_from(v).map(Some).map_err(D::Error::custom),
         }
     }
@@ -100,6 +128,39 @@ fn regex_error_reason(err: &regex::Error) -> String {
         regex::Error::Syntax(_) => "正则语法错误".to_owned(),
         _ => "其他正则编译错误".to_owned(),
     }
+}
+
+/// 将 TOML 解析错误定位到首个错误行（含行号、列号与该行内容，超长行截断）。
+///
+/// `toml::de::Error` 不保证错误信息带位置，缺失 span 时返回空字符串。
+fn toml_error_context(content: &str, err: &toml::de::Error) -> String {
+    let Some(span) = err.span() else {
+        return String::new();
+    };
+    let mut offset = span.start.min(content.len());
+    // span 位于多字节字符中间时回退到字符边界，避免切片 panic。
+    while offset > 0 && !content.is_char_boundary(offset) {
+        offset -= 1;
+    }
+    let line_start = content[..offset].rfind('\n').map_or(0, |index| index + 1);
+    let line_no = content[..offset]
+        .bytes()
+        .filter(|byte| *byte == b'\n')
+        .count()
+        + 1;
+    let column = offset - line_start + 1;
+    let line = content[line_start..]
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim_end();
+    const MAX_LINE_CHARS: usize = 160;
+    let mut chars = line.chars();
+    let mut preview: String = chars.by_ref().take(MAX_LINE_CHARS).collect();
+    if chars.next().is_some() {
+        preview.push('…');
+    }
+    format!("（第 {line_no} 行第 {column} 列: {preview}）")
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -178,16 +239,16 @@ impl OllvmConfig {
                 cfg
             }
             Err(err) => {
-                let reason = if err.span().is_some() {
-                    let summary = err.to_string();
-                    summary.lines().next().unwrap_or("TOML 解析错误").to_owned()
-                } else {
-                    "TOML 字段类型或约束校验失败".to_owned()
-                };
-                pwarn!(
+                // 解析失败是用户可行动的错误：以 error 级别输出完整文件路径、首个错误行
+                // 与位置，便于直接定位配置拼写或类型问题。
+                let context = toml_error_context(&content, &err);
+                let summary = err.to_string();
+                let reason = summary.lines().next().unwrap_or("TOML 解析错误");
+                perror!(
                     TAG,
-                    "配置文件 {} 解析失败: {}，将使用默认配置。",
-                    path_label,
+                    "配置文件 {} 解析失败{}: {}，将使用默认配置。",
+                    path.display(),
+                    context,
                     reason
                 );
                 Self::default()
@@ -370,7 +431,7 @@ mod tests {
             max_len = 999
 
             [[target_func.rules]]
-            passes = { basic_block_split = { split_pct = 200, max_added_blocks = -3 } }
+            passes = { basic_block_split = { split_pct = 200, max_added_blocks = -3, skip_total_blocks = -1 } }
             "#,
         )
         .expect("越界数值字段应可反序列化并截断");
@@ -379,5 +440,31 @@ mod tests {
         assert_eq!(cfg.resolve_declare.other_level, 255);
         assert_eq!(cfg.remove_leak.rules[0].min_len, 0);
         assert_eq!(cfg.remove_leak.rules[0].max_len, Some(999));
+        match cfg.target_func.rules[0].passes.get("basic_block_split") {
+            Some(PassRule::BasicBlockSplit(rule)) => {
+                assert_eq!(rule.split_pct, Some(200));
+                // Option 字段的负值回退为 None（继承全局默认），而非静默变成 0。
+                assert_eq!(rule.max_added_blocks, None);
+                assert_eq!(rule.skip_total_blocks, None);
+            }
+            other => panic!("basic_block_split 规则解析错误: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_toml_error_context_points_at_first_error_line() {
+        let content = "[rust_toolchain]\ntoolchain = \"stable\"\ntalc_heap_size = \"big\"\n";
+        let err = toml::from_str::<OllvmConfig>(content).expect_err("类型错误应解析失败");
+        let context = toml_error_context(content, &err);
+        assert!(context.contains("第 3 行"), "定位错误行失败: {context}");
+        assert!(
+            context.contains("talc_heap_size"),
+            "应包含错误行内容: {context}"
+        );
+
+        let content = "[rust_toolchain\n";
+        let err = toml::from_str::<OllvmConfig>(content).expect_err("语法错误应解析失败");
+        let context = toml_error_context(content, &err);
+        assert!(context.contains("第 1 行"), "定位语法错误失败: {context}");
     }
 }

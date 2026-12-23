@@ -36,7 +36,6 @@ use super::mixed_boolean_arithmetic::MixedBooleanArithmeticRuleConfig;
 use super::resolve_declare::ResolveDeclareRuleConfig;
 use crate::{pdebug, pwarn};
 
-const MAX_PATH_SEGMENTS: usize = 64;
 const SUPPORTED_PASS_NAMES: &[&str] = &[
     "resolve_declare",
     "basic_block_split",
@@ -138,13 +137,20 @@ pub enum SymbolTarget {
 
 impl SymbolTarget {
     /// 从 LLVM 模块三元组推断目标格式。
+    ///
+    /// UEFI 与 Cygwin 都使用 PE/COFF 目标文件格式（UEFI 为 PE32+，Cygwin 为 PE），
+    /// 因此与 Windows / MinGW 一同归入 COFF 分支。
     #[must_use]
     pub fn from_triple(triple: &str) -> Self {
         let lower = triple.to_ascii_lowercase();
+        if lower.is_empty() {
+            return Self::Unknown;
+        }
         if lower.contains("windows")
             || lower.contains("msvc")
             || lower.contains("mingw")
-            || lower.contains("cygnus")
+            || lower.contains("cygwin")
+            || lower.contains("uefi")
         {
             if lower.starts_with("i686")
                 || lower.starts_with("i386")
@@ -165,8 +171,6 @@ impl SymbolTarget {
             Self::MachO
         } else if lower.contains("wasm") {
             Self::Wasm
-        } else if lower.is_empty() {
-            Self::Unknown
         } else {
             Self::Elf
         }
@@ -205,6 +209,9 @@ pub enum DeclScope {
     Import,
     #[serde(alias = "declaration", alias = "def", alias = "defined")]
     Definition,
+    /// 仅匹配无导入 / 定义上下文的普通符号（`should_run` / `decide` 入口）。
+    #[serde(alias = "unknown", alias = "plain")]
+    Unspecified,
 }
 
 impl DeclScope {
@@ -220,6 +227,7 @@ impl DeclScope {
             Self::Import => is_import,
             // `FuncSymbol::new` 产生的 `Unspecified` 在 `scope` 匹配中按定义侧处理（`!is_import`）。
             Self::Definition => !is_import,
+            Self::Unspecified => matches!(kind, DeclKind::Unspecified),
         }
     }
 }
@@ -852,6 +860,29 @@ impl TargetFuncConfig {
         }
 
         if let Some((idx, rule)) = matched_include {
+            // 首个命中的启用规则若是全 Pass 通配，其后的专用规则不会生效；显式告警避免
+            // 用户以为 `passes = { <pass> = {...} }` 的覆盖已应用。
+            if !rule.passes.contains_key(pass_name)
+                && let Some((later_idx, _)) =
+                    self.rules
+                        .iter()
+                        .enumerate()
+                        .skip(idx + 1)
+                        .find(|(_, later)| {
+                            !later.exclude
+                                && later.passes.contains_key(pass_name)
+                                && later.matches_symbol(sym)
+                        })
+            {
+                pwarn!(
+                    TAG,
+                    "[{}] 函数 {} 首个命中的启用规则 #{} 为全 Pass 通配，规则 #{} 的显式配置不会生效；请将专用规则前置或合并两条规则。",
+                    display_name,
+                    raw,
+                    idx,
+                    later_idx
+                );
+            }
             pdebug!(
                 TAG,
                 "[{}] 函数 {} 命中启用规则 #{}，执行。",
@@ -1281,12 +1312,12 @@ impl ParsedSym {
             .demangle(symbolic_demangle::DemangleOptions::name_only())
             .map_or_else(|| Box::from(cleaned_raw), String::into_boxed_str);
 
-        let mut buf = [(0u16, 0u16); MAX_PATH_SEGMENTS];
-        let (seg_count, has_closure_suffix) = Self::tokenize(&demangled, &mut buf);
+        let mut segments = Vec::with_capacity(16);
+        let has_closure_suffix = Self::tokenize(&demangled, &mut segments);
 
         Self {
             demangled,
-            segments: Box::from(&buf[..seg_count as usize]),
+            segments: segments.into_boxed_slice(),
             has_closure_suffix,
         }
     }
@@ -1295,14 +1326,13 @@ impl ParsedSym {
         ImportSymbol::parse_affixes(s, SymbolTarget::Unknown, true).base
     }
 
-    fn tokenize(full: &str, segments: &mut [(u16, u16); MAX_PATH_SEGMENTS]) -> (u8, bool) {
+    fn tokenize(full: &str, segments: &mut Vec<(u16, u16)>) -> bool {
         let bytes = full.as_bytes();
         let len = bytes.len();
         if len == 0 || len > u16::MAX as usize {
-            return (0, false);
+            return false;
         }
 
-        let mut seg_count = 0u8;
         let mut has_closure_suffix = false;
         let mut i = 0usize;
 
@@ -1316,10 +1346,7 @@ impl ParsedSym {
                     || bytes[start..].starts_with(b"{closure")
                 {
                     has_closure_suffix = true;
-                    if (seg_count as usize) < MAX_PATH_SEGMENTS {
-                        segments[seg_count as usize] = (start as u16, i as u16);
-                        seg_count += 1;
-                    }
+                    segments.push((start as u16, i as u16));
                 }
                 continue;
             }
@@ -1360,10 +1387,7 @@ impl ParsedSym {
             let token = &full[start..end];
             if !Self::is_ignored_keyword(token) {
                 has_closure_suffix = false;
-                if (seg_count as usize) < MAX_PATH_SEGMENTS {
-                    segments[seg_count as usize] = (start as u16, end as u16);
-                    seg_count += 1;
-                }
+                segments.push((start as u16, end as u16));
             }
 
             // 跳过紧贴标识符的泛型/参数/块结构。
@@ -1378,7 +1402,7 @@ impl ParsedSym {
             }
         }
 
-        (seg_count, has_closure_suffix)
+        has_closure_suffix
     }
 
     #[inline]
@@ -1663,6 +1687,32 @@ mod tests {
         assert_eq!(
             SymbolTarget::from_triple("wasm32-unknown-unknown"),
             SymbolTarget::Wasm
+        );
+        // UEFI 与 Cygwin 使用 PE/COFF 目标文件格式。
+        assert_eq!(
+            SymbolTarget::from_triple("x86_64-unknown-uefi"),
+            SymbolTarget::Coff
+        );
+        assert_eq!(
+            SymbolTarget::from_triple("i686-unknown-uefi"),
+            SymbolTarget::CoffX86
+        );
+        assert_eq!(
+            SymbolTarget::from_triple("aarch64-unknown-uefi"),
+            SymbolTarget::Coff
+        );
+        assert_eq!(
+            SymbolTarget::from_triple("x86_64-pc-cygwin"),
+            SymbolTarget::Coff
+        );
+        assert_eq!(
+            SymbolTarget::from_triple("i686-pc-cygwin"),
+            SymbolTarget::CoffX86
+        );
+        // 三元组大小写不敏感。
+        assert_eq!(
+            SymbolTarget::from_triple("X86_64-UNKNOWN-UEFI"),
+            SymbolTarget::Coff
         );
         assert_eq!(SymbolTarget::from_triple(""), SymbolTarget::Unknown);
     }

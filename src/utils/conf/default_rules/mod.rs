@@ -61,8 +61,10 @@ pub fn is_whitelisted(name: &str, target: SymbolTarget) -> bool {
         SymbolTarget::Elf => contains_sorted_line(&ELF_SYMBOLS, needle),
         SymbolTarget::MachO => contains_sorted_line(&MACHO_SYMBOLS, needle),
         SymbolTarget::Coff | SymbolTarget::CoffX86 => contains_sorted_line(&COFF_SYMBOLS, needle),
-        // 未知 / WebAssembly 目标保守地查询全部分区。
-        SymbolTarget::Unknown | SymbolTarget::Wasm => {
+        // WebAssembly 没有系统动态库解析概念，不借用其他平台的白名单。
+        SymbolTarget::Wasm => false,
+        // 未知目标保守地查询全部分区。
+        SymbolTarget::Unknown => {
             contains_sorted_line(&ELF_SYMBOLS, needle)
                 || contains_sorted_line(&MACHO_SYMBOLS, needle)
                 || contains_sorted_line(&COFF_SYMBOLS, needle)
@@ -273,5 +275,12 @@ mod tests {
             "lib_unknown_definitely_missing_symbol_xyz",
             SymbolTarget::Unknown
         ));
+    }
+
+    #[test]
+    fn wasm_target_does_not_borrow_other_partitions() {
+        // WebAssembly 没有系统动态库解析，不得借用 ELF / Mach-O / COFF 的并集。
+        assert!(!is_whitelisted("malloc", SymbolTarget::Wasm));
+        assert!(!is_whitelisted("VirtualAlloc", SymbolTarget::Wasm));
     }
 }
