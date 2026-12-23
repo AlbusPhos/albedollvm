@@ -9,7 +9,7 @@
 // tests/passes/rust_remove_panic/test_cargo_e2e.rs
 
 //
-// 场景：效果验证——触发数组越界 panic，进程必须按配置退出码 101 终止且不输出
+// 场景：效果验证——触发数组越界 panic，进程必须按配置退出码 42 终止且不输出
 // panic 格式化文本。
 
 #[path = "../../common/mod.rs"]
@@ -27,16 +27,18 @@ fn run() {
         [rust_remove_panic]
         enabled = true
         mode = "exit"
-        exit_code = 101
+        exit_code = 42
     "#;
 
     let bin_path = common::build_demo("rust_remove_panic", "rp", "rp", Some(toml));
 
     let output = common::run_capturing(&bin_path, &[], Duration::from_secs(120));
 
-    assert!(
-        !output.status.success(),
-        "Process should exit non-zero on bounds check panic"
+    assert_eq!(
+        output.status.code(),
+        Some(42),
+        "越界 panic 必须按配置退出码终止，status: {:?}",
+        output.status
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
