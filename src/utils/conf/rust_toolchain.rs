@@ -16,13 +16,17 @@ use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// 合法工具链名：安全字符集 `[A-Za-z0-9._-]{1,64}`，首字符不得为 `-` / `+`。
+/// 合法工具链名：安全字符集 `[A-Za-z0-9._-]{1,64}`，首字符不得为 `-` / `+` / `.`，
+/// 末字符不得为 `.`，并直接拒绝 `.` 与 `..`。
 ///
 /// 允许自定义工具链名（如 `my-toolchain`），因此不再限定 `stable` / `nightly-日期` /
 /// `X.Y[.Z]` 形式；是否存在该工具链由 `rustup` / `rustc` 在运行期裁决。字符集与长度
-/// 限制保证名称可作为单个 argv 传给 `cargo +<toolchain>`，不会引入空白、控制字符或选项前缀。
+/// 限制保证名称可作为单个 argv 传给 `cargo +<toolchain>`，不会引入空白、控制字符、
+/// 选项前缀或路径段 `.` / `..`。名称仍以单个 argv 传递，不拼进 shell。
 static TOOLCHAIN_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^[A-Za-z0-9._][A-Za-z0-9._-]{0,63}$").expect("内置 TOOLCHAIN_REGEX 正则编译失败")
+    // 首字符不含 `.`，末字符不含 `.`；中间仍允许 `.`（`1.98.0`）。
+    Regex::new(r"^[A-Za-z0-9_](?:[A-Za-z0-9._-]{0,62}[A-Za-z0-9_-])?$")
+        .expect("内置 TOOLCHAIN_REGEX 正则编译失败")
 });
 
 /// 合法 Target Triple（2~4 段，如 `x86_64-unknown-linux-gnu`）。
@@ -93,7 +97,7 @@ impl RustToolchainConfig {
             let fallback = "stable".to_owned();
             pwarn!(
                 TAG,
-                "[rust_toolchain] toolchain（长度 {} 字节）未通过工具链名校验（允许 [A-Za-z0-9._-]，最长 64 字节，首字符不得为 `-` / `+`），已回退为 '{}'。",
+                "[rust_toolchain] toolchain（长度 {} 字节）未通过工具链名校验（允许 [A-Za-z0-9._-]，最长 64 字节，首字符不得为 `-` / `+` / `.`，末字符不得为 `.`，且不得为 `.` / `..`），已回退为 '{}'。",
                 self.toolchain.len(),
                 fallback
             );
@@ -191,10 +195,14 @@ impl RustToolchainConfig {
         format!("+{}", self.toolchain)
     }
 
-    /// 校验是否为合法工具链名（安全字符集，1~64 字节）
+    /// 校验是否为合法工具链名（安全字符集，1~64 字节；拒绝 `.` / `..` 与首尾 `.`）
     #[inline]
     pub fn is_valid_toolchain(s: &str) -> bool {
-        TOOLCHAIN_REGEX.is_match(s)
+        s != "."
+            && s != ".."
+            && !s.starts_with('.')
+            && !s.ends_with('.')
+            && TOOLCHAIN_REGEX.is_match(s)
     }
 
     /// 校验是否为合法的 Target Triple（严格排除通道名前缀，且不含整体 `.` / `..` 段）
@@ -634,6 +642,15 @@ mod tests {
             "-leading-dash",
             "+leading-plus",
             "custom/arbitrary",
+            // 路径段 `.` / `..` 以及首尾为 `.` 的名字不能当作工具链名。
+            ".",
+            "..",
+            ".hidden",
+            "stable.",
+            ".nightly",
+            "nightly.",
+            ".a",
+            "a.",
         ];
         for bad in malicious_cases {
             assert!(
@@ -685,6 +702,20 @@ mod tests {
                 "混合分隔符路径 {mixed:?} 仅在 Windows 宿主上合法"
             );
         }
+        for bad in [
+            ".", "..", ".hidden", "stable.", ".nightly", "nightly.", ".a", "a.",
+        ] {
+            let mut cfg = RustToolchainConfig {
+                toolchain: bad.to_owned(),
+                ..Default::default()
+            };
+            cfg.finalize();
+            assert_eq!(cfg.toolchain(), "stable", "{bad} 应回退为 stable");
+            assert_eq!(cfg.plus_arg(), "+stable");
+        }
+        // 中间的 `.` 仍合法，不能把 `1.98.0` 一类版本名一起拒绝。
+        assert!(RustToolchainConfig::is_valid_toolchain("1.98.0"));
+        assert!(RustToolchainConfig::is_valid_toolchain("custom.toolchain"));
         let absolute = "/var/cache/albedollvm";
         assert!(
             RustToolchainConfig::is_valid_target_dir(absolute),

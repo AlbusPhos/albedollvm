@@ -100,7 +100,7 @@ exclude = false
 
 `poison_refinement_enabled = true` 时允许两类合法精化（新语义是原语义的子集，只会把原程序的 poison 精化为确定值，不会引入新 poison）：
 
-- 丢弃 `nsw` / `nuw`：带标志的 `add` / `sub` / `mul` / `shl` 被整体替换为无标志的编码域运算；`trunc` 就地改写前清除 `nsw` / `nuw`。原指令溢出时产生 poison，新指令给出确定值，属于精化。
+- 丢弃 `nsw` / `nuw`：带标志的 `add` / `sub` / `mul` / `shl` 被整体替换为无标志的编码域运算；`trunc` 在编码成功并确定改写后清除 `nsw` / `nuw`，编码失败时保留原标志。原指令溢出时产生 poison，新指令给出确定值，属于精化。
 - `samesign` 的 `icmp eq/ne`：编码是双射，`eq/ne` 结果不变；但 `samesign` 的 poison 条件依赖明文符号位，编码后符号位改变，因此改写时必须清除 `samesign`（清除后只会在原程序已 poison 时给出确定值）。
 
 ## 边界与不支持操作

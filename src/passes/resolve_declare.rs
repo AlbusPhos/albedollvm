@@ -985,6 +985,17 @@ struct PickedDecl {
     failure: ResolveFailure,
 }
 
+/// 精确名或前缀命中永久拒绝名单。检查声明名、动态查询名与 ABI 回退名，
+/// 避免 CoffX86 剥掉前导 `_` 后漏掉 `_start`。
+fn import_permanently_denied(import: ImportSymbol<'_>) -> bool {
+    if default_rules::is_denied(import.raw_name()) || default_rules::is_denied(import.lookup_name())
+    {
+        return true;
+    }
+    import.alt_name().is_some_and(default_rules::is_denied)
+        || import.candidates().any(default_rules::is_denied)
+}
+
 /// 根据 `target_func` 规则、内置保留表与本 Pass 默认策略决定是否解析该声明
 fn pick_decl(
     import: ImportSymbol<'_>,
@@ -1024,9 +1035,17 @@ fn pick_decl(
 
     let sym = FuncSymbol::new_import(raw_name, import.target(), decl_scope);
 
+    // 永久拒绝名单优先于白名单命中、off 与 extra 显式规则：这些符号无法 dlsym。
+    if import_permanently_denied(import) {
+        *blocked += 1;
+        pdebug!(TAG, "符号 {} 命中永久拒绝名单，跳过动态解析。", lookup);
+        return None;
+    }
+
     // 系统 C ABI 白名单闸门位于文本解析之前：避免对大量非白名单 mangled
     // 声明逐个调用 LLVMPrintValueToString（会反复构建全模块 SlotTracker）。
     // `extra` 模式需要先查询规则才知道是否放行，`off` 模式直接关闭闸门。
+    // 拒绝名单已在上方返回，不因白名单命中或 off/extra 放行。
     let whitelisted = default_rules::is_whitelisted(lookup, import.target())
         || (import.target() == SymbolTarget::CoffX86
             && import
@@ -1568,5 +1587,108 @@ impl ModulePass for ResolveDeclarePass {
             pdebug!(tag, module, "白名单闸门拦截 {} 个符号。", blocked);
         }
         PreservedAnalyses::None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{import_permanently_denied, pick_decl};
+    use crate::utils::conf::resolve_declare::{ResolveDeclareConfig, WhitelistMode};
+    use crate::utils::conf::target_func::{ImportSymbol, SymbolTarget};
+    use llvm_pass::inkwell::context::Context;
+    use llvm_pass::inkwell::memory_buffer::MemoryBuffer;
+    use llvm_pass::inkwell::values::AsValueRef;
+
+    #[test]
+    fn deny_names_block_before_whitelist_mode() {
+        for name in [
+            "__dso_handle",
+            "_start",
+            "__libc_start_main",
+            "__start_custom_section",
+            "_ITM_registerTMCloneTable",
+            "GLIBC_2.34",
+        ] {
+            let import = ImportSymbol::new(name, SymbolTarget::Elf);
+            assert!(
+                import_permanently_denied(import),
+                "{name} 必须硬拒绝，不能交给 off/extra"
+            );
+        }
+        let coff_start = ImportSymbol::new("_start", SymbolTarget::CoffX86);
+        assert_eq!(coff_start.lookup_name(), "start");
+        assert!(
+            import_permanently_denied(coff_start),
+            "CoffX86 剥掉前导下划线后仍须拒绝 _start"
+        );
+        assert!(!import_permanently_denied(ImportSymbol::new(
+            "malloc",
+            SymbolTarget::Elf
+        )));
+        assert!(!import_permanently_denied(ImportSymbol::new(
+            "start",
+            SymbolTarget::Elf
+        )));
+    }
+
+    #[test]
+    fn off_mode_keeps_dso_handle_declaration() {
+        let ctx = Context::create();
+        let ir = r#"
+@__dso_handle = external global ptr
+
+define ptr @use() {
+entry:
+  %p = load ptr, ptr @__dso_handle
+  ret ptr %p
+}
+"#;
+        let module = ctx
+            .create_module_from_ir(MemoryBuffer::create_from_memory_range_copy(
+                ir.as_bytes(),
+                "deny-dso",
+            ))
+            .unwrap_or_else(|err| panic!("解析 IR 失败: {err}"));
+        let global = module
+            .get_global("__dso_handle")
+            .expect("样本应包含 __dso_handle 声明");
+        assert!(global.get_initializer().is_none());
+
+        for mode in [
+            WhitelistMode::Off,
+            WhitelistMode::Extra,
+            WhitelistMode::Strict,
+        ] {
+            let cfg = ResolveDeclareConfig {
+                whitelist: mode,
+                other_pct: 100,
+                enabled: true,
+                ..ResolveDeclareConfig::default()
+            };
+            let import = ImportSymbol::new("__dso_handle", SymbolTarget::Elf);
+            let mut blocked = 0usize;
+            let picked = pick_decl(
+                import,
+                global.as_value_ref(),
+                &cfg,
+                "off-deny",
+                &mut blocked,
+            );
+            assert!(
+                picked.is_none(),
+                "{mode:?} 模式下 __dso_handle 必须保持原声明"
+            );
+            assert_eq!(blocked, 1, "{mode:?} 应计入拦截");
+        }
+
+        let printed = module.print_to_string().to_string();
+        assert!(
+            printed.contains("@__dso_handle = external"),
+            "off 模式下 __dso_handle 必须保持原声明:\n{printed}"
+        );
+        assert!(
+            !printed.contains("define internal"),
+            "拒绝名单不得改写成解析桩:\n{printed}"
+        );
     }
 }

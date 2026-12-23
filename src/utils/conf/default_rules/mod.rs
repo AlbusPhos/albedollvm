@@ -11,10 +11,12 @@
 //! 内置系统库白名单：资产位于 `assets/symbols/*.symbols`，构建期 LZ4 压缩嵌入，
 //! 运行时由 `LazyLock` 懒解压，查找为零分配字节行二分。资产由
 //! `cargo xtask symbols fetch` 生成，`check` 校验。
+//! `deny-exact.txt` / `deny-prefixes.txt` 同时供运行期硬拒绝，优先于白名单命中。
 
 pub mod resolve_declare_whitelist;
 
 use std::cmp::Ordering;
+use std::sync::LazyLock;
 
 use memchr::{memchr, memrchr};
 use resolve_declare_whitelist::{COFF_SYMBOLS, ELF_SYMBOLS, MACHO_SYMBOLS};
@@ -49,6 +51,35 @@ fn contains_sorted_line(blob: &[u8], needle: &[u8]) -> bool {
     false
 }
 
+const DENY_EXACT_TEXT: &str = include_str!("../../../../assets/symbols/deny-exact.txt");
+const DENY_PREFIX_TEXT: &str = include_str!("../../../../assets/symbols/deny-prefixes.txt");
+
+fn deny_entries(text: &'static str) -> Vec<&'static str> {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .collect()
+}
+
+static DENY_EXACT: LazyLock<Vec<&'static str>> = LazyLock::new(|| deny_entries(DENY_EXACT_TEXT));
+static DENY_PREFIXES: LazyLock<Vec<&'static str>> =
+    LazyLock::new(|| deny_entries(DENY_PREFIX_TEXT));
+
+/// 符号是否被永久拒绝：精确名或前缀命中 `deny-exact.txt` / `deny-prefixes.txt`。
+///
+/// 这些符号由链接单元、CRT 或加载器提供，运行期无法 `dlsym`。调用方须让该结果
+/// 优先于白名单命中、`whitelist = "off"` 与 `extra` 显式规则。
+#[inline]
+pub fn is_denied(name: &str) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    DENY_EXACT.contains(&name)
+        || DENY_PREFIXES
+            .iter()
+            .any(|prefix| !prefix.is_empty() && name.starts_with(prefix))
+}
+
 /// 符号是否位于目标平台的系统库白名单中。
 #[inline]
 pub fn is_whitelisted(name: &str, target: SymbolTarget) -> bool {
@@ -78,16 +109,6 @@ mod tests {
 
     const ELF: SymbolTarget = SymbolTarget::Elf;
     const COFF: SymbolTarget = SymbolTarget::Coff;
-
-    const DENY_EXACT: &str = include_str!("../../../../assets/symbols/deny-exact.txt");
-    const DENY_PREFIXES: &str = include_str!("../../../../assets/symbols/deny-prefixes.txt");
-
-    fn deny_lines(text: &str) -> Vec<&str> {
-        text.lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty() && !line.starts_with('#'))
-            .collect()
-    }
 
     #[test]
     fn contains_sorted_line_handles_edges() {
@@ -139,9 +160,27 @@ mod tests {
     }
 
     #[test]
+    fn deny_list_rejects_unresolvable_symbols() {
+        for name in [
+            "__dso_handle",
+            "_start",
+            "__libc_start_main",
+            "_GLOBAL_OFFSET_TABLE_",
+            "__start_custom_section",
+            "_ITM_registerTMCloneTable",
+            "GLIBC_2.34",
+            "__mh_execute_header",
+        ] {
+            assert!(is_denied(name), "永久拒绝名单应命中 {name}");
+        }
+        assert!(!is_denied("malloc"));
+        assert!(!is_denied("start"));
+        assert!(!is_denied("__dso_handle_extra"));
+        assert!(!is_denied(""));
+    }
+
+    #[test]
     fn committed_assets_respect_deny_lists() {
-        let exact = deny_lines(DENY_EXACT);
-        let prefixes = deny_lines(DENY_PREFIXES);
         for (label, blob) in [
             ("ELF", &**ELF_SYMBOLS),
             ("Mach-O", &**MACHO_SYMBOLS),
@@ -151,15 +190,9 @@ mod tests {
                 .unwrap_or_else(|err| panic!("{label} 白名单必须是 ASCII: {err}"));
             for line in text.lines() {
                 assert!(
-                    !exact.contains(&line),
-                    "{label} 资产不应包含永久保留符号 {line:?}"
+                    !is_denied(line),
+                    "{label} 资产不应包含永久拒绝符号 {line:?}"
                 );
-                for prefix in &prefixes {
-                    assert!(
-                        !line.starts_with(prefix),
-                        "{label} 资产不应包含永久保留前缀 {prefix:?}: {line:?}"
-                    );
-                }
             }
         }
     }

@@ -104,5 +104,11 @@ jobs:
           if ($env:TEST_ARGS) {
             $extraArgs = $env:TEST_ARGS -split '\s+' | Where-Object { $_ }
           }
+          # scoped 作为参数传入 WSL 内的 bash，不依赖 WSLENV 转发环境变量。
+          # 布尔 true 在表达式中是字符串 true；空的 --scoped 表示没有测试目标。
+          $scopedArgs = @()
+          if ($env:WSL2_TEST_SCOPED -eq "true" -or $env:WSL2_TEST_SCOPED -eq "1") {
+            $scopedArgs = @("--scoped")
+          }
           wsl -d $distro -u root -- bash "$wslWorkspace/.github/scripts/wsl2-test.sh" `
-            "$wslWorkspace" "$wslStageDir" @extraArgs
+            "$wslWorkspace" "$wslStageDir" @scopedArgs @extraArgs
