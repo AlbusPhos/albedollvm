@@ -59,7 +59,9 @@ fn run() {
     }
 
     assert!(
-        ir.contains("@wide_unicode = internal constant [4 x i16] [i16 115, i16 114, i16 99, i16 20013]"),
+        ir.contains(
+            "@wide_unicode = internal constant [4 x i16] [i16 115, i16 114, i16 99, i16 20013]"
+        ),
         "含非 ASCII 元素的宽数组必须保持原样：\n{ir}"
     );
     assert!(

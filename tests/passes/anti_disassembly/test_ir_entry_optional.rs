@@ -31,12 +31,7 @@ fn run() {
         entry_required = false
     "#;
 
-    let (_ir, logs) = common::run_opt(
-        "anti_disassembly",
-        "entry_indirectbr.ll",
-        "ad,verify",
-        toml,
-    );
+    let (_ir, logs) = common::run_opt("anti_disassembly", "entry_indirectbr.ll", "ad,verify", toml);
 
     assert!(
         logs.contains("entry_required = false"),

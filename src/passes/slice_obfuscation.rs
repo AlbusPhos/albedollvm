@@ -829,9 +829,7 @@ fn is_eligible_for_stack_budget(
     unsafe {
         inst_users.iter().all(|&u| {
             visited.clear();
-            let ok =
-                is_user_safe_for_stack_decryption(u, global_ref, funclet_cache, &mut visited, 0);
-            ok
+            is_user_safe_for_stack_decryption(u, global_ref, funclet_cache, &mut visited, 0)
         })
     }
 }

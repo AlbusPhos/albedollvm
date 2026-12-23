@@ -13,15 +13,15 @@
 //! 元数据（`source_filename`、`MDString`、debug info）不在本 Pass 的改写范围。
 
 use lib_unknown::rand::core::fill_bytes;
-use llvm_pass::inkwell::values::{AsValueRef, BasicValue, BasicValueEnum, Operand};
+use llvm_pass::inkwell::values::AsValueRef;
 use llvm_pass::llvm_sys::LLVMTypeKind;
 use llvm_pass::llvm_sys::core::{
     LLVMConstArray2, LLVMConstInt, LLVMConstIntGetZExtValue, LLVMConstStringInContext2,
     LLVMConstStructInContext, LLVMConstVector, LLVMCountStructElementTypes,
-    LLVMGetAggregateElement, LLVMGetArrayLength2, LLVMGetElementType, LLVMGetIntTypeWidth,
-    LLVMGetModuleContext, LLVMGetTypeKind, LLVMGetVectorSize, LLVMIsAConstant,
-    LLVMIsAConstantAggregateZero, LLVMIsAConstantInt, LLVMIsAUndefValue, LLVMIsPackedStruct,
-    LLVMTypeOf,
+    LLVMGetAggregateElement, LLVMGetArrayLength2, LLVMGetElementType, LLVMGetInitializer,
+    LLVMGetIntTypeWidth, LLVMGetModuleContext, LLVMGetNumOperands, LLVMGetOperand, LLVMGetTypeKind,
+    LLVMGetVectorSize, LLVMIsAConstant, LLVMIsAConstantAggregateZero, LLVMIsAConstantInt,
+    LLVMIsAUndefValue, LLVMIsPackedStruct, LLVMSetInitializer, LLVMSetOperand, LLVMTypeOf,
 };
 use llvm_pass::llvm_sys::prelude::{LLVMContextRef, LLVMTypeRef, LLVMValueRef};
 use llvm_pass::{ModulePass, ModuleRef, PreservedAnalyses};
@@ -358,25 +358,21 @@ impl ModulePass for RemoveLeakPass {
         let mut scrubbed_operands = 0usize;
 
         for global in inkwell_module.get_globals() {
-            let Some(initializer) = global.get_initializer() else {
+            let global_ref = global.as_value_ref();
+            // 直接使用裸 API：inkwell 的 get_initializer 会用 BasicValueEnum::new
+            // 转换，遇到 token / target ext 等非基本类型初始化器会 panic。
+            // SAFETY: global_ref 是当前模块中的存活全局量；读取其初始化器只读。
+            let initializer = unsafe { LLVMGetInitializer(global_ref) };
+            if initializer.is_null() {
                 continue;
-            };
+            }
             // SAFETY: initializer 是当前模块全局初始化器持有的存活常量值；
             // scrub_constant 只读原常量并通过常量池构造新常量，不改写旧常量。
-            let rewritten = unsafe {
-                scrub_constant(
-                    ctx_ref,
-                    initializer.as_value_ref(),
-                    cfg,
-                    &mut scratch_buf,
-                    tag,
-                    module,
-                )
-            };
+            let rewritten =
+                unsafe { scrub_constant(ctx_ref, initializer, cfg, &mut scratch_buf, tag, module) };
             if let Some(new_ref) = rewritten {
                 // SAFETY: new_ref 由同一上下文常量池构造，类型与原初始化器一致。
-                let new_constant = unsafe { BasicValueEnum::new(new_ref) };
-                global.set_initializer(&new_constant);
+                unsafe { LLVMSetInitializer(global_ref, new_ref) };
                 scrubbed_globals += 1;
             }
         }
@@ -389,12 +385,17 @@ impl ModulePass for RemoveLeakPass {
             }
             for bb in func.get_basic_blocks() {
                 for inst in bb.get_instructions() {
-                    let num_ops = inst.get_num_operands();
+                    let inst_ref = inst.as_value_ref();
+                    // 裸 API 遍历：inkwell 的操作数迭代器会对 token 等非基本类型
+                    // 构造 BasicValueEnum 而 panic，这里只需常量判定。
+                    // SAFETY: inst_ref 是当前块内的存活指令，索引在合法范围内。
+                    let num_ops = unsafe { LLVMGetNumOperands(inst_ref) } as u32;
                     for idx in 0..num_ops {
-                        let Some(Operand::Value(op_val)) = inst.get_operand(idx) else {
+                        // SAFETY: 同上；只读读取操作数。
+                        let op_ref = unsafe { LLVMGetOperand(inst_ref, idx) };
+                        if op_ref.is_null() {
                             continue;
-                        };
-                        let op_ref = op_val.as_value_ref();
+                        }
                         // SAFETY: op_ref 是当前指令的存活操作数；只读判断常量类别。
                         if unsafe { LLVMIsAConstant(op_ref) }.is_null() {
                             continue;
@@ -405,10 +406,8 @@ impl ModulePass for RemoveLeakPass {
                         };
                         if let Some(new_ref) = rewritten {
                             // SAFETY: new_ref 与 op_ref 类型相同（重建保持聚合类型）。
-                            let new_val = unsafe { BasicValueEnum::new(new_ref) };
-                            if inst.set_operand(idx, new_val) {
-                                scrubbed_operands += 1;
-                            }
+                            unsafe { LLVMSetOperand(inst_ref, idx, new_ref) };
+                            scrubbed_operands += 1;
                         }
                     }
                 }

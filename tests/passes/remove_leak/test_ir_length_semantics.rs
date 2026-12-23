@@ -11,7 +11,8 @@
 //
 // 场景：min_len / max_len 约束正则匹配跨度而非整串长度。
 // - 内置短模式在短串中按匹配跨度命中；位于超 1024 字节长串中的路径仍按跨度命中；
-// - 自定义规则中超过 max_len 的匹配保持原样，落在区间内的匹配被擦除；
+// - 自定义规则中超过 max_len 的贪婪匹配回退到同起点的更短匹配（窗口外尾部保持原样），
+//   落在区间内的匹配被擦除；
 // - 子串预筛只收紧整串长度快筛，不得抬高用户 min_len 而丢弃子串之外的短匹配。
 
 #[path = "../../common/mod.rs"]
@@ -42,8 +43,8 @@ fn run() {
     let (ir, logs) = common::run_opt("remove_leak", "length_semantics.ll", "rl,verify", toml);
 
     assert!(
-        logs.contains("已清理 6 个敏感字符串常量。"),
-        "期望 6 个全局被清理，日志：\n{logs}"
+        logs.contains("已清理 7 个敏感字符串常量。"),
+        "期望 7 个全局被清理，日志：\n{logs}"
     );
     assert!(!ir.contains(".llvm."));
     assert!(!ir.contains("punycode{}"));
@@ -58,11 +59,17 @@ fn run() {
         !ok_token_line.contains("XTOKEN"),
         "区间内的匹配应被擦除：{ok_token_line}"
     );
+    let too_long_line = ir
+        .lines()
+        .find(|line| line.contains("@too_long_token ="))
+        .expect("应保留 @too_long_token 全局变量");
     assert!(
-        ir.contains(
-            "@too_long_token = private unnamed_addr constant [17 x i8] c\"XTOKEN1234567890\\00\""
-        ),
-        "超过 max_len 的匹配不得被擦除：\n{ir}"
+        !too_long_line.contains("XTOKEN"),
+        "超长贪婪匹配应回退到同起点的更短匹配：{too_long_line}"
+    );
+    assert!(
+        too_long_line.contains("567890"),
+        "max_len 窗口之外的尾部必须保持不变：{too_long_line}"
     );
     assert!(
         ir.contains("@short_llvm = private unnamed_addr constant [7 x i8]"),

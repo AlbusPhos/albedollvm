@@ -36,10 +36,7 @@ fn run() {
         logs.contains("已向 1 个函数注入 3 处 anti-disassembly 模板"),
         "入口、funclet 内普通块与 ok 块各应注入 1 处:\n{logs}"
     );
-    assert!(
-        ir.contains("catchpad within"),
-        "catchpad 必须保留:\n{ir}"
-    );
+    assert!(ir.contains("catchpad within"), "catchpad 必须保留:\n{ir}");
 
     let func_start = ir.find("define void @funclet_fn").expect("应保留目标函数");
     let func = &ir[func_start..];
