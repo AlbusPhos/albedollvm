@@ -28,12 +28,7 @@ fn run() {
         dispatch = "xoshiro"
     "#;
 
-    let (ir, _logs) = common::run_opt(
-        "control_flow_flattening",
-        "musttail.ll",
-        "cff,verify",
-        toml,
-    );
+    let (ir, _logs) = common::run_opt("control_flow_flattening", "musttail.ll", "cff,verify", toml);
 
     let region = ir
         .split_once("define i32 @musttail_fn(")
