@@ -119,6 +119,14 @@ name = "resolve_declare_ir_thunk_fallback"
 path = "tests/passes/resolve_declare/test_ir_thunk_fallback.rs"
 
 [[test]]
+name = "resolve_declare_ir_param_attrs"
+path = "tests/passes/resolve_declare/test_ir_param_attrs.rs"
+
+[[test]]
+name = "resolve_declare_ir_whitelist_modes"
+path = "tests/passes/resolve_declare/test_ir_whitelist_modes.rs"
+
+[[test]]
 name = "resolve_declare_ir_weak_constexpr"
 path = "tests/passes/resolve_declare/test_ir_weak_constexpr.rs"
 

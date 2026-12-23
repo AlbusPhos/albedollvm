@@ -18,9 +18,10 @@ use llvm_pass::llvm_sys::comdat::LLVMGetComdat;
 use llvm_pass::llvm_sys::core::{
     LLVMAddCallSiteAttribute, LLVMAddFunction, LLVMAppendBasicBlockInContext, LLVMBuildCall2,
     LLVMBuildRet, LLVMBuildRetVoid, LLVMCountIncoming, LLVMCountParams, LLVMCreateBuilderInContext,
-    LLVMDeleteBasicBlock, LLVMDisposeBuilder, LLVMDisposeMessage, LLVMGetBasicBlockParent,
-    LLVMGetBasicBlockTerminator, LLVMGetCalledValue, LLVMGetDLLStorageClass,
-    LLVMGetEntryBasicBlock, LLVMGetEnumAttributeAtIndex, LLVMGetEnumAttributeKindForName,
+    LLVMDeleteBasicBlock, LLVMDisposeBuilder, LLVMDisposeMessage, LLVMGetAttributeCountAtIndex,
+    LLVMGetAttributesAtIndex, LLVMGetBasicBlockParent, LLVMGetBasicBlockTerminator,
+    LLVMGetCalledValue, LLVMGetDLLStorageClass, LLVMGetEntryBasicBlock,
+    LLVMGetEnumAttributeAtIndex, LLVMGetEnumAttributeKind, LLVMGetEnumAttributeKindForName,
     LLVMGetFirstBasicBlock, LLVMGetFirstFunction, LLVMGetFirstInstruction, LLVMGetFirstUse,
     LLVMGetFunctionCallConv, LLVMGetIncomingBlock, LLVMGetIncomingValue, LLVMGetInstructionOpcode,
     LLVMGetInstructionParent, LLVMGetLinkage, LLVMGetModuleContext, LLVMGetNamedFunction,
@@ -28,13 +29,14 @@ use llvm_pass::llvm_sys::core::{
     LLVMGetOperand, LLVMGetParams, LLVMGetReturnType, LLVMGetSection, LLVMGetTypeKind,
     LLVMGetValueName2, LLVMGetVisibility, LLVMGlobalGetValueType, LLVMInstructionEraseFromParent,
     LLVMIsAConstantExpr, LLVMIsAFunction, LLVMIsAInstruction, LLVMIsFunctionVarArg,
-    LLVMPositionBuilderAtEnd, LLVMPositionBuilderBefore, LLVMPrintValueToString,
-    LLVMRemoveEnumAttributeAtIndex, LLVMReplaceAllUsesWith, LLVMSetDLLStorageClass,
-    LLVMSetInstructionCallConv, LLVMSetLinkage, LLVMSetOperand, LLVMSetTailCall, LLVMSetVisibility,
-    LLVMTypeOf,
+    LLVMIsStringAttribute, LLVMIsTypeAttribute, LLVMPositionBuilderAtEnd,
+    LLVMPositionBuilderBefore, LLVMPrintValueToString, LLVMRemoveEnumAttributeAtIndex,
+    LLVMReplaceAllUsesWith, LLVMSetDLLStorageClass, LLVMSetInstructionCallConv, LLVMSetLinkage,
+    LLVMSetOperand, LLVMSetTailCall, LLVMSetVisibility, LLVMTypeOf,
 };
 use llvm_pass::llvm_sys::prelude::{
-    LLVMBasicBlockRef, LLVMBuilderRef, LLVMContextRef, LLVMModuleRef, LLVMValueRef,
+    LLVMAttributeRef, LLVMBasicBlockRef, LLVMBuilderRef, LLVMContextRef, LLVMModuleRef,
+    LLVMValueRef,
 };
 use llvm_pass::llvm_sys::{
     LLVMAttributeFunctionIndex, LLVMAttributeIndex, LLVMDLLStorageClass, LLVMLinkage, LLVMOpcode,
@@ -45,7 +47,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::utils::conf::CONFIG;
 use crate::utils::conf::default_rules;
-use crate::utils::conf::resolve_declare::ResolveDeclareConfig;
+use crate::utils::conf::resolve_declare::{ResolveDeclareConfig, WhitelistMode};
 use crate::utils::conf::target_func::{
     DeclKind, FuncSymbol, ImportForm, ImportSymbol, PassRule, SymbolTarget, TargetDecision,
 };
@@ -53,7 +55,7 @@ use crate::utils::ir_utils::{
     FuncletCache, LinkOptions, ResolveFailure, build_funclet_call, collect_const_expr_users,
     for_each_user, get_phi_incoming_terminator, is_non_insertable_eh_opcode, link_ir_to_module,
     materialize_const_expr_with_leaf, mem_builtins_ir, replace_instruction_operand,
-    resolve_sym_multi, to_ir,
+    resolve_sym_multi, rs2ir_effective_target, to_ir,
 };
 use crate::*;
 
@@ -241,17 +243,21 @@ unsafe fn ensure_block_resolver_call(
 }
 
 /// 跳板无法安全转发的参数属性。
+///
+/// 其中 `preallocated` / `inalloca` 是类型属性（携带类型而非整数值），必须通过
+/// [`LLVMGetAttributesAtIndex`] 枚举后由 [`LLVMIsTypeAttribute`] 区分，不能再按
+/// 枚举属性 kind 查询（那样永远查不到）。`immarg` 是普通枚举属性。
 const THUNK_UNSUPPORTED_PARAM_ATTRS: &[&str] = &["preallocated", "inalloca", "immarg"];
+
+/// 可逐属性转发到调用点的类型属性：ABI 依赖它们原样出现在调用点上。
+const FORWARDABLE_TYPE_ATTRS: &[&str] = &["sret", "byval", "byref"];
 
 /// 禁止跳板路径的函数级属性：
 /// `returns_twice` 会因 longjmp 返回已销毁的跳板栈帧而破坏栈；`naked` 禁止普通调用。
 const THUNK_UNSUPPORTED_FN_ATTRS: &[&str] = &["returns_twice", "naked"];
 
-/// 需复制到转发调用的 ABI / 语义属性。
+/// 需复制到转发调用的 ABI / 语义属性（类型属性见 [`FORWARDABLE_TYPE_ATTRS`]）。
 const CALL_SITE_ABI_ATTRS: &[&str] = &[
-    "sret",
-    "byval",
-    "byref",
     "inreg",
     "nest",
     "zeroext",
@@ -304,17 +310,56 @@ fn attr_kinds(names: &[&str]) -> Vec<c_uint> {
 /// 惰性缓存的属性 kind ID，避免热循环中重复查找。
 static UNSUPPORTED_PARAM_KINDS: LazyLock<Vec<c_uint>> =
     LazyLock::new(|| attr_kinds(THUNK_UNSUPPORTED_PARAM_ATTRS));
+static FORWARDABLE_TYPE_KINDS: LazyLock<Vec<c_uint>> =
+    LazyLock::new(|| attr_kinds(FORWARDABLE_TYPE_ATTRS));
 static UNSUPPORTED_FN_KINDS: LazyLock<Vec<c_uint>> =
     LazyLock::new(|| attr_kinds(THUNK_UNSUPPORTED_FN_ATTRS));
 static CALL_SITE_KINDS: LazyLock<Vec<c_uint>> = LazyLock::new(|| attr_kinds(CALL_SITE_ABI_ATTRS));
 static UNSAFE_FN_KINDS: LazyLock<Vec<c_uint>> = LazyLock::new(|| attr_kinds(UNSAFE_FN_ATTRS));
 
-/// 判断声明是否存在跳板无法转发的参数属性
+/// 枚举某个属性索引上的全部属性引用（枚举 / 整数 / 类型 / 字符串）。
+unsafe fn attrs_at(fn_ref: LLVMValueRef, idx: LLVMAttributeIndex) -> Vec<LLVMAttributeRef> {
+    unsafe {
+        let count = LLVMGetAttributeCountAtIndex(fn_ref, idx);
+        if count == 0 {
+            return Vec::new();
+        }
+        let mut attrs: Vec<LLVMAttributeRef> = vec![std::ptr::null_mut(); count as usize];
+        LLVMGetAttributesAtIndex(fn_ref, idx, attrs.as_mut_ptr());
+        attrs.retain(|attr| !attr.is_null());
+        attrs
+    }
+}
+
+/// 属性 kind；字符串属性没有枚举 kind，返回 `None`。
+unsafe fn attr_kind(attr: LLVMAttributeRef) -> Option<c_uint> {
+    unsafe {
+        if LLVMIsStringAttribute(attr) != 0 {
+            None
+        } else {
+            Some(LLVMGetEnumAttributeKind(attr))
+        }
+    }
+}
+
+/// 判断声明是否存在跳板无法转发的参数属性。
+///
+/// 类型属性（`sret` / `byval` / `byref` / `preallocated` / `inalloca` 等）不带 kind
+/// 查询入口，必须整体枚举后分类：仅 [`FORWARDABLE_TYPE_ATTRS`] 可转发，其余类型属性
+/// （尤其 `preallocated` / `inalloca`）一律拒绝跳板，回退到保留调用点原属性的指令级路径。
 unsafe fn has_unsupported_param_attrs(fn_ref: LLVMValueRef, param_count: c_uint) -> bool {
     unsafe {
         for idx in 1..=param_count {
-            for &kind in UNSUPPORTED_PARAM_KINDS.iter() {
-                if !LLVMGetEnumAttributeAtIndex(fn_ref, idx as LLVMAttributeIndex, kind).is_null() {
+            for attr in attrs_at(fn_ref, idx as LLVMAttributeIndex) {
+                let Some(kind) = attr_kind(attr) else {
+                    continue;
+                };
+                let unsupported = if LLVMIsTypeAttribute(attr) != 0 {
+                    !FORWARDABLE_TYPE_KINDS.contains(&kind)
+                } else {
+                    UNSUPPORTED_PARAM_KINDS.contains(&kind)
+                };
+                if unsupported {
                     return true;
                 }
             }
@@ -337,13 +382,23 @@ unsafe fn has_unsupported_fn_attrs(fn_ref: LLVMValueRef) -> bool {
     }
 }
 
-/// 将原声明的 ABI 属性复制到跳板内的转发调用上
+/// 将原声明的 ABI 属性复制到跳板内的转发调用上。
+///
+/// 类型属性（`sret` / `byval` / `byref`）按原索引逐属性复制；调用点索引与函数属性
+/// 索引一致（0 为返回值，1 起为参数）。
 unsafe fn copy_call_site_attrs(fn_ref: LLVMValueRef, call_ref: LLVMValueRef, param_count: c_uint) {
     unsafe {
         for idx in 0..=param_count {
-            for &kind in CALL_SITE_KINDS.iter() {
-                let attr = LLVMGetEnumAttributeAtIndex(fn_ref, idx as LLVMAttributeIndex, kind);
-                if !attr.is_null() {
+            for attr in attrs_at(fn_ref, idx as LLVMAttributeIndex) {
+                let Some(kind) = attr_kind(attr) else {
+                    continue;
+                };
+                let forward = if LLVMIsTypeAttribute(attr) != 0 {
+                    idx > 0 && FORWARDABLE_TYPE_KINDS.contains(&kind)
+                } else {
+                    CALL_SITE_KINDS.contains(&kind)
+                };
+                if forward {
                     LLVMAddCallSiteAttribute(call_ref, idx as LLVMAttributeIndex, attr);
                 }
             }
@@ -765,28 +820,36 @@ unsafe fn rewrite_decl_uses_instruction_level(
     }
 }
 
-/// `llvm.*` 数学内建 → libm/libc 导出名。
+/// `llvm.*` 数学内建 → libm/libc 导出名（数据驱动，新增映射只需改表）。
+const MATH_INTRINSIC_LIBCALLS: &[(&str, &str)] = &[
+    ("llvm.pow.f32", "powf"),
+    ("llvm.pow.f64", "pow"),
+    ("llvm.exp.f32", "expf"),
+    ("llvm.exp.f64", "exp"),
+    ("llvm.log.f32", "logf"),
+    ("llvm.log.f64", "log"),
+    ("llvm.sin.f32", "sinf"),
+    ("llvm.sin.f64", "sin"),
+    ("llvm.cos.f32", "cosf"),
+    ("llvm.cos.f64", "cos"),
+    ("llvm.tan.f32", "tanf"),
+    ("llvm.tan.f64", "tan"),
+];
+
 fn math_intrinsic_libcall(name: &str) -> Option<&'static str> {
-    Some(match name {
-        "llvm.pow.f32" => "powf",
-        "llvm.pow.f64" => "pow",
-        "llvm.exp.f32" => "expf",
-        "llvm.exp.f64" => "exp",
-        "llvm.log.f32" => "logf",
-        "llvm.log.f64" => "log",
-        "llvm.sin.f32" => "sinf",
-        "llvm.sin.f64" => "sin",
-        "llvm.cos.f32" => "cosf",
-        "llvm.cos.f64" => "cos",
-        "llvm.tan.f32" => "tanf",
-        "llvm.tan.f64" => "tan",
-        _ => return None,
-    })
+    MATH_INTRINSIC_LIBCALLS
+        .iter()
+        .find_map(|&(intrinsic, libcall)| (intrinsic == name).then_some(libcall))
 }
 
 /// 将数学内建调用提升为普通 libm 外部声明，纳入动态解析流程。
-/// 返回 `(替换的调用点数, 是否修改了模块)`。
-unsafe fn promote_math_intrinsics(module_ref: LLVMModuleRef) -> (usize, bool) {
+///
+/// 只有对应 libm 导出名位于目标平台白名单中时才提升，避免把无法解析的符号
+/// 引入零导入构建。返回 `(替换的调用点数, 是否修改了模块)`。
+unsafe fn promote_math_intrinsics(
+    module_ref: LLVMModuleRef,
+    target: SymbolTarget,
+) -> (usize, bool) {
     unsafe {
         let mut promoted = 0usize;
         let mut modified = false;
@@ -812,6 +875,16 @@ unsafe fn promote_math_intrinsics(module_ref: LLVMModuleRef) -> (usize, bool) {
                                 if let Ok(name) = std::str::from_utf8(name)
                                     && let Some(sym) = math_intrinsic_libcall(name)
                                 {
+                                    if !default_rules::is_whitelisted(sym, target) {
+                                        pdebug!(
+                                            TAG,
+                                            "数学内建 {} 的替代符号 {} 不在目标平台白名单中，保持原样。",
+                                            name,
+                                            sym
+                                        );
+                                        inst = next;
+                                        continue;
+                                    }
                                     let fn_ty = LLVMGlobalGetValueType(called);
                                     if fn_ty.is_null() {
                                         inst = next;
@@ -856,27 +929,49 @@ unsafe fn promote_math_intrinsics(module_ref: LLVMModuleRef) -> (usize, bool) {
     }
 }
 
-/// 解析桩 IR 文本中引用的全部外部符号名（`declare ... @name(...)`）。
+/// 去掉 LLVM IR 符号名两侧的引号。
+fn unquote_symbol(name: &str) -> String {
+    let name = name.trim();
+    if name.len() >= 2 && name.starts_with('"') && name.ends_with('"') {
+        name[1..name.len() - 1].to_owned()
+    } else {
+        name.to_owned()
+    }
+}
+
+/// 解析桩 IR 文本中引用的全部外部符号名：
+/// 函数声明（`declare ... @name(...)`）与全局声明（`@name = external ...`）。
+///
+/// 解析桩自身依赖的全局变量（如 TLS / errno 槽）同样不得被本轮改写，否则会自递归。
 fn collect_ir_external_symbols(ir_text: &str) -> FxHashSet<String> {
     let mut out = FxHashSet::default();
     for line in ir_text.lines() {
         let trimmed = line.trim_start();
-        if !trimmed.starts_with("declare") {
-            continue;
-        }
-        let Some(at) = trimmed.find('@') else {
-            continue;
-        };
-        let rest = &trimmed[at + 1..];
-        let Some(paren) = rest.find('(') else {
-            continue;
-        };
-        let mut name = rest[..paren].trim().to_owned();
-        if name.len() >= 2 && name.starts_with('"') && name.ends_with('"') {
-            name = name[1..name.len() - 1].to_owned();
-        }
-        if !name.is_empty() {
-            out.insert(name);
+        if trimmed.starts_with("declare") {
+            let Some(at) = trimmed.find('@') else {
+                continue;
+            };
+            let rest = &trimmed[at + 1..];
+            let Some(paren) = rest.find('(') else {
+                continue;
+            };
+            let name = unquote_symbol(&rest[..paren]);
+            if !name.is_empty() {
+                out.insert(name);
+            }
+        } else if trimmed.starts_with('@') {
+            // `@name = external global ...` / `@name = external thread_local ...`
+            let Some(eq) = trimmed.find('=') else {
+                continue;
+            };
+            let tail = trimmed[eq + 1..].trim_start();
+            if !tail.starts_with("external") {
+                continue;
+            }
+            let name = unquote_symbol(&trimmed[1..eq]);
+            if !name.is_empty() {
+                out.insert(name);
+            }
         }
     }
     out
@@ -913,7 +1008,7 @@ fn pick_decl(
         return None;
     }
 
-    if import.is_delay_load() {
+    if import.is_delay_load() && !cfg.resolve_delay_load {
         pdebug!(
             TAG,
             "跳过延迟加载槽 {}（延迟加载语义需由目标 DLL 自身维护）",
@@ -927,14 +1022,35 @@ fn pick_decl(
         ImportForm::Plain | ImportForm::DelayLoad => DeclKind::Import,
     };
 
-    // 系统 C ABI 白名单闸门提前到文本解析/抽样之前：避免对大量非白名单
-    // mangled 声明逐个调用 LLVMPrintValueToString（会反复构建全模块 SlotTracker）。
+    let sym = FuncSymbol::new_import(raw_name, import.target(), decl_scope);
+
+    // 系统 C ABI 白名单闸门位于文本解析之前：避免对大量非白名单 mangled
+    // 声明逐个调用 LLVMPrintValueToString（会反复构建全模块 SlotTracker）。
+    // `extra` 模式需要先查询规则才知道是否放行，`off` 模式直接关闭闸门。
     let whitelisted = default_rules::is_whitelisted(lookup, import.target())
         || (import.target() == SymbolTarget::CoffX86
             && import
                 .alt_name()
                 .is_some_and(|alt| default_rules::is_whitelisted(alt, import.target())));
-    if !whitelisted {
+    let mut early_decision = None;
+    let gate_allowed = if whitelisted {
+        true
+    } else {
+        match cfg.whitelist {
+            WhitelistMode::Strict => false,
+            WhitelistMode::Extra => {
+                // 只有显式列出 resolve_declare 的启用规则才能绕过白名单；
+                // 通配规则（`passes` 为空）不构成显式放行。
+                let decision = CONFIG.target_func.decide_symbol(&sym, RULE_NAME);
+                let allowed = matches!(decision, TargetDecision::Explicit { config: Some(rule) }
+                    if rule.as_resolve_declare().is_some());
+                early_decision = Some(decision);
+                allowed
+            }
+            WhitelistMode::Off => true,
+        }
+    };
+    if !gate_allowed {
         *blocked += 1;
         pdebug!(
             TAG,
@@ -944,8 +1060,15 @@ fn pick_decl(
         return None;
     }
 
-    let sym = FuncSymbol::new_import(raw_name, import.target(), decl_scope);
-    let decision = CONFIG.target_func.decide_symbol(&sym, RULE_NAME);
+    // 白名单关闭时仍需拦截 Mangled / 非 C ABI 声明：动态解析只针对 C 导出名。
+    if import.is_mangled() {
+        *blocked += 1;
+        pdebug!(TAG, "跳过 Mangled 声明 {}（非 C ABI 符号）。", raw_name);
+        return None;
+    }
+
+    let decision =
+        early_decision.unwrap_or_else(|| CONFIG.target_func.decide_symbol(&sym, RULE_NAME));
     let (rule_level, explicit) = match decision {
         TargetDecision::Skip => {
             pdebug!(
@@ -983,7 +1106,7 @@ fn pick_decl(
 
     // Mangled / 非 C ABI 符号已在入口白名单闸门统一拦截；此处继续做
     // dso_local / 可见性等形态过滤。
-    if unsafe { is_dso_local_decl(decl_ref) } {
+    if !cfg.resolve_dso_local && unsafe { is_dso_local_decl(decl_ref) } {
         pdebug!(
             TAG,
             "跳过 dso_local 外部声明 {}（预期由当前链接单元静态解析）",
@@ -1094,6 +1217,19 @@ impl ModulePass for ResolveDeclarePass {
         let target = SymbolTarget::from_triple(triple_str);
         let module_name = module.name();
 
+        // wasm 没有 dlsym/GetProcAddress 语义，白名单资产也不覆盖该目标。
+        if target == SymbolTarget::Wasm {
+            pdebug!(tag, module, "目标平台 wasm 不支持动态符号解析，跳过。");
+            return PreservedAnalyses::All;
+        }
+        if target == SymbolTarget::Unknown {
+            pdebug!(
+                tag,
+                module,
+                "模块未声明目标三元组，按通用（ELF）语义继续解析。"
+            );
+        }
+
         // 注入 compiler_builtins::mem 的 weak 定义以满足 mem/str 引用（Windows 暂不启用）。
         // 模块已定义这些符号时跳过，否则 ThinLTO 会因重复定义缺少 ValueInfo 而报错。
         let mem_already_defined = MEM_BUILTIN_SYMBOLS.iter().any(|name| {
@@ -1150,7 +1286,7 @@ impl ModulePass for ResolveDeclarePass {
 
         // 先把 llvm.pow 等数学内建提升为普通声明，纳入统一解析流程。
         let (promoted_math, math_modified) = if cfg.resolve_math_intrinsics {
-            unsafe { promote_math_intrinsics(m.as_mut_ptr()) }
+            unsafe { promote_math_intrinsics(m.as_mut_ptr(), target) }
         } else {
             (0, false)
         };
@@ -1296,6 +1432,19 @@ impl ModulePass for ResolveDeclarePass {
             } else {
                 PreservedAnalyses::All
             };
+        }
+
+        if let Some(effective) = rs2ir_effective_target()
+            && !triple_str.is_empty()
+            && effective != triple_str
+        {
+            pwarn!(
+                tag,
+                module,
+                "模块目标三元组 {} 与 rs2ir 编译目标 {} 不一致，解析桩可能与模块 ABI 不匹配。",
+                triple_str,
+                effective
+            );
         }
 
         let fn_codes: Vec<&str> = resolver_units
