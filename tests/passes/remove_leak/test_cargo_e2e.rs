@@ -42,6 +42,12 @@ fn run() {
     let bin_bytes = fs::read(&bin_path).expect("read compiled binary");
     let bin_lossy = String::from_utf8_lossy(&bin_bytes);
     assert!(!bin_lossy.contains("sk-live-0123456789"));
-    assert!(!bin_lossy.contains("/rustc/"));
+    // 预编译 std 自身带有 /rustc/<hash>/library 路径字符串，插件只处理当前 crate 的
+    // CGU（非 build-std 时 std 位码不经过插件）；这里验证 crate 自己嵌入的 RustcLibrary
+    // 路径确实被内置规则擦除，而不是要求整个二进制不含 std 的这类字符串。
+    assert!(
+        !bin_lossy.contains("0123456789abcdef0123456789abcdef01234567"),
+        "内置 RustcLibrary 规则应擦除 crate 内嵌的 /rustc 路径"
+    );
     assert!(!bin_lossy.contains("src/main.rs"));
 }

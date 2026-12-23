@@ -29,7 +29,22 @@ fn check_leak() {
         !src_file.contains("main.rs"),
         "源码路径 src/main.rs 未被擦除！"
     );
-    println!("[OK] RemoveLeak 内存自检通过: secret={secret}, file={src_file}");
+
+    let rustc_path = black_box(
+        "/rustc/0123456789abcdef0123456789abcdef01234567/library/core/src/fake.rs",
+    );
+    assert_eq!(
+        rustc_path.len(),
+        72,
+        "RemoveLeak 破坏了 RustcLibrary 路径长度！"
+    );
+    assert!(
+        !rustc_path.contains("/library/"),
+        "内置 RustcLibrary 规则未擦除 /rustc 路径！"
+    );
+    println!(
+        "[OK] RemoveLeak 内存自检通过: secret={secret}, file={src_file}, rustc={rustc_path}"
+    );
 }
 
 fn main() {
