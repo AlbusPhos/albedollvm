@@ -17,7 +17,7 @@ use std::collections::{HashMap, HashSet};
 use std::env;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::LazyLock;
+use std::sync::{LazyLock, Mutex};
 
 /// `YYYY-MM-DD` 形式的 Nightly 日期。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -82,7 +82,10 @@ impl RustVersion {
     }
 }
 
-/// 闭区间 `[start, end]`；`end = None` 表示无上限。
+/// 版本区间 `[start, end)`；`end = None` 表示无上限。
+///
+/// 上界取下一个 LLVM 版本的起点（半开区间），避免维护 `.99` 之类的魔数上界；
+/// 区间只用于候选排序，最终是否匹配仍以 `rustc -vV` 实测的 LLVM 主版本为准。
 #[derive(Debug, Clone, Copy)]
 pub struct RangeSpec<T> {
     start: T,
@@ -90,7 +93,7 @@ pub struct RangeSpec<T> {
 }
 
 impl<T: Ord> RangeSpec<T> {
-    pub const fn closed(start: T, end: T) -> Self {
+    pub const fn half_open(start: T, end: T) -> Self {
         Self {
             start,
             end: Some(end),
@@ -102,7 +105,7 @@ impl<T: Ord> RangeSpec<T> {
     }
 
     pub fn contains(&self, value: &T) -> bool {
-        value >= &self.start && self.end.as_ref().is_none_or(|end| value <= end)
+        value >= &self.start && self.end.as_ref().is_none_or(|end| value < end)
     }
 }
 
@@ -188,15 +191,21 @@ pub const LLVM_RUST_RULES: &[LlvmToolchainRule] = &[
     LlvmToolchainRule {
         llvm_major: 21,
         preferred: &["1.92.0", "1.92", "nightly-2025-12-01"],
-        version_ranges: &[RangeSpec::closed(V::new(1, 90, 0), V::new(1, 94, 99))],
-        nightly_ranges: &[RangeSpec::closed(D::new(2025, 7, 16), D::new(2026, 2, 10))],
+        version_ranges: &[RangeSpec::half_open(V::new(1, 90, 0), V::new(1, 95, 0))],
+        nightly_ranges: &[RangeSpec::half_open(
+            D::new(2025, 7, 16),
+            D::new(2026, 2, 11),
+        )],
         install_hint: "1.92.0",
     },
     LlvmToolchainRule {
         llvm_major: 22,
         preferred: &["nightly-2026-04-02", "1.98.0", "nightly-2026-06-15"],
-        version_ranges: &[RangeSpec::closed(V::new(1, 95, 0), V::new(1, 99, 99))],
-        nightly_ranges: &[RangeSpec::closed(D::new(2026, 2, 11), D::new(2026, 8, 20))],
+        version_ranges: &[RangeSpec::half_open(V::new(1, 95, 0), V::new(1, 100, 0))],
+        nightly_ranges: &[RangeSpec::half_open(
+            D::new(2026, 2, 11),
+            D::new(2026, 8, 21),
+        )],
         install_hint: "nightly-2026-04-02",
     },
     LlvmToolchainRule {
@@ -567,6 +576,59 @@ fn detect_rust_src(toolchain: &str) -> bool {
         && PathBuf::from(sysroot)
             .join("lib/rustlib/src/rust/library/Cargo.toml")
             .is_file()
+}
+
+/// `(toolchain, target)` → 目标标准库是否已安装。
+static TARGET_STD_CACHE: LazyLock<Mutex<HashMap<(String, String), bool>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// 指定工具链是否已为目标安装标准库（`<target-libdir>` 中存在 `libstd-*.rlib`）。
+///
+/// 结果按 `(toolchain, target)` 进程内缓存：同一测试进程会对多个用例重复探测，
+/// 而每次探测都要启动一次 `rustc`。
+pub fn target_std_installed(toolchain: &str, target: &str) -> bool {
+    let key = (toolchain.to_owned(), target.to_owned());
+    {
+        let cache = TARGET_STD_CACHE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(installed) = cache.get(&key) {
+            return *installed;
+        }
+    }
+    let installed = probe_target_std(toolchain, target);
+    TARGET_STD_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(key, installed);
+    installed
+}
+
+/// `rustc --print target-libdir` 只计算路径而不检查安装状态，必须实际检查目录内容。
+fn probe_target_std(toolchain: &str, target: &str) -> bool {
+    let Ok(output) = Command::new("rustc")
+        .arg(format!("+{toolchain}"))
+        .args(["--print", "target-libdir", "--target", target])
+        .output()
+    else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    let libdir = String::from_utf8_lossy(&output.stdout);
+    let libdir = libdir.trim();
+    if libdir.is_empty() {
+        return false;
+    }
+    let Ok(entries) = std::fs::read_dir(libdir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        name.starts_with("libstd-") && name.ends_with(".rlib")
+    })
 }
 
 #[derive(Default)]

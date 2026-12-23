@@ -15,7 +15,7 @@ Cargo 目标名统一为 `<pass>_<layer>_<scenario>`；场景配置就近内联�
 - harness 的构建、`opt` 与产物进程均带超时保护：`opt` 运行 300 秒，插件构建 / 端到端 Cargo 构建 1800 秒，`cargo clean` 300 秒，demo 运行 120 秒，压测运行 600 秒。超时会强制终止子进程并在错误中包含已捕获 stdout / stderr 的尾部；管道由独立线程持续排空，避免输出写满阻塞子进程。
 - 端到端构建目录为 `target/test-<package>-llvm<LLVM_VERSION_MAJOR>-<suite_tag>`。插件 mtime、`CACHEDIR.TAG` 或 `.config_stamp` 任一变化（含 `profile` / `passes` / `target` / 编码后的 rustflags / Cargo features / `no_default_features` / 配置文件内容的 FNV-1a 哈希；未传内联 TOML 时读取根 `ollvm.toml` 内容参与哈希）会删除并重建整个 target 目录；未变化时仅执行 `cargo clean -p <package> --profile ... --target ...` 清理待测 crate，保留依赖缓存。
 - Cargo 效果 / 压测 / 交叉编译测试必须通过 `Some(toml)` 传入最小内联 TOML（含 `[rust_toolchain] toolchain = "__TEST_TOOLCHAIN__"`，交叉用例另写与构建 target 一致的 `target = "x86_64-pc-windows-gnu"`），不要依赖仓库根 `ollvm.toml`；内联配置需显式保留测试期望的 Pass 行为与规则。
-- 目标三元组默认按宿主平台推导：Linux 按架构映射（如 `x86_64-unknown-linux-gnu`、`aarch64-unknown-linux-gnu`），macOS 按 x86_64 / aarch64 映射，Windows 默认 MSVC（`x86_64-pc-windows-msvc` / `aarch64-pc-windows-msvc`）；可用 `OLLVM_TEST_TARGET` 覆盖，Windows GNU 交叉测试显式传入 `x86_64-pc-windows-gnu`。
+- 目标三元组默认取 `rustc -vV` 的 `host:`（musl 发行版、自定义 rustc 等环境无法用编译期 `cfg!` 穷举），rustc 不可用时才按宿主平台映射回退；可用 `OLLVM_TEST_TARGET` 覆盖，Windows GNU 交叉测试显式传入 `x86_64-pc-windows-gnu`。
 - IR 用例在内联 TOML 中显式声明 `[rust_toolchain].target` 时，`run_opt` 会移除子进程继承的 `OLLVM_TEST_TARGET`，避免 CI / 宿主全局变量覆盖用例目标；未声明目标的 IR 用例以及 Cargo e2e / 交叉构建仍按宿主默认或 harness 注入的 `OLLVM_TEST_TARGET` 执行。
 
 ## 测试分层
@@ -28,7 +28,8 @@ Cargo 目标名统一为 `<pass>_<layer>_<scenario>`；场景配置就近内联�
 | WSL2 交叉运行 | `demo_cargo/` / `stress_cargo` + `test_cargo_cross_windows_wsl2_x86_64-pc-windows-gnu_{e2e,stress}.rs` | 在 WSL2（Linux 宿主）中加载插件并交叉编译 `x86_64-pc-windows-gnu`，产物经 interop 在真实 Windows 上运行；由 `albedollvm_wsl2` cfg 门控 | 改动 Windows 目标行为或 WSL2 CI 时 |
 | 语义压测 | `tests/samples/stress_cargo` + `test_cargo_stress.rs` | 验证**不破坏程序语义**：控制流与 PHI、并发与 TLS、原子操作、FFI 与 C++ 桥接、内联汇编、SIMD、unwind、正则与压缩、本地 HTTP 服务、内嵌字节码 VM/解释器 | 每次改动 Pass 本体或共享 `ir_utils` |
 
-- `demo_cargo` 是各 Pass 独立的最小 Cargo 工程，使用与所选 LLVM 版本匹配的 Rust 工具链（自动探测，可用 `OLLVM_TEST_TOOLCHAIN` 覆盖）+ `-Z build-std` 编译。
+- `demo_cargo` 是各 Pass 独立的最小 Cargo 工程，使用与所选 LLVM 版本匹配的 Rust 工具链（自动探测，可用 `OLLVM_TEST_TOOLCHAIN` 覆盖）编译。
+- `-Z build-std` 仅在目标标准库未安装时启用（按 `(toolchain, target)` 探测 `<target-libdir>` 并进程内缓存），因此宿主目标用例通常无需 `rust-src`；交叉目标缺少标准库时仍会回退到 `-Z build-std`。设置 `OLLVM_TEST_FORCE_BUILD_STD=1` 可强制启用，CI 的 Linux LLVM 21 任务据此保留全量 build-std 覆盖。
 - `stress_cargo` 是独立于所有 Pass 的真实负载工程，使用 `gate` profile：`opt-level = 3` + fat LTO + 单 CGU + `panic = "unwind"`。
 - `stress_cargo` 默认开启 `panic-probes` feature（含依赖 `catch_unwind` 的探测项）；会剥离 panic 机制的 Pass（如 `rust_remove_panic`）压测时需用 `--no-default-features` 关闭。
 
@@ -69,14 +70,14 @@ Cargo 目标名统一为 `<pass>_<layer>_<scenario>`；场景配置就近内联�
 - 插件在 WSL2 的 Linux rustc 中加载，目标为 `x86_64-pc-windows-gnu`；与 Wine 交叉测试不同，产物通过 `OLLVM_TEST_WINDOWS_RUNNER=interop` 交给**真实 Windows** 执行（`cmd.exe` + 文件重定向，规避 WSL interop 的管道 EOF 与路径问题）。
 - 产物先复制到 `OLLVM_TEST_WINDOWS_STAGE_DIR` 指定的 Windows 可见目录；MinGW 运行库（`libstdc++-6.dll` 等）由 harness 通过 `x86_64-w64-mingw32-g++ -print-file-name=` 查询并自动复制到产物目录。
 - e2e 用例以对应 Linux 交叉用例为基线（含 PE 静态断言），stress 用例复用各 Pass 的 `test_cargo_stress.rs` 配置并显式传入 Windows GNU 目标。
-- 该层验证 **Windows 目标产物**的运行期语义，不验证 Windows 宿主的插件加载（原生 Windows 任务仍只运行 `--lib`）。
+- 该层验证 **Windows 目标产物**的运行期语义，不验证 Windows 宿主的插件加载（原生 Windows 任务仍只运行 `--lib`）；原生 Windows 上 `run_opt` / `get_plugin_dylib` 会直接给出错误与指引，而不是尝试加载插件。
 - CI 任务 `WSL2 test windows-2025` 在 `windows-2025` 镜像上导入 Ubuntu 24.04 WSL2 发行版并运行；可在提交信息中使用 `[TEST_PASSES ...]` 缩小到对应 Pass。
 
 ## 工具链自动探测与 LLVM 版本
 
 > 项目支持范围为 LLVM 21 ~ 23。`resolve_declare` / `slice_obfuscation` / `anti_disassembly` / `control_flow_entanglement` / `control_flow_flattening` 的测试会调用 `rs2ir`，其临时工程依赖要求 Rust 1.92+；LLVM 21 ~ 23 都有满足条件的匹配工具链，因此三版均可运行完整测试。`slice_obfuscation` 压测按 `module` 规则混淆样例自身的全部常量数组，避免 `other_pct = 100` 全量抽样在大依赖（如 `gimli`）上触发数分钟的单次 IR 合成。
 
-工具链自动探测优先使用 `OLLVM_TEST_TOOLCHAIN`（会校验 LLVM 主版本）；未设置时通过 `rustup toolchain list` 枚举本机工具链，按 `tests/common/toolchain.rs` 的 LLVM ↔ Rust 规则表排序，再用 `rustc -vV` 实测裁决。匹配 LLVM 但缺少 `rust-src` 时，不触发 `rs2ir` / `-Z build-std` 的纯 IR 测试仍可运行；需要 `rust-src` 的场景（`stub_mem_builtins`、`-Z build-std` 回退与 Cargo 端到端测试）会给出 `rustup component add rust-src` 的安装提示。
+工具链自动探测优先使用 `OLLVM_TEST_TOOLCHAIN`（会校验 LLVM 主版本）；未设置时通过 `rustup toolchain list` 枚举本机工具链，按 `tests/common/toolchain.rs` 的 LLVM ↔ Rust 规则表排序，再用 `rustc -vV` 实测裁决。匹配 LLVM 但缺少 `rust-src` 时，不触发 `rs2ir` / `-Z build-std` 的纯 IR 测试仍可运行；需要 `rust-src` 的场景（`stub_mem_builtins`、目标标准库缺失时的 `-Z build-std` 回退）会给出 `rustup component add rust-src` 的安装提示。
 
 ## 常用命令
 
