@@ -10,8 +10,8 @@
 
 //
 // 场景：`choose` 的原生 switch case 数超过 max_native_switch_cases 整函数跳过；
-// `loopy` 命中 target_func 排除规则跳过；`small`/`eh_func` 因单块/含 invoke 形态跳过；
-// 最终无函数被平坦化且不链接 `_llvm_cff_` helper。
+// `loopy` 命中 target_func 排除规则跳过；`small` 因单块跳过；`eh_func` 作为 EH 岛
+// 正常平坦化并链接 `_llvm_cff_` helper。
 
 #[path = "../../common/mod.rs"]
 mod common;
@@ -62,7 +62,9 @@ fn run() {
         "switch 超限函数不应被平坦化:\n{choose}"
     );
     assert!(
-        !ir.contains("_llvm_cff_"),
-        "无可平坦化函数时不应链接 helper:\n{ir}"
+        ir.contains("_llvm_cff_"),
+        "EH 函数被平坦化时应链接 helper:\n{ir}"
     );
+    let eh = func_region(&ir, "eh_func");
+    assert!(eh.contains("cff.loopEntry"), "EH 函数应被平坦化:\n{eh}");
 }

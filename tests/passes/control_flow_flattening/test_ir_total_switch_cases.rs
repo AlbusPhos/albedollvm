@@ -15,6 +15,17 @@
 #[path = "../../common/mod.rs"]
 mod common;
 
+fn func_region<'a>(ir: &'a str, name: &str) -> &'a str {
+    let marker = format!("@{name}(");
+    let at = ir
+        .find(&marker)
+        .unwrap_or_else(|| panic!("IR 中找不到函数 {name}:\n{ir}"));
+    let start = ir[..at].rfind("\ndefine ").map_or(0, |i| i + 1);
+    let rest = &ir[start..];
+    let end = rest[1..].find("\ndefine ").map_or(rest.len(), |i| i + 1);
+    &rest[..end]
+}
+
 #[test]
 fn run() {
     let toml = r#"
@@ -35,18 +46,12 @@ fn run() {
         logs.contains("switch case 总数"),
         "应输出函数级 case 预算跳过日志:\n{logs}"
     );
-    let choose = ir
-        .split_once("define i32 @choose(")
-        .map(|(_, rest)| rest)
-        .unwrap_or_else(|| panic!("IR 中找不到函数 choose:\n{ir}"));
+    let choose = func_region(&ir, "choose");
     assert!(
         !choose.contains("cff.loopEntry"),
         "case 总量超限的函数不应被平坦化:\n{choose}"
     );
-    let loopy = ir
-        .split_once("define i32 @loopy(")
-        .map(|(_, rest)| rest)
-        .unwrap_or_else(|| panic!("IR 中找不到函数 loopy:\n{ir}"));
+    let loopy = func_region(&ir, "loopy");
     assert!(
         loopy.contains("cff.loopEntry"),
         "无 switch 的函数应照常平坦化:\n{loopy}"
