@@ -23,9 +23,11 @@
 - 新增 [Windows 交叉编译指南](docs/cross-compile-windows.md)：说明从 Linux / macOS / WSL2 交叉编译到 `x86_64-pc-windows-gnu` 的插件构建、配置、运行方式与已知限制，并同步 README、构建、配置、测试与零导入文档中的平台说明。
 - CI 增加 `cargo deny check` 供应链门禁（advisories / bans / licenses / sources）。
 - `cargo xtask ci-test-plan` 在无 `[TEST_PASSES]` 的全量计划路径动态校验 `tests/passes/*` 与 `Cargo.toml` 测试注册的一致性。
+- `cargo xtask symbols fetch` 新增 `--max-skipped-files`，可按数据源调整允许跳过的文件数上限（默认仍为 64，解析失败始终报错）。
 
 ### Changed
 
+- **BREAKING**：`skip_total_*` 一类阈值（`[basic_block_split]`、`[control_flow_entanglement]`、`[control_flow_flattening]`、`[mixed_boolean_arithmetic]`、`[affine_encoding]` 及其 `target_func` 规则覆盖）的 `0` 语义由「跳过所有非空函数」改为「无上限」；需要关闭上限时保留默认值或显式写 `0`，需要跳过全部函数时请改用 `target_func` 排除规则。
 - **BREAKING**：移除 `[mixed_boolean_arithmetic]` 与 `[affine_encoding]` 的 `min_bitwidth`（含 `target_func` 规则覆盖）。两个 Pass 不再提供位宽门控，直接覆盖各自支持的全部位宽：MBA 覆盖所有整数标量与整数向量元素位宽；仿射编码覆盖 `2..=64` 位标量整数。请从配置中删除 `min_bitwidth`，否则 `deny_unknown_fields` 会导致整份配置解析失败并回退内置默认配置。
 - CI 的 Windows runner 升级至 `windows-2025`；原生 Windows 任务保持 `cargo test --lib`（静态链接 LLVM 的插件与宿主 LLVM 双实例，加载型测试不可行）。新增 WSL2 任务：在 WSL2 中加载 Linux 插件并交叉编译 `x86_64-pc-windows-gnu` 产物，再经 interop 在真实 Windows 上运行 e2e / stress 共 20 个 target。
 - 文档明确项目不追求也不保证可复现构建：各 Pass 允许使用运行期随机源进行多态随机化，相同源码、配置与工具链的多次构建可能生成不同 IR 与二进制产物，且当前不提供 `seed` 配置；同时保留「集合遍历顺序不得依赖 `HashMap`/`HashSet` 随机迭代顺序」的实现约定。
@@ -38,6 +40,15 @@
 - 根 `build.rs` 按启用 LLVM 特性选择对应 `LLVM_SYS_*_PREFIX` 并输出 `rerun-if-env-changed`；符号资产构建期校验与 `cargo xtask symbols check` 对齐，并补充 deny 清单检查。
 - `xtask symbols fetch` 统计并报告跳过文件 / 解析失败，解析失败或跳过超阈值时拒绝产出白名单；`write_symbols` 改为原子替换（写盘失败不再丢失旧资产）。
 - **BREAKING**：移除 `xtask symbols import-legacy` 子命令，仅保留 `symbols fetch` 与 `symbols check`。
+- `[rust_toolchain]` 校验按安全边界放宽并统一为 Path 语义：`toolchain` 接受安全字符集 `[A-Za-z0-9._-]`（1~64 字节，首字符不得为 `-` / `+`），允许 `my-toolchain` 等自定义名；`target` 允许架构段内出现 `.`（`thumbv8m.main` / `thumbv8m.base`），仍拒绝整体 `.` / `..` 段与路径分隔符；`target_dir` 改为按 `Path` 语义校验（当前宿主平台的绝对路径、无 NUL / 空段 / `.` / `..` 段），空格、非 ASCII 与 `+` / `@` 等普通字符不再被拒绝。
+- `target_func` 规则引擎：`scope` 新增 `unspecified`（别名 `unknown` / `plain`）；路径段解析不再受 64 段上限截断；首个命中的全 Pass 通配规则遮蔽后续专用规则时输出告警，提示专用配置不会生效。
+- 配置解析失败改为 error 级日志，并输出配置文件路径、首个错误行的行号 / 列号与内容摘要（超长行截断），便于直接定位拼写或类型错误。
+- 数值字段的负值不再静默截断：`u8` / `usize` 负值告警后按 `0` 处理（阈值类字段的 `0` 表示无上限），`Option<u8>` 按 `0` 处理，`Option<usize>` 告警后回退为未设置并继承全局默认。
+- `SymbolTarget::from_triple` 现在把 `*-uefi` 与 `*-cygwin` 也识别为 COFF（PE 目标文件格式），并修正原先的 `cygnus` 笔误；WebAssembly 目标不再借用 ELF / Mach-O / COFF 白名单并集（wasm 没有系统动态库解析）。
+- 测试 harness：`-Z build-std` 仅在目标标准库未安装时启用（按 `(toolchain, target)` 探测 `<target-libdir>` 并进程内缓存），可用 `OLLVM_TEST_FORCE_BUILD_STD=1` 强制；`default_target()` 改用 `rustc -vV` 的 `host:` 三元组（rustc 不可用时回退编译期推导）；原生 Windows 上 `run_opt` / `get_plugin_dylib` 快速失败并给出运行 `--lib`、WSL2 或交叉测试的指引。
+- 工具链规则表的版本区间改为半开区间 `[start, next_start)`，上界由下一个 LLVM 版本的起点推导；CI 的 MSRV 任务改用 LLVM 21 验证（Rust 1.92 自带 LLVM 21），Linux LLVM 21 测试任务强制启用 `-Z build-std` 以保留全量覆盖。
+- WSL2 测试计划新增 `wsl2_scoped` 标志：定向模式下没有 WSL2 目标时直接跳过任务，不再把空参数解释为「运行全部 WSL2 测试」。
+- Mach-O 符号资产不再允许为空：`build.rs` 与 `cargo xtask symbols check` 统一要求至少 5000 条（与 ELF 一致）；同步修正 `deny-exact.txt` / `deny-prefixes.txt` 的分类注释（区分链接单元 / CRT 符号、TLS 符号、伪符号与版本节点）。
 
 ### Fixed
 
