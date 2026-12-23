@@ -8,7 +8,7 @@
 
 // src/passes/rust_remove_panic.rs
 
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::{ptr, slice};
 
@@ -60,13 +60,14 @@ const PANIC_NAMESPACES: &[&str] = &[
 
 /// panic 入口的末尾路径段模式。
 ///
-/// - `panic*` 覆盖 `panic_fmt` / `panic_bounds_check` / `panic_const_*` /
-///   `panic_nounwind*` / `panic_display` / `panic_cannot_unwind` 等；`panicking`
-///   模块下的计数辅助函数（如 `panic_count::increase`）以别的叶子结尾，不会命中；
+/// - `panic` / `panic_*` 覆盖 `panic`、`panic_fmt`、`panic_bounds_check`、
+///   `panic_const_*`、`panic_nounwind*` 等；不匹配 `panicking`
+///   （如 `std::thread::panicking`）。`panic_count::increase` 以别的叶子结尾，不会命中；
 /// - `slice*_fail` 覆盖 `slice_error_fail` 与 `slice_{start,end}_index_len_fail`；
 /// - 其余为 unwinding、分配失败与断言失败等固定入口。
 fn is_panic_leaf(leaf: &str) -> bool {
-    leaf.starts_with("panic")
+    leaf == "panic"
+        || leaf.starts_with("panic_")
         || leaf.starts_with("begin_panic")
         || leaf.starts_with("rust_panic")
         || leaf == "rust_begin_unwind"
@@ -103,10 +104,15 @@ fn strip_opt_suffix(name: &str) -> &str {
 
 /// demangle 后的完整路径（无 hash 尾缀）是否为 panic 入口。
 ///
-/// 按路径段匹配而非正则：命名空间必须精确等于首段，入口判断只看末段，
+/// 按路径段匹配而非正则：有 `::` 时命名空间必须精确等于首段，入口判断只看末段，
 /// 既避免 ReDoS 式回溯，也不会把 `my_crate::unwrap_failed` 误判为标准库入口。
+/// 没有 `::` 的 no_mangle 符号（如 `__rust_alloc_error_handler`）若叶子表命中，
+/// 直接视为入口，不能被命名空间检查丢掉。
 fn is_panic_entry_name(candidate: &str) -> bool {
     let candidate = strip_opt_suffix(candidate);
+    if !candidate.contains("::") {
+        return is_panic_leaf(candidate);
+    }
     let mut segments = candidate.split("::");
     let Some(root) = segments.next() else {
         return false;
@@ -124,6 +130,7 @@ fn is_panic_related(function: FunctionValue<'_>, demangle_buf: &mut String) -> b
         && !name.contains("_failed")
         && !name.contains("rust_oom")
         && !name.contains("error_handler")
+        && !name.contains("alloc_error")
     {
         return false;
     }
@@ -177,12 +184,14 @@ fn adapt_callee_signature<'ctx>(
     }
 }
 
-/// 创建 / 复用专有终止声明（如 `@albedollvm.exit`）。
+/// 创建 / 复用专有终止定义（如 `@albedollvm.exit`）。
 ///
-/// 仅在同名声明类型不兼容时使用：绝不复用错误类型的函数，也不改动其属性；
-/// 专有声明带有本 Pass 的 `noreturn` / `nounwind` / `cold` 属性。
+/// 类型不兼容时不能留下无函数体的 `declare`：专有符号必须是 `internal` 定义，
+/// 函数体为 `call void @llvm.trap()` + `unreachable`。不调用不兼容的原符号，
+/// 也不调用专有符号自己。已有同类型定义则复用，避免重复造体。
 fn dedicated_termination_decl<'ctx>(
     module: &Module<'ctx>,
+    ctx: ContextRef<'ctx>,
     base_name: &str,
     ty: FunctionType<'ctx>,
 ) -> FunctionValue<'ctx> {
@@ -194,10 +203,87 @@ fn dedicated_termination_decl<'ctx>(
             format!("albedollvm.{base_name}.{index}")
         };
         match module.get_function(&name) {
-            Some(existing) if existing.get_type() == ty => return existing,
+            Some(existing)
+                if existing.get_type() == ty && !existing.as_global_value().is_declaration() =>
+            {
+                return existing;
+            }
+            Some(existing) if existing.get_type() == ty => {
+                define_dedicated_trap_body(module, ctx, existing);
+                return existing;
+            }
             Some(_) => index += 1,
-            None => return module.add_function(&name, ty, None),
+            None => {
+                let function = module.add_function(&name, ty, Some(Linkage::Internal));
+                define_dedicated_trap_body(module, ctx, function);
+                return function;
+            }
         }
+    }
+}
+
+/// 把专有符号收成 `internal` 定义，函数体只调用正确类型的 `@llvm.trap`。
+fn define_dedicated_trap_body<'ctx>(
+    module: &Module<'ctx>,
+    ctx: ContextRef<'ctx>,
+    function: FunctionValue<'ctx>,
+) {
+    let global = function.as_global_value();
+    global.set_linkage(Linkage::Internal);
+    global.set_visibility(GlobalVisibility::Default);
+    global.set_dll_storage_class(DLLStorageClass::Default);
+    function.set_dso_local(true);
+
+    let trap = ensure_llvm_trap_decl(module, ctx, function);
+    let entry = ctx.append_basic_block(function, "entry");
+    let builder = ctx.create_builder();
+    builder.position_at_end(entry);
+    builder
+        .build_direct_call(trap, &[], "")
+        .expect("build llvm.trap in dedicated termination stub");
+    builder
+        .build_unreachable()
+        .expect("build unreachable in dedicated termination stub");
+}
+
+/// 取得 `void @llvm.trap()` 声明。缺失或类型不对时新建正确声明，绝不返回专有符号。
+fn ensure_llvm_trap_decl<'ctx>(
+    module: &Module<'ctx>,
+    ctx: ContextRef<'ctx>,
+    dedicated: FunctionValue<'ctx>,
+) -> FunctionValue<'ctx> {
+    let trap_ty = ctx.void_type().fn_type(&[], false);
+    if let Some(existing) = module.get_function("llvm.trap") {
+        if existing.as_value_ref() != dedicated.as_value_ref() && existing.get_type() == trap_ty {
+            return existing;
+        }
+        if existing.as_value_ref() != dedicated.as_value_ref() {
+            // 错误类型的 `@llvm.trap` 占着 intrinsic 名，验证器会拒绝它。
+            // 挪走后才能插入正确类型的声明；不能改调专有符号自己。
+            rename_incompatible_llvm_trap(module, existing);
+        }
+    }
+    let trap = module.add_function("llvm.trap", trap_ty, None);
+    debug_assert!(
+        trap.as_value_ref() != dedicated.as_value_ref(),
+        "llvm.trap declaration must not be the dedicated termination symbol"
+    );
+    trap
+}
+
+fn rename_incompatible_llvm_trap<'ctx>(module: &Module<'ctx>, function: FunctionValue<'ctx>) {
+    let mut index = 0usize;
+    loop {
+        let name = if index == 0 {
+            "albedollvm.incompatible.llvm.trap".to_string()
+        } else {
+            format!("albedollvm.incompatible.llvm.trap.{index}")
+        };
+        if module.get_function(&name).is_none() {
+            function.as_global_value().set_name(&name);
+            return;
+        }
+        index += 1;
     }
 }
 
@@ -237,10 +323,10 @@ impl<'ctx> Terminator<'ctx> {
                     (f, call_ty, arg, false)
                 }
                 None => {
-                    let f = dedicated_termination_decl(module, base_name, expected_ty);
+                    let f = dedicated_termination_decl(module, ctx, base_name, expected_ty);
                     pwarn!(
                         TAG,
-                        "已有 @{} 且类型不兼容，改用专有声明 @{}，不再以错误函数类型调用（UB）。",
+                        "已有 @{} 且类型不兼容，改用专有定义 @{}（函数体为 llvm.trap），不再以错误函数类型调用（UB）。",
                         base_name,
                         f.get_name().to_string_lossy()
                     );
@@ -392,22 +478,56 @@ fn is_direct_call_to(instruction: InstructionValue<'_>, target: FunctionValue<'_
     ) && unsafe { LLVMGetCalledValue(instruction.as_value_ref()) == target.as_value_ref() }
 }
 
-/// 收集以 `target` 为被调者的全部直接调用点。
+/// 按基本块指令顺序收集以 `target` 为被调者的直接调用点。
 ///
-/// 先快照再改写：改写会删除指令并重排 Use 链表，不能边遍历边修改。
+/// Use 链表通常后插入在前。按该顺序再简单 `.rev()` 会先改写块内靠前的 call；
+/// `change_to_unreachable` 随即删除同块后续指令，使后面的快照项悬空。
+/// 这里只用 Use 链发现所在基本块，再按指令顺序收集。
 fn collect_direct_call_sites(target: FunctionValue<'_>) -> Vec<InstructionValue<'_>> {
-    let mut sites = Vec::new();
+    let mut blocks = Vec::new();
+    let mut seen = BTreeSet::new();
     let mut use_ = target.get_first_use();
     while let Some(value_use) = use_ {
         let next_use = value_use.get_next_use();
         if let Some(instruction) = value_use.get_user().as_instruction_value()
             && is_direct_call_to(instruction, target)
+            && let Some(parent) = instruction.get_parent()
         {
-            sites.push(instruction);
+            let key = parent.as_mut_ptr() as usize;
+            if seen.insert(key) {
+                blocks.push(parent);
+            }
         }
         use_ = next_use;
     }
+
+    let mut sites = Vec::new();
+    for block in blocks {
+        for instruction in block.get_instructions() {
+            if is_direct_call_to(instruction, target) {
+                sites.push(instruction);
+            }
+        }
+    }
     sites
+}
+
+/// 同块后续是否还有调用类指令。
+///
+/// 有则不能 `change_to_unreachable`：它会删除后续指令，把已经改写的终止调用
+/// 或尚未改写的另一处调用一起删掉，最终同块只剩一处终止调用。
+fn has_subsequent_call(instruction: InstructionValue<'_>) -> bool {
+    let mut next = instruction.get_next_instruction();
+    while let Some(inst) = next {
+        if matches!(
+            inst.get_opcode(),
+            InstructionOpcode::Call | InstructionOpcode::Invoke | InstructionOpcode::CallBr
+        ) {
+            return true;
+        }
+        next = inst.get_next_instruction();
+    }
+    false
 }
 
 fn gut_function<'ctx>(
@@ -620,8 +740,9 @@ impl ModulePass for RustRemovePanicPass {
             gutted_funcs += 1;
         }
 
-        // 2. 快照全部直接调用点后按块逆序改写：`change_to_unreachable` 会删除同块后续
-        //    指令，逆序处理保证尚未改写的快照项仍然存活。
+        // 2. 按基本块指令顺序快照后从后往前改写。靠后的 call 先改，避免
+        //    `change_to_unreachable` 删掉尚未处理的同块后续调用。改写前再确认
+        //    parent：没有 parent 的快照项已经脱离基本块，必须跳过。
         let mut replaced_calls = 0usize;
         for &(function, action) in &targets {
             let sites = collect_direct_call_sites(function);
@@ -629,36 +750,33 @@ impl ModulePass for RustRemovePanicPass {
                 continue;
             }
             let terminator = Terminator::new(m, ctx, action);
-            let mut by_block: BTreeMap<usize, Vec<InstructionValue<'_>>> = BTreeMap::new();
-            for site in sites {
-                let Some(parent) = site.get_parent() else {
+            for instruction in sites.into_iter().rev() {
+                let Some(parent) = instruction.get_parent() else {
                     continue;
                 };
-                by_block
-                    .entry(parent.as_mut_ptr() as usize)
-                    .or_default()
-                    .push(site);
-            }
-            for (_, block_sites) in by_block {
-                for instruction in block_sites.into_iter().rev() {
-                    if let Some(parent_fn) = instruction.get_parent().and_then(|bb| bb.get_parent())
-                        && function_has_enum_attribute(parent_fn, "naked")
-                    {
-                        pdebug!(
-                            tag,
-                            module,
-                            "跳过 naked 函数 {} 中的 panic 调用点。",
-                            parent_fn.get_name().to_string_lossy()
-                        );
-                        continue;
-                    }
-                    terminator.build_terminate_call_before(instruction);
-                    // SAFETY: instruction 是本次快照中仍存活的 Call/Invoke/CallBr 指令。
+                if let Some(parent_fn) = parent.get_parent()
+                    && function_has_enum_attribute(parent_fn, "naked")
+                {
+                    pdebug!(
+                        tag,
+                        module,
+                        "跳过 naked 函数 {} 中的 panic 调用点。",
+                        parent_fn.get_name().to_string_lossy()
+                    );
+                    continue;
+                }
+                terminator.build_terminate_call_before(instruction);
+                if has_subsequent_call(instruction) && !instruction.is_terminator() {
+                    // 已确认 instruction 仍有 parent，且不是终结符。
+                    // 只删除本条 call，保留同块后续已改写的终止调用。
+                    instruction.erase_from_basic_block();
+                } else {
+                    // SAFETY: instruction 是本次快照中仍有 parent 的 Call/Invoke/CallBr。
                     unsafe {
                         instruction.change_to_unreachable();
                     }
-                    replaced_calls += 1;
                 }
+                replaced_calls += 1;
             }
         }
 
@@ -711,7 +829,10 @@ mod tests {
             "core::slice::index::slice_start_index_len_fail",
             "alloc::alloc::rust_oom",
             "alloc::alloc::handle_alloc_error",
+            "core::panicking::panic",
             "core::panicking::panic_fmt.llvm.12345",
+            "__rust_alloc_error_handler",
+            "__rust_alloc_error_handler.llvm.123",
         ] {
             assert!(is_panic_entry_name(name), "应识别为 panic 入口: {name}");
         }
@@ -723,6 +844,8 @@ mod tests {
             "std::panicking::panic_count::is_zero_slow_path",
             "std::panic::catch_unwind",
             "std::panic::set_hook",
+            "std::thread::panicking",
+            "panicking",
             "core::mem::drop",
         ] {
             assert!(!is_panic_entry_name(name), "不应识别为 panic 入口: {name}");
