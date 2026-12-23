@@ -9,7 +9,8 @@
 // src/passes/control_flow_flattening.rs
 
 //! PRNG 控制流平坦化：把函数切分为状态机分发器，switch 条件由函数外
-//! `lib-unknown-rand` helper 推进栈上 PRNG 状态生成。
+//! `lib-unknown-rand` helper 推进栈上 PRNG 状态生成。EH 结构（invoke、pad、
+//! WinEH funclet 区域）作为“岛”保留终结符、不参与分发，普通区域照常平坦化。
 
 use std::collections::BTreeSet;
 
@@ -30,15 +31,16 @@ use llvm_pass::llvm_sys::core::LLVMIsABranchInst;
 use llvm_pass::llvm_sys::core::{
     LLVMAddIncoming, LLVMAliasGetAliasee, LLVMBuildPhi, LLVMCountIncoming,
     LLVMCountStructElementTypes, LLVMDeleteBasicBlock, LLVMDisposeMessage,
-    LLVMGetBlockAddressFunction, LLVMGetCalledValue, LLVMGetElementType, LLVMGetFirstUse,
-    LLVMGetIncomingBlock, LLVMGetIncomingValue, LLVMGetInstructionOpcode, LLVMGetInstructionParent,
-    LLVMGetNextInstruction, LLVMGetNextUse, LLVMGetNumOperands, LLVMGetOperand, LLVMGetPoison,
-    LLVMGetTailCallKind, LLVMGetTypeKind, LLVMGetUser, LLVMGetValueKind, LLVMIsAConstant,
-    LLVMIsAFunction, LLVMIsAGlobalAlias, LLVMIsAInstruction, LLVMIsASwitchInst, LLVMIsOpaqueStruct,
-    LLVMPrintValueToString, LLVMReplaceAllUsesWith, LLVMSetAlignment, LLVMSetVolatile,
-    LLVMStructGetTypeAtIndex, LLVMTypeOf,
+    LLVMGetBasicBlockTerminator, LLVMGetBlockAddressFunction, LLVMGetCalledValue,
+    LLVMGetElementType, LLVMGetFirstUse, LLVMGetIncomingBlock, LLVMGetIncomingValue,
+    LLVMGetInstructionOpcode, LLVMGetInstructionParent, LLVMGetNextInstruction, LLVMGetNextUse,
+    LLVMGetNumOperands, LLVMGetOperand, LLVMGetPoison, LLVMGetSuccessor, LLVMGetTailCallKind,
+    LLVMGetTypeKind, LLVMGetUser, LLVMGetValueKind, LLVMIsAConstant, LLVMIsAFunction,
+    LLVMIsAGlobalAlias, LLVMIsAInstruction, LLVMIsASwitchInst, LLVMIsOpaqueStruct,
+    LLVMPrintValueToString, LLVMReplaceAllUsesWith, LLVMSetAlignment, LLVMSetOperand,
+    LLVMSetSuccessor, LLVMSetVolatile, LLVMStructGetTypeAtIndex, LLVMTypeOf,
 };
-use llvm_pass::llvm_sys::prelude::{LLVMTypeRef, LLVMValueRef};
+use llvm_pass::llvm_sys::prelude::{LLVMBasicBlockRef, LLVMTypeRef, LLVMValueRef};
 use llvm_pass::llvm_sys::{LLVMOpcode, LLVMTailCallKind, LLVMTypeKind, LLVMValueKind};
 use llvm_pass::{BasicBlockExt, InstructionExt, ModulePass, ModuleRef, PreservedAnalyses};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -46,7 +48,9 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::utils::conf::CONFIG;
 use crate::utils::conf::control_flow_flattening::{CffDispatch, ControlFlowFlatteningConfig};
 use crate::utils::conf::target_func::{FuncSymbol, PassRule, TargetDecision};
-use crate::utils::ir_utils::{CffRngFamily, LinkOptions, cff_helper_ir, link_ir_to_module};
+use crate::utils::ir_utils::{
+    CffRngFamily, FuncletCache, LinkOptions, cff_helper_ir, link_ir_to_module,
+};
 use crate::*;
 
 pub const PASS_NAME: &str = "ControlFlowFlattening";
@@ -169,6 +173,12 @@ fn fix_stack(func: FunctionValue<'_>, max_iters: usize) -> bool {
                 if opcode == LLVMOpcode::LLVMPHI {
                     phis.push(inst);
                 } else if !(opcode == LLVMOpcode::LLVMAlloca && bb == entry)
+                    // invoke 结果由正常边 trampoline 自行落槽；DemoteRegToStack 对终结符
+                    // 结果不收敛（store 落在后继块，永远“跨块使用”）。
+                    && opcode != LLVMOpcode::LLVMInvoke
+                    // token 结果无法 alloca/load/store；其使用者（catchpad/catchret 等）
+                    // 都在 funclet 岛内，支配关系由岛保持。
+                    && !instruction_result_is_token(inst)
                     && (value_escapes(inst, bb) || inst.is_used_outside_of_block(bb))
                 {
                     regs.push(inst);
@@ -666,6 +676,102 @@ fn alloca_is_inalloca(inst: InstructionValue<'_>) -> bool {
     text.contains("inalloca")
 }
 
+/// 被任一 pad 块支配的块集合（Itanium 的 cleanup 区域 / WinEH funclet 已有独立映射）。
+///
+/// 依赖原 CFG 的支配关系；块数过大时保守返回空集，避免 O(n^2) 集合运算失控。
+fn pad_dominated_blocks(func: FunctionValue<'_>, only_landingpad: bool) -> FxHashSet<usize> {
+    const MAX_BLOCKS: usize = 512;
+    let blocks = func.get_basic_blocks();
+    let mut out: FxHashSet<usize> = FxHashSet::default();
+    let Some(entry) = blocks.first().copied() else {
+        return out;
+    };
+    if blocks.len() > MAX_BLOCKS {
+        return out;
+    }
+    let keys: Vec<usize> = blocks.iter().map(|bb| bb.as_mut_ptr() as usize).collect();
+    let all: FxHashSet<usize> = keys.iter().copied().collect();
+    let mut succ: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
+    for &bb in &blocks {
+        let mut next = Vec::new();
+        if let Some(term) = bb.get_terminator() {
+            for idx in 0..term.num_successors() {
+                if let Some(succ_bb) = term.get_successor(idx) {
+                    next.push(succ_bb.as_mut_ptr() as usize);
+                }
+            }
+        }
+        succ.insert(bb.as_mut_ptr() as usize, next);
+    }
+    let entry_key = entry.as_mut_ptr() as usize;
+    let mut dom: FxHashMap<usize, FxHashSet<usize>> = keys
+        .iter()
+        .map(|&k| {
+            (
+                k,
+                if k == entry_key {
+                    FxHashSet::from_iter([k])
+                } else {
+                    all.clone()
+                },
+            )
+        })
+        .collect();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &key in &keys {
+            if key == entry_key {
+                continue;
+            }
+            let preds: Vec<usize> = keys
+                .iter()
+                .copied()
+                .filter(|p| succ.get(p).is_some_and(|s| s.contains(&key)))
+                .collect();
+            let mut new_set: FxHashSet<usize> = if preds.is_empty() {
+                FxHashSet::default()
+            } else {
+                let mut iter = preds.iter();
+                let first = *iter.next().expect("preds 非空");
+                let mut set = dom.get(&first).cloned().unwrap_or_default();
+                for pred in iter {
+                    if let Some(other) = dom.get(pred) {
+                        set.retain(|v| other.contains(v));
+                    }
+                }
+                set
+            };
+            new_set.insert(key);
+            if dom.get(&key) != Some(&new_set) {
+                dom.insert(key, new_set);
+                changed = true;
+            }
+        }
+    }
+    for &pad in &blocks {
+        if !is_eh_pad_block(pad) {
+            continue;
+        }
+        if only_landingpad
+            && !pad.get_instructions().any(|inst| {
+                (unsafe { LLVMGetInstructionOpcode(inst.as_value_ref()) })
+                    == LLVMOpcode::LLVMLandingPad
+            })
+        {
+            continue;
+        }
+        let pad_key = pad.as_mut_ptr() as usize;
+        // 被 pad 支配：pad 出现在该块的支配集合中（dom[pad] 只是 pad 的祖先）。
+        for (&block, dom_set) in &dom {
+            if dom_set.contains(&pad_key) {
+                out.insert(block);
+            }
+        }
+    }
+    out
+}
+
 /// 入口块切分点：保证全部 alloca（含动态大小与 inalloca）留在入口块。
 fn entry_split_point(entry: BasicBlock<'_>) -> Option<InstructionValue<'_>> {
     let mut seen_alloca = false;
@@ -752,6 +858,33 @@ fn should_skip_shape(
             return (true, false);
         }
     }
+    // EH cleanup 区域必须闭环：一旦从 pad 支配的区域回到普通控制流，栈槽的
+    // 动态支配关系就不再可靠（实测会破坏 thread_rng 的 Rc 引用计数）。
+    let cleanup_blocks = pad_dominated_blocks(func, true);
+    if !cleanup_blocks.is_empty() {
+        for bb in func.get_basic_blocks() {
+            if !cleanup_blocks.contains(&(bb.as_mut_ptr() as usize)) {
+                continue;
+            }
+            if let Some(term) = bb.get_terminator() {
+                for idx in 0..term.num_successors() {
+                    if let Some(succ) = term.get_successor(idx)
+                        && !cleanup_blocks.contains(&(succ.as_mut_ptr() as usize))
+                    {
+                        pdebug!(
+                            tag,
+                            module,
+                            "函数 {} 跳过: EH cleanup 区域未闭环（{} -> {}）",
+                            name,
+                            bb.get_name().to_string_lossy(),
+                            succ.get_name().to_string_lossy()
+                        );
+                        return (true, false);
+                    }
+                }
+            }
+        }
+    }
     let block_count = func.count_basic_blocks() as usize;
     if block_count < 2 {
         pdebug!(
@@ -803,25 +936,10 @@ fn should_skip_shape(
                     }
                 }
             }
-            if inst.is_token_type()
-                || matches!(
-                    opcode,
-                    LLVMOpcode::LLVMCatchPad
-                        | LLVMOpcode::LLVMCleanupPad
-                        | LLVMOpcode::LLVMLandingPad
-                )
-            {
-                pdebug!(
-                    tag,
-                    module,
-                    "函数 {} 跳过: 含 token/EH pad 类型指令, 暂不支持异常路径",
-                    name
-                );
-                return (true, false);
-            }
-            let demotable = opcode == LLVMOpcode::LLVMPHI
-                || value_escapes(inst, bb)
-                || inst.is_used_outside_of_block(bb);
+            let demotable = !instruction_result_is_token(inst)
+                && (opcode == LLVMOpcode::LLVMPHI
+                    || value_escapes(inst, bb)
+                    || inst.is_used_outside_of_block(bb));
             if demotable && !instruction_result_type_supports_stack_slot(inst) {
                 pdebug!(
                     tag,
@@ -858,16 +976,7 @@ fn should_skip_shape(
                     return (true, false);
                 }
             }
-            if matches!(
-                opcode,
-                LLVMOpcode::LLVMInvoke
-                    | LLVMOpcode::LLVMCatchSwitch
-                    | LLVMOpcode::LLVMCleanupRet
-                    | LLVMOpcode::LLVMCatchRet
-                    | LLVMOpcode::LLVMIndirectBr
-                    | LLVMOpcode::LLVMCallBr
-                    | LLVMOpcode::LLVMResume
-            ) {
+            if matches!(opcode, LLVMOpcode::LLVMIndirectBr | LLVMOpcode::LLVMCallBr) {
                 pdebug!(
                     tag,
                     module,
@@ -943,14 +1052,26 @@ fn should_skip_shape(
                 return (true, false);
             }
         } else if term.num_successors() > 0 {
-            pdebug!(
-                tag,
-                module,
-                "函数 {} 跳过: 基本块 {} 含未知带后继终结指令",
-                name,
-                bb.get_name().to_string_lossy()
-            );
-            return (true, false);
+            let opcode = unsafe { LLVMGetInstructionOpcode(term.as_value_ref()) };
+            let valid_invoke = opcode == LLVMOpcode::LLVMInvoke
+                && term.num_successors() == 2
+                && (0..2).all(|idx| term.get_successor(idx).is_some());
+            // EH 终结符所在块是岛，其结构由 LLVM verifier 校验，这里只要求后继可读。
+            let valid_eh = matches!(
+                opcode,
+                LLVMOpcode::LLVMCatchSwitch | LLVMOpcode::LLVMCatchRet | LLVMOpcode::LLVMCleanupRet
+            ) && (0..term.num_successors())
+                .all(|idx| term.get_successor(idx).is_some());
+            if !valid_invoke && !valid_eh {
+                pdebug!(
+                    tag,
+                    module,
+                    "函数 {} 跳过: 基本块 {} 含未知带后继终结指令",
+                    name,
+                    bb.get_name().to_string_lossy()
+                );
+                return (true, false);
+            }
         }
     }
 
@@ -1086,6 +1207,267 @@ fn extract_condition(term: InstructionValue) -> Option<IntValue> {
     }
 }
 
+/// 指令结果是否为 token 类型（WinEH pad/catchswitch）。
+fn instruction_result_is_token(inst: InstructionValue<'_>) -> bool {
+    // SAFETY: inst 是存活指令，读取结果类型只读。
+    let ty = unsafe { LLVMTypeOf(inst.as_value_ref()) };
+    !ty.is_null() && unsafe { LLVMGetTypeKind(ty) } == LLVMTypeKind::LLVMTokenTypeKind
+}
+
+/// EH pad 指令：landingpad / catchpad / cleanuppad / catchswitch。
+fn is_eh_pad_opcode(opcode: LLVMOpcode) -> bool {
+    matches!(
+        opcode,
+        LLVMOpcode::LLVMLandingPad
+            | LLVMOpcode::LLVMCatchPad
+            | LLVMOpcode::LLVMCleanupPad
+            | LLVMOpcode::LLVMCatchSwitch
+    )
+}
+
+/// 块首条非 PHI 指令是否为 EH pad。
+fn is_eh_pad_block(bb: BasicBlock<'_>) -> bool {
+    bb.get_instructions()
+        .find(|inst| {
+            (unsafe { LLVMGetInstructionOpcode(inst.as_value_ref()) }) != LLVMOpcode::LLVMPHI
+        })
+        .is_some_and(|inst| {
+            is_eh_pad_opcode(unsafe { LLVMGetInstructionOpcode(inst.as_value_ref()) })
+        })
+}
+
+/// `DemotePHIToStack` 会把 PHI 的 store 插在 pad 指令之前；挪到 pad 之后，
+/// 保持 pad 是块首条非 PHI 指令。
+fn normalize_pad_block_order(func: FunctionValue<'_>) {
+    for bb in func.get_basic_blocks() {
+        let mut pre_pad = Vec::new();
+        let mut pad: Option<InstructionValue<'_>> = None;
+        for inst in bb.get_instructions() {
+            let opcode = unsafe { LLVMGetInstructionOpcode(inst.as_value_ref()) };
+            if opcode == LLVMOpcode::LLVMPHI {
+                continue;
+            }
+            if pad.is_some() {
+                break;
+            }
+            if is_eh_pad_opcode(opcode) {
+                pad = Some(inst);
+            } else {
+                pre_pad.push(inst);
+            }
+        }
+        let Some(pad) = pad else {
+            continue;
+        };
+        let anchor_raw = unsafe { LLVMGetNextInstruction(pad.as_value_ref()) };
+        if anchor_raw.is_null() {
+            continue;
+        }
+        let anchor = unsafe { InstructionValue::new(anchor_raw) };
+        for inst in pre_pad {
+            inst.move_before(anchor);
+        }
+    }
+}
+
+/// 含 pad 指令的块必须仍以 pad 作为首条非 PHI 指令。
+fn pad_blocks_well_formed(func: FunctionValue<'_>) -> bool {
+    func.get_basic_blocks().into_iter().all(|bb| {
+        let mut insts = bb.get_instructions();
+        let has_pad = bb
+            .get_instructions()
+            .any(|inst| is_eh_pad_opcode(unsafe { LLVMGetInstructionOpcode(inst.as_value_ref()) }));
+        if !has_pad {
+            return true;
+        }
+        insts
+            .find(|inst| {
+                (unsafe { LLVMGetInstructionOpcode(inst.as_value_ref()) }) != LLVMOpcode::LLVMPHI
+            })
+            .is_some_and(|inst| {
+                is_eh_pad_opcode(unsafe { LLVMGetInstructionOpcode(inst.as_value_ref()) })
+            })
+    })
+}
+
+/// invoke 正常边桥接：把 invoke 结果落到入口栈槽，桥接块保持为“岛”。
+///
+/// `DemoteRegToStack` 对终结符结果不收敛（store 落在后继块，永远“跨块使用”），
+/// 因此 invoke 结果不经 `fix_stack` 降级；这里显式落槽，并把正常后继 PHI 中来自
+/// invoke 块的入边改从桥接块取值，维持支配关系。返回桥接块指针集合。
+fn materialize_invoke_results<'ctx>(
+    ctx: ContextRef<'ctx>,
+    func: FunctionValue<'ctx>,
+    entry: BasicBlock<'ctx>,
+) -> Option<FxHashSet<usize>> {
+    let builder = ctx.create_builder();
+    let mut bridges: FxHashSet<usize> = FxHashSet::default();
+    let invokes: Vec<InstructionValue<'ctx>> = func
+        .get_basic_blocks()
+        .into_iter()
+        .flat_map(|bb| bb.get_instructions())
+        .filter(|inst| {
+            (unsafe { LLVMGetInstructionOpcode(inst.as_value_ref()) }) == LLVMOpcode::LLVMInvoke
+                && (unsafe { LLVMGetTypeKind(LLVMTypeOf(inst.as_value_ref())) })
+                    != LLVMTypeKind::LLVMVoidTypeKind
+                && !(unsafe { LLVMGetFirstUse(inst.as_value_ref()) }).is_null()
+        })
+        .collect();
+    for inv in invokes {
+        let raw = inv.as_value_ref();
+        // SAFETY: invoke 的结果类型非 void，raw 是存活值。
+        let result = unsafe { BasicValueEnum::new(raw) };
+        let result_ty = result.get_type();
+        let invoke_bb = unsafe { LLVMGetInstructionParent(raw) };
+        let normal_raw = unsafe { LLVMGetSuccessor(raw, 0) };
+        if normal_raw.is_null() {
+            return None;
+        }
+        // SAFETY: normal_raw 是 invoke 的正常后继块。
+        let normal = unsafe { BasicBlock::new(normal_raw)? };
+
+        position_at_first_insertion(&builder, entry);
+        let slot = builder.build_alloca(result_ty, "cff.invoke.slot").ok()?;
+
+        let bridge = ctx.append_basic_block(func, "cff.invoke.bridge");
+        // SAFETY: raw 是存活 invoke；索引 0 为正常后继。
+        unsafe { LLVMSetSuccessor(raw, 0, bridge.as_mut_ptr()) };
+        builder.position_at_end(bridge);
+        let _ = builder.build_unconditional_branch(normal);
+        bridges.insert(bridge.as_mut_ptr() as usize);
+
+        let br = bridge.get_terminator()?;
+        builder.position_before(&br);
+        let store = builder.build_store(slot, result).ok()?;
+        let store_raw = store.as_value_ref();
+
+        // 正常后继 PHI：入边块从 invoke 块改为桥接块；值为 invoke 结果时改读槽。
+        // LLVM 23 下不能直接 LLVMSetOperand 改 PHI 的块操作数，统一重建 PHI。
+        let mut phis: Vec<InstructionValue<'ctx>> = normal
+            .get_instructions()
+            .take_while(|inst| {
+                (unsafe { LLVMGetInstructionOpcode(inst.as_value_ref()) }) == LLVMOpcode::LLVMPHI
+            })
+            .collect();
+        for phi in phis.drain(..) {
+            let phi_raw = phi.as_value_ref();
+            let count = unsafe { LLVMCountIncoming(phi_raw) };
+            let mut values: Vec<LLVMValueRef> = Vec::with_capacity(count as usize);
+            let mut blocks: Vec<LLVMBasicBlockRef> = Vec::with_capacity(count as usize);
+            let mut changed = false;
+            for idx in 0..count {
+                let mut value = unsafe { LLVMGetIncomingValue(phi_raw, idx) };
+                let mut block = unsafe { LLVMGetIncomingBlock(phi_raw, idx) };
+                if block == invoke_bb {
+                    block = bridge.as_mut_ptr();
+                    changed = true;
+                    if value == raw {
+                        builder.position_before(&br);
+                        value = builder
+                            .build_load(result_ty, slot, "cff.invoke.reload")
+                            .ok()?
+                            .as_value_ref();
+                    }
+                }
+                values.push(value);
+                blocks.push(block);
+            }
+            if !changed {
+                continue;
+            }
+            // SAFETY: phi 是存活 PHI；新 PHI 使用同一类型与完整入边列表。
+            unsafe {
+                let ty = LLVMTypeOf(phi_raw);
+                builder.position_before(&phi);
+                let new_raw = LLVMBuildPhi(builder.as_mut_ptr(), ty, c"".as_ptr());
+                LLVMAddIncoming(
+                    new_raw,
+                    values.as_mut_ptr(),
+                    blocks.as_mut_ptr(),
+                    values.len() as u32,
+                );
+                LLVMReplaceAllUsesWith(phi_raw, new_raw);
+            }
+            phi.erase_from_basic_block();
+        }
+
+        // 其余使用点：PHI 入边在前驱终结符前取槽值，其它用户在使用点之前取。
+        let mut phi_uses: Vec<(LLVMValueRef, u32)> = Vec::new();
+        let mut pending: Vec<(LLVMValueRef, u32)> = Vec::new();
+        let mut use_ref = unsafe { LLVMGetFirstUse(raw) };
+        while !use_ref.is_null() {
+            let user = unsafe { LLVMGetUser(use_ref) };
+            use_ref = unsafe { LLVMGetNextUse(use_ref) };
+            if user.is_null() || user == store_raw {
+                continue;
+            }
+            if unsafe { LLVMIsAInstruction(user) }.is_null() {
+                continue;
+            }
+            let opcode = unsafe { LLVMGetInstructionOpcode(user) };
+            let count = unsafe { LLVMGetNumOperands(user) };
+            for idx in 0..count {
+                if unsafe { LLVMGetOperand(user, idx as u32) } != raw {
+                    continue;
+                }
+                if opcode == LLVMOpcode::LLVMPHI {
+                    phi_uses.push((user, idx as u32));
+                } else if is_eh_pad_opcode(opcode) {
+                    // pad 之前不能插入 load；合法输入的 pad 操作数不会使用 invoke 结果。
+                    continue;
+                } else {
+                    pending.push((user, idx as u32));
+                }
+            }
+        }
+        // PHI 入边：load 放在前驱末尾，保证支配该边的使用；同一前驱复用。
+        let mut pred_loads: FxHashMap<usize, LLVMValueRef> = FxHashMap::default();
+        for (phi, idx) in phi_uses {
+            let pred = unsafe { LLVMGetIncomingBlock(phi, idx / 2) };
+            if pred.is_null() {
+                continue;
+            }
+            let term = unsafe { LLVMGetBasicBlockTerminator(pred) };
+            if term.is_null()
+                || unsafe { LLVMGetInstructionOpcode(term) } == LLVMOpcode::LLVMCatchSwitch
+            {
+                continue;
+            }
+            let load = match pred_loads.get(&(pred as usize)).copied() {
+                Some(load) => load,
+                None => {
+                    let term_inst = unsafe { InstructionValue::new(term) };
+                    builder.position_before(&term_inst);
+                    let load = builder
+                        .build_load(result_ty, slot, "cff.invoke.reload")
+                        .ok()?;
+                    pred_loads.insert(pred as usize, load.as_value_ref());
+                    load.as_value_ref()
+                }
+            };
+            unsafe { LLVMSetOperand(phi, idx, load) };
+        }
+        // 非 PHI 用户：逐用户插入一次 load 并替换全部同名操作数。
+        let mut loads: FxHashMap<usize, LLVMValueRef> = FxHashMap::default();
+        for (user, idx) in pending {
+            let load = match loads.get(&(user as usize)).copied() {
+                Some(load) => load,
+                None => {
+                    let user_inst = unsafe { InstructionValue::new(user) };
+                    builder.position_before(&user_inst);
+                    let load = builder
+                        .build_load(result_ty, slot, "cff.invoke.reload")
+                        .ok()?;
+                    loads.insert(user as usize, load.as_value_ref());
+                    load.as_value_ref()
+                }
+            };
+            unsafe { LLVMSetOperand(user, idx, load) };
+        }
+    }
+    Some(bridges)
+}
+
 fn flatten_function<'ctx>(
     tag: &str,
     module: &ModuleRef<'_>,
@@ -1115,6 +1497,15 @@ fn flatten_function<'ctx>(
     }
 
     hoist_static_allocas(func);
+    let Some(invoke_bridges) = materialize_invoke_results(ctx, func, entry) else {
+        pdebug!(
+            tag,
+            module,
+            "函数 {} 跳过: invoke 结果无法安全桥接",
+            func_name
+        );
+        return (true, false);
+    };
     // 跨块使用的 PHI 结果经 DemotePHIToStack 后会产生新 reload，需要第二轮降级；
     // 配置已归一为 >= 2，这里兜底防止未经 `finalize()` 的配置或直接构造的规则覆盖低于有效下限。
     let max_fix_stack_iters = cfg.max_fix_stack_iters.max(2);
@@ -1129,6 +1520,16 @@ fn flatten_function<'ctx>(
         return (true, false);
     }
     hoist_static_allocas(func);
+    normalize_pad_block_order(func);
+    if !pad_blocks_well_formed(func) {
+        pdebug!(
+            tag,
+            module,
+            "函数 {} 跳过: fixStack 后在 pad 指令前插入了指令",
+            func_name
+        );
+        return (true, false);
+    }
     if !special_calls_keep_ret_adjacency(func) {
         pdebug!(
             tag,
@@ -1159,6 +1560,38 @@ fn flatten_function<'ctx>(
         return (true, false);
     }
 
+    // EH 岛：pad 块、invoke 块与 invoke 正常边桥接块。岛永不作为 switch case，
+    // 其终结符也永不改写；进入岛只能经由专用 trampoline（pad 除外，verifier 要求
+    // landingpad 块只能由 invoke 的 unwind 边跳入）。
+    let mut islands: FxHashSet<usize> = orig_bb
+        .iter()
+        .filter(|bb| is_eh_pad_block(**bb))
+        .map(|bb| bb.as_mut_ptr() as usize)
+        .collect();
+    for &bb in &orig_bb {
+        if bb.get_terminator().is_some_and(|term| {
+            (unsafe { LLVMGetInstructionOpcode(term.as_value_ref()) }) == LLVMOpcode::LLVMInvoke
+        }) {
+            islands.insert(bb.as_mut_ptr() as usize);
+        }
+    }
+    islands.extend(invoke_bridges.iter().copied());
+
+    // WinEH funclet 区域（被 pad 支配、直到 catchret/cleanupret 为止）同样是岛：
+    // 其内部分支必须留在 funclet 内，终结符不可改写。
+    let mut funclet_cache = FuncletCache::default();
+    let mut funclet_blocks: FxHashSet<usize> = FxHashSet::default();
+    for bb in func.get_basic_blocks() {
+        // SAFETY: bb 属于当前函数，funclet 映射按函数缓存。
+        if unsafe { funclet_cache.contains_block(func.as_value_ref(), bb.as_mut_ptr()) } {
+            funclet_blocks.insert(bb.as_mut_ptr() as usize);
+        }
+    }
+    islands.extend(funclet_blocks.iter().copied());
+    // Itanium cleanup 区域（被 landingpad 支配的块）同样保持原 CFG 与终结符。
+    let cleanup_blocks = pad_dominated_blocks(func, false);
+    islands.extend(cleanup_blocks.iter().copied());
+
     // Fisher-Yates 打乱原基本块顺序，供状态机布局与 case 值分配使用。
     for i in (1..orig_bb.len()).rev() {
         let j = random_range(0..=i);
@@ -1170,18 +1603,82 @@ fn flatten_function<'ctx>(
     // 原块顺序仍由 orig_bb 保留供布局与 switch case 构造使用。
     let mut case_lookup: FxHashMap<usize, IntValue<'ctx>> = FxHashMap::default();
     for &bb in &orig_bb {
+        if islands.contains(&(bb.as_mut_ptr() as usize)) {
+            continue;
+        }
         let value = next_case_value(i32_ty, &mut used_cases);
         case_lookup.insert(bb.as_mut_ptr() as usize, value);
     }
-    let case_for_block =
-        |bb: BasicBlock<'ctx>| case_lookup.get(&(bb.as_mut_ptr() as usize)).copied();
-    let entry_case =
-        case_for_block(bb_end_of_entry).expect("entry split block must have a case value");
 
     let builder = ctx.create_builder();
     let loop_end = ctx.append_basic_block(func, &format!("cff.loopEnd{suffix}"));
     let loop_entry = ctx.append_basic_block(func, &format!("cff.loopEntry{suffix}"));
     let _ = loop_entry.move_after(entry);
+
+    // 为被普通终结符指向的岛（含入口切分块）建立 trampoline case。
+    let mut island_targets: BTreeSet<usize> = BTreeSet::new();
+    if islands.contains(&(bb_end_of_entry.as_mut_ptr() as usize)) {
+        island_targets.insert(bb_end_of_entry.as_mut_ptr() as usize);
+    }
+    for &bb in &orig_bb {
+        if islands.contains(&(bb.as_mut_ptr() as usize)) {
+            continue;
+        }
+        let Some(term) = bb.get_terminator() else {
+            continue;
+        };
+        let is_dispatchable =
+            is_branch_inst(term) || !unsafe { LLVMIsASwitchInst(term.as_value_ref()) }.is_null();
+        if !is_dispatchable {
+            continue;
+        }
+        for idx in 0..term.num_successors() {
+            if let Some(succ) = term.get_successor(idx)
+                && islands.contains(&(succ.as_mut_ptr() as usize))
+            {
+                island_targets.insert(succ.as_mut_ptr() as usize);
+            }
+        }
+    }
+    let mut island_lookup: FxHashMap<usize, IntValue<'ctx>> = FxHashMap::default();
+    for &bb in &orig_bb {
+        let key = bb.as_mut_ptr() as usize;
+        if !island_targets.contains(&key) {
+            continue;
+        }
+        if is_eh_pad_block(bb) || funclet_blocks.contains(&key) {
+            pwarn!(
+                tag,
+                module,
+                "函数 {} 的 EH 块 {} 被普通分支指向（非法 EH 形态），中止平坦化",
+                func_name,
+                bb.get_name().to_string_lossy()
+            );
+            return (true, false);
+        }
+        let tramp = ctx.append_basic_block(func, &format!("cff.island{suffix}"));
+        let _ = tramp.move_before(loop_end);
+        builder.position_at_end(tramp);
+        let _ = builder.build_unconditional_branch(bb);
+        let value = next_case_value(i32_ty, &mut used_cases);
+        island_lookup.insert(key, value);
+    }
+    let case_for_block = |bb: BasicBlock<'ctx>| {
+        let key = bb.as_mut_ptr() as usize;
+        case_lookup
+            .get(&key)
+            .or_else(|| island_lookup.get(&key))
+            .copied()
+    };
+    let Some(entry_case) = case_for_block(bb_end_of_entry) else {
+        pdebug!(
+            tag,
+            module,
+            "函数 {} 跳过: 入口切分块缺少分发 case",
+            func_name
+        );
+        return (true, false);
+    };
 
     position_at_first_insertion(&builder, entry);
     let state_ty = ctx.i8_type().array_type(STATE_SLOT_SIZE);
@@ -1217,10 +1714,19 @@ fn flatten_function<'ctx>(
             &format!("cff.switchCond{suffix}"),
         )
         .expect("build cff switch cond");
-    let mut orig_cases: Vec<(IntValue<'ctx>, BasicBlock<'ctx>)> = Vec::with_capacity(orig_bb.len());
+    let mut orig_cases: Vec<(IntValue<'ctx>, BasicBlock<'ctx>)> =
+        Vec::with_capacity(case_lookup.len());
     for &bb in &orig_bb {
-        let case_val = case_for_block(bb).expect("orig block must have a case value");
-        orig_cases.push((case_val, bb));
+        if let Some(case_val) = case_lookup.get(&(bb.as_mut_ptr() as usize)) {
+            orig_cases.push((*case_val, bb));
+        }
+    }
+    // trampoline 块：case -> 无条件跳入对应岛。
+    for bb in func.get_basic_blocks() {
+        let key = bb.as_mut_ptr() as usize;
+        if let Some(case_val) = island_lookup.get(&key) {
+            orig_cases.push((*case_val, bb));
+        }
     }
     let switch_inst = builder
         .build_switch(switch_cond, loop_end, &orig_cases)
@@ -1258,6 +1764,10 @@ fn flatten_function<'ctx>(
     let _ = builder.build_unconditional_branch(loop_entry);
 
     for &bb in &orig_bb {
+        if islands.contains(&(bb.as_mut_ptr() as usize)) {
+            // 岛终结符保持原样：invoke 的 unwind 边直连 pad，pad 的 resume 等也保留。
+            continue;
+        }
         let Some(term) = bb.get_terminator() else {
             pwarn!(
                 tag,

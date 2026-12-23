@@ -9,8 +9,9 @@
 // tests/passes/control_flow_flattening/test_ir_flatten.rs
 
 //
-// 场景：强制 Xoshiro 生成器，loopy/choose 被平坦化并链接栈上 PRNG helper；
-// PHI 降级为栈槽，switch 终结符被改写，EH/单块函数被跳过，全程 verify 通过。
+// 场景：强制 Xoshiro 生成器，loopy/choose/eh_func 被平坦化并链接栈上 PRNG helper；
+// PHI 降级为栈槽，switch 终结符被改写，EH 岛保持 invoke/landingpad/resume 原样，
+// 单块函数被跳过，全程 verify 通过。
 
 #[path = "../../common/mod.rs"]
 mod common;
@@ -110,5 +111,15 @@ fn run() {
     );
 
     let eh = func_region(&ir, "eh_func");
-    assert!(!eh.contains("cff.loopEntry"), "EH 函数不应被平坦化:\n{eh}");
+    assert!(eh.contains("cff.loopEntry"), "EH 函数应被平坦化:\n{eh}");
+    assert!(
+        eh.contains("cff.invoke.bridge"),
+        "invoke 正常边应有桥接:\n{eh}"
+    );
+    assert!(eh.contains("invoke i32 @sink"), "invoke 应保留:\n{eh}");
+    assert!(
+        eh.contains("landingpad { ptr, i32 }"),
+        "landingpad 应保留:\n{eh}"
+    );
+    assert!(eh.contains("resume { ptr, i32 }"), "resume 应保留:\n{eh}");
 }

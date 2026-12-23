@@ -3,7 +3,7 @@
 ; - loopy: 循环 + PHI/跨块值，应被平坦化
 ; - choose: 原生 switch + join PHI，应被平坦化并改写 switch 终结符
 ; - small: 单基本块函数，应跳过
-; - eh_func: invoke/landingpad EH 函数，应跳过
+; - eh_func: invoke/landingpad EH 函数，岛保留、普通区域照常平坦化
 
 declare i32 @sink(i32)
 declare i32 @__gxx_personality_v0(...)

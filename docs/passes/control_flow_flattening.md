@@ -38,15 +38,27 @@ dispatch = "xoshiro"
 - 含 `naked` / `returns_twice` / `presplitcoroutine` 属性的函数、`rust_eh_personality` 与 `_llvm_cff_*` PRNG helper 函数；
 - 入口块含 `inalloca` 的函数（栈布局约束要求其保持在入口块且不被后续改写打乱）；入口块的动态大小 alloca 不再跳过：切分点取在最后一个 alloca 之后，保证全部 alloca 留在入口块；
 - 非 entry 块 alloca 的指针逃出该块、且被 `llvm.lifetime.*` / `llvm.gcroot` / `llvm.stackprotector` / `llvm.localescape` / `llvm.localrecover` / `llvm.invariant.*` 等结构约束 intrinsic 使用的函数；不逃出块或只有普通使用者的 alloca 允许被 `fixStack` 降级；
-- 含 token 型指令（`catchpad` / `cleanuppad` 等）、`landingpad`，或含 target extension / `x86_amx` 等不支持栈槽降级结果类型（含嵌套在聚合类型中）且该值会被降级（PHI 或逃出块）的函数；
+- 含 target extension / `x86_amx` 等不支持栈槽降级结果类型（含嵌套在聚合类型中）且该值会被降级（PHI 或逃出块）的函数；
 - 含 `returns_twice` 调用点（如 `setjmp` / `llvm.eh.sjlj.*`；经 `GlobalAlias` 链调用同样识别）或 `llvm.localescape` / `llvm.localrecover` / `llvm.coro.*` / `llvm.experimental.deoptimize` 等入口块/协程/去优化敏感 intrinsic 的函数；`llvm.experimental.deoptimize` 仅在其返回值只被紧邻 `ret` 使用时豁免；
-- 含 `invoke` / `catchswitch` / `cleanupret` / `catchret` / `resume` / `indirectbr` / `callbr` 或未知带后继终结指令的函数；
+- 含 `indirectbr` / `callbr` 或未知带后继终结指令的函数；
 - 含原生 switch 且其 case 数超过 `max_native_switch_cases`（`0` 表示禁止任何 switch，包括无 case 的 switch），或全部 switch case 总数超过 `max_total_switch_cases` 的函数；
 - 缺少终结指令或终结符形态（switch 条件/默认目标/case、分支后继/条件）无法安全改写的函数；
 - `target_func` 命中 `exclude = true` 规则，或命中仅指定给其他 Pass 的规则；
 - 未命中 `target_func` 规则且未通过 `other_pct` 抽样的函数。
 
 不可达基本块在平坦化前先删除（先断开值与块引用、重建可达块 PHI）；若不可达块的地址被 `blockaddress` 取用或死块内含 EH 指令，则无法安全删除并整函数跳过。入口块切分点保证全部 alloca（静态、动态、`inalloca` 除外已跳过）留在入口块。
+
+## EH 岛（Itanium 与 WinEH）
+
+异常相关结构按“岛”处理，岛永不作为 switch case，其终结符也永不改写：
+
+- 岛成员：`invoke` 块、EH pad 块（`landingpad` / `catchpad` / `cleanuppad` / `catchswitch`）、WinEH funclet 区域（被 pad 支配直到 `catchret` / `cleanupret` 的块）、以及 invoke 正常边桥接块；
+- 进入岛：普通终结符指向岛时，额外生成一个 trampoline case（`cff.island_*`），由它无条件跳入岛；pad 块只能由 invoke 的 unwind 边或 `catchswitch` 进入（verifier 约束），因此不生成指向 pad 的 trampoline；
+- 离开岛：岛终结符保持原样（`invoke`、`resume`、`catchret`、`cleanupret`、`catchswitch`、funclet 内部 `br`），从岛指向普通块的边直连目标，目标块结束时再写下一状态；
+- invoke 结果：`fixStack` 不降级 invoke 结果；正常边插入桥接块（`cff.invoke.bridge`），在此把结果一次性 store 到入口专属栈槽，并把正常后继 PHI 中来自 invoke 块的入边改为从桥接块取值，避免 `DemoteRegToStack` 对终结符结果不收敛；
+- token 结果（`catchswitch` / `catchpad` / `cleanuppad`）同样不降级，其使用都在 funclet 岛内；
+- Itanium cleanup 区域必须闭环：被 `landingpad` 支配的区域若仍能回到普通控制流，整函数跳过。该区域内的栈槽值只有在原 CFG 路径上才保证已初始化，区域重新汇入分发器会破坏这一动态支配关系（实测会破坏 `thread_rng` 的 `Rc` 引用计数）；
+- pad 块内的 PHI 降级 store 由后处理挪到 pad 指令之后，保证 pad 始终是块首非 PHI 指令；无法挪动时整函数跳过。
 
 ## 与 `target_func` 的配合
 
@@ -100,4 +112,6 @@ dispatch = "splitmix64"
 - `musttail` 调用不阻止平坦化：入口新增栈槽后 `llc -O2` 仍在尾 `jmp` 前释放整个栈帧（`addq` 栈大小 + `popq`），`musttail` 与 `ret` 的相邻关系由 `fixStack` 后校验保持（被破坏时跳过该函数）；
 - 函数平坦化会显著增加基本块数量与编译时间，建议通过 `skip_total_blocks`、`decoy_cases_pct` 与 `other_pct` 控制规模；原生 switch 会按 case 数线性展开为 `icmp/select` 链，请关注 `max_native_switch_cases` 与函数级总量 `max_total_switch_cases` 对指令数的影响；
 - 完整且 ABI 兼容（函数类型、C 调用约定、无 `byval` / `sret` / `inalloca` 等 ABI 参数属性）的 `_llvm_cff_*` helper 定义会被复用；定义不完整或 ABI 不匹配时，只让该生成器族失效：以唯一 `_llvm_cff_*_<随机后缀>` internal 名字重新链接一份 helper 副本并告警，不影响其它族与整模块平坦化；仅有声明时会重新链接 helper 定义覆盖声明；
-- 改写涉及函数控制流图时必须返回 `PreservedAnalyses::None`。
+- 改写涉及函数控制流图时必须返回 `PreservedAnalyses::None`；
+- WinEH 的运行期行为只在 Windows 目标上可验证；非 Windows 宿主仅通过 `opt -passes=cff,verify` 与 `llc -mtriple=x86_64-pc-windows-msvc` 做静态校验；
+- Itanium cleanup 区域未闭环（如异常路径汇入普通合并块）的函数仍整函数跳过，EH 覆盖范围受该保守门控限制。
