@@ -59,6 +59,9 @@ const RULE_NAME: &str = "control_flow_flattening";
 /// 目标函数入口栈上 PRNG 状态槽大小与对齐（覆盖全部 helper 的 `CffState`）。
 const STATE_SLOT_SIZE: u32 = 256;
 const STATE_SLOT_ALIGN: u32 = 16;
+/// EH cleanup 支配分析的块数上限。超过后不能用空集冒充“没有 cleanup”：
+/// 调用方会跳过未闭环检查，并把 cleanup 体终结符改成调度边。
+const CLEANUP_ANALYSIS_MAX_BLOCKS: usize = 512;
 
 #[derive(Clone, Copy)]
 struct HelperFns<'ctx> {
@@ -676,18 +679,48 @@ fn alloca_is_inalloca(inst: InstructionValue<'_>) -> bool {
     text.contains("inalloca")
 }
 
-/// 被任一 pad 块支配的块集合（Itanium 的 cleanup 区域 / WinEH funclet 已有独立映射）。
+/// 本次支配分析要追踪的 pad。`only_landingpad` 时只认 Itanium `landingpad`。
+fn is_analysis_pad(bb: BasicBlock<'_>, only_landingpad: bool) -> bool {
+    if !is_eh_pad_block(bb) {
+        return false;
+    }
+    if !only_landingpad {
+        return true;
+    }
+    bb.get_instructions().any(|inst| {
+        // SAFETY: inst 是当前块的存活指令，只读 opcode。
+        (unsafe { LLVMGetInstructionOpcode(inst.as_value_ref()) }) == LLVMOpcode::LLVMLandingPad
+    })
+}
+
+/// 函数是否含 [`is_eh_pad_block`] 已覆盖的 EH pad。
+fn function_has_eh_pad(func: FunctionValue<'_>) -> bool {
+    func.get_basic_blocks()
+        .iter()
+        .any(|bb| is_eh_pad_block(*bb))
+}
+
+/// 被相关 pad 支配的块。`None` 表示有 pad 但块数超过 [`CLEANUP_ANALYSIS_MAX_BLOCKS`]，算不出来。
 ///
-/// 依赖原 CFG 的支配关系；块数过大时保守返回空集，避免 O(n^2) 集合运算失控。
-fn pad_dominated_blocks(func: FunctionValue<'_>, only_landingpad: bool) -> FxHashSet<usize> {
-    const MAX_BLOCKS: usize = 512;
+/// 没有对应 pad 时即使超过上限也返回 `Some(空集)`，不含 EH 的大函数仍可平坦化。
+/// 调用方必须把 `None` 当成跳过，不能当成没有 cleanup。
+fn pad_dominated_blocks(
+    func: FunctionValue<'_>,
+    only_landingpad: bool,
+) -> Option<FxHashSet<usize>> {
     let blocks = func.get_basic_blocks();
     let mut out: FxHashSet<usize> = FxHashSet::default();
     let Some(entry) = blocks.first().copied() else {
-        return out;
+        return Some(out);
     };
-    if blocks.len() > MAX_BLOCKS {
-        return out;
+    if !blocks
+        .iter()
+        .any(|bb| is_analysis_pad(*bb, only_landingpad))
+    {
+        return Some(out);
+    }
+    if blocks.len() > CLEANUP_ANALYSIS_MAX_BLOCKS {
+        return None;
     }
     let keys: Vec<usize> = blocks.iter().map(|bb| bb.as_mut_ptr() as usize).collect();
     let all: FxHashSet<usize> = keys.iter().copied().collect();
@@ -750,15 +783,7 @@ fn pad_dominated_blocks(func: FunctionValue<'_>, only_landingpad: bool) -> FxHas
         }
     }
     for &pad in &blocks {
-        if !is_eh_pad_block(pad) {
-            continue;
-        }
-        if only_landingpad
-            && !pad.get_instructions().any(|inst| {
-                (unsafe { LLVMGetInstructionOpcode(inst.as_value_ref()) })
-                    == LLVMOpcode::LLVMLandingPad
-            })
-        {
+        if !is_analysis_pad(pad, only_landingpad) {
             continue;
         }
         let pad_key = pad.as_mut_ptr() as usize;
@@ -769,7 +794,7 @@ fn pad_dominated_blocks(func: FunctionValue<'_>, only_landingpad: bool) -> FxHas
             }
         }
     }
-    out
+    Some(out)
 }
 
 /// 入口块切分点：保证全部 alloca（含动态大小与 inalloca）留在入口块。
@@ -800,6 +825,7 @@ fn should_skip_shape(
     name: &str,
     cfg: &ControlFlowFlatteningConfig,
 ) -> (bool, bool) {
+    let mut modified = false;
     if name.starts_with("_llvm_cff_") {
         pdebug!(
             tag,
@@ -807,7 +833,7 @@ fn should_skip_shape(
             "函数 {} 跳过: CFF PRNG helper 自身不参与平坦化",
             name
         );
-        return (true, false);
+        return (true, modified);
     }
     if function_has_enum_attribute(func, "naked")
         || function_has_enum_attribute(func, "returns_twice")
@@ -818,11 +844,11 @@ fn should_skip_shape(
             "函数 {} 跳过: 含 naked/returns_twice 属性",
             name
         );
-        return (true, false);
+        return (true, modified);
     }
     if function_has_enum_attribute(func, "presplitcoroutine") {
         pdebug!(tag, module, "函数 {} 跳过: 含 presplitcoroutine 属性", name);
-        return (true, false);
+        return (true, modified);
     }
     if name == "rust_eh_personality" {
         pdebug!(
@@ -831,11 +857,10 @@ fn should_skip_shape(
             "函数 {} 跳过: EH personality 例程不参与平坦化",
             name
         );
-        return (true, false);
+        return (true, modified);
     }
     let inkwell_module = module.as_inkwell();
     let builder = inkwell_module.get_context().create_builder();
-    let mut modified = false;
     match remove_unreachable_blocks(&builder, &inkwell_module, func) {
         Some(0) => {}
         Some(count) => {
@@ -855,12 +880,38 @@ fn should_skip_shape(
                 "函数 {} 跳过: 存在不可达基本块且无法安全删除（blockaddress 或含 EH 指令）",
                 name
             );
-            return (true, false);
+            return (true, modified);
         }
+    }
+    // 含 EH pad 且块数超过支配分析上限时，不能把“算不了”当成没有 cleanup。
+    // 必须在任何平坦化改写之前整函数跳过；不含 EH 的大函数不受此限。
+    let block_count = func.count_basic_blocks() as usize;
+    if block_count > CLEANUP_ANALYSIS_MAX_BLOCKS && function_has_eh_pad(func) {
+        pdebug!(
+            tag,
+            module,
+            "函数 {} 跳过: 含 EH pad 且基本块数 {} 超过 cleanup 分析上限 {}",
+            name,
+            block_count,
+            CLEANUP_ANALYSIS_MAX_BLOCKS
+        );
+        return (true, modified);
     }
     // EH cleanup 区域必须闭环：一旦从 pad 支配的区域回到普通控制流，栈槽的
     // 动态支配关系就不再可靠（实测会破坏 thread_rng 的 Rc 引用计数）。
-    let cleanup_blocks = pad_dominated_blocks(func, true);
+    let cleanup_blocks = match pad_dominated_blocks(func, true) {
+        None => {
+            pdebug!(
+                tag,
+                module,
+                "函数 {} 跳过: 无法计算 EH cleanup 区域（基本块数超过 cleanup 分析上限 {}）",
+                name,
+                CLEANUP_ANALYSIS_MAX_BLOCKS
+            );
+            return (true, modified);
+        }
+        Some(blocks) => blocks,
+    };
     if !cleanup_blocks.is_empty() {
         for bb in func.get_basic_blocks() {
             if !cleanup_blocks.contains(&(bb.as_mut_ptr() as usize)) {
@@ -879,13 +930,12 @@ fn should_skip_shape(
                             bb.get_name().to_string_lossy(),
                             succ.get_name().to_string_lossy()
                         );
-                        return (true, false);
+                        return (true, modified);
                     }
                 }
             }
         }
     }
-    let block_count = func.count_basic_blocks() as usize;
     if block_count < 2 {
         pdebug!(
             tag,
@@ -893,7 +943,7 @@ fn should_skip_shape(
             "函数 {} 跳过: 只有 1 个基本块, 无需平坦化",
             name
         );
-        return (true, false);
+        return (true, modified);
     }
     if cfg.skip_total_blocks != 0 && block_count > cfg.skip_total_blocks {
         pdebug!(
@@ -904,7 +954,7 @@ fn should_skip_shape(
             block_count,
             cfg.skip_total_blocks
         );
-        return (true, false);
+        return (true, modified);
     }
     let entry_block = func.get_first_basic_block();
     let mut total_switch_cases = 0usize;
@@ -918,7 +968,7 @@ fn should_skip_shape(
                 // 不允许入口块再被改写。
                 if is_entry && !inst.is_static_alloca() && alloca_is_inalloca(inst) {
                     pdebug!(tag, module, "函数 {} 跳过: 入口块含 inalloca", name);
-                    return (true, false);
+                    return (true, modified);
                 }
                 // 非 entry 块 alloca 的指针若逃出块且被结构约束 intrinsic 使用，
                 // fix_stack 的栈槽降级会破坏“操作数必须直接指向 alloca”。
@@ -932,7 +982,7 @@ fn should_skip_shape(
                             name,
                             bb.get_name().to_string_lossy()
                         );
-                        return (true, false);
+                        return (true, modified);
                     }
                 }
             }
@@ -948,12 +998,12 @@ fn should_skip_shape(
                     name,
                     bb.get_name().to_string_lossy()
                 );
-                return (true, false);
+                return (true, modified);
             }
             if opcode == LLVMOpcode::LLVMCall {
                 if call_is_returns_twice(inst) {
                     pdebug!(tag, module, "函数 {} 跳过: 含 returns_twice 调用点", name);
-                    return (true, false);
+                    return (true, modified);
                 }
                 let deopt_exempt = called_function_name(inst)
                     .is_some_and(|name| name.starts_with("llvm.experimental.deoptimize"))
@@ -973,7 +1023,7 @@ fn should_skip_shape(
                         name,
                         callee_name
                     );
-                    return (true, false);
+                    return (true, modified);
                 }
             }
             if matches!(opcode, LLVMOpcode::LLVMIndirectBr | LLVMOpcode::LLVMCallBr) {
@@ -984,7 +1034,7 @@ fn should_skip_shape(
                     name,
                     bb.get_name().to_string_lossy()
                 );
-                return (true, false);
+                return (true, modified);
             }
         }
 
@@ -996,7 +1046,7 @@ fn should_skip_shape(
                 name,
                 bb.get_name().to_string_lossy()
             );
-            return (true, false);
+            return (true, modified);
         };
         if !unsafe { LLVMIsASwitchInst(term.as_value_ref()) }.is_null() {
             let cases = term.switch_num_cases() as usize;
@@ -1010,7 +1060,7 @@ fn should_skip_shape(
                     total_switch_cases,
                     cfg.max_total_switch_cases
                 );
-                return (true, false);
+                return (true, modified);
             }
             if cfg.max_native_switch_cases == 0 || cases > cfg.max_native_switch_cases {
                 pdebug!(
@@ -1021,7 +1071,7 @@ fn should_skip_shape(
                     cases,
                     cfg.max_native_switch_cases
                 );
-                return (true, false);
+                return (true, modified);
             }
             if extract_condition(term).is_none()
                 || term.switch_default_dest().is_none()
@@ -1034,7 +1084,7 @@ fn should_skip_shape(
                     name,
                     bb.get_name().to_string_lossy()
                 );
-                return (true, false);
+                return (true, modified);
             }
         } else if is_branch_inst(term) {
             let num_succ = term.num_successors();
@@ -1049,7 +1099,7 @@ fn should_skip_shape(
                     name,
                     bb.get_name().to_string_lossy()
                 );
-                return (true, false);
+                return (true, modified);
             }
         } else if term.num_successors() > 0 {
             let opcode = unsafe { LLVMGetInstructionOpcode(term.as_value_ref()) };
@@ -1070,7 +1120,7 @@ fn should_skip_shape(
                     name,
                     bb.get_name().to_string_lossy()
                 );
-                return (true, false);
+                return (true, modified);
             }
         }
     }
@@ -1079,7 +1129,7 @@ fn should_skip_shape(
     // 可达并触发 verifier 错误（如非 PHI 自引用/前向引用），必须整函数跳过。
     let Some(entry_block) = entry_block else {
         pdebug!(tag, module, "函数 {} 跳过: 函数没有入口块", name);
-        return (true, false);
+        return (true, modified);
     };
     let mut reachable: FxHashSet<usize> = FxHashSet::default();
     let mut stack = vec![entry_block];
@@ -1110,7 +1160,7 @@ fn should_skip_shape(
             "函数 {} 跳过: 基本块存在指向入口块的后继",
             name
         );
-        return (true, false);
+        return (true, modified);
     }
     (false, modified)
 }
@@ -1560,6 +1610,21 @@ fn flatten_function<'ctx>(
         return (true, false);
     }
 
+    // 桥接与入口切分可能把原本未超限的 EH 函数推过分析上限。此时 IR 已改过，
+    // 但不能再改写终结符，也不能生成 cff.loopEntry。
+    let block_count = func.count_basic_blocks() as usize;
+    if block_count > CLEANUP_ANALYSIS_MAX_BLOCKS && function_has_eh_pad(func) {
+        pdebug!(
+            tag,
+            module,
+            "函数 {} 跳过: 插入桥接或切分入口后基本块数 {} 超过 cleanup 分析上限 {} 且含 EH pad",
+            func_name,
+            block_count,
+            CLEANUP_ANALYSIS_MAX_BLOCKS
+        );
+        return (true, false);
+    }
+
     // EH 岛：pad 块、invoke 块与 invoke 正常边桥接块。岛永不作为 switch case，
     // 其终结符也永不改写；进入岛只能经由专用 trampoline（pad 除外，verifier 要求
     // landingpad 块只能由 invoke 的 unwind 边跳入）。
@@ -1589,7 +1654,20 @@ fn flatten_function<'ctx>(
     }
     islands.extend(funclet_blocks.iter().copied());
     // Itanium cleanup 区域（被 landingpad 支配的块）同样保持原 CFG 与终结符。
-    let cleanup_blocks = pad_dominated_blocks(func, false);
+    // None 不是空集：算不出来就必须停，且此时还没有 cff.loopEntry。
+    let cleanup_blocks = match pad_dominated_blocks(func, false) {
+        None => {
+            pdebug!(
+                tag,
+                module,
+                "函数 {} 跳过: 无法计算被 EH pad 支配的区域（基本块数超过 cleanup 分析上限 {}）",
+                func_name,
+                CLEANUP_ANALYSIS_MAX_BLOCKS
+            );
+            return (true, false);
+        }
+        Some(blocks) => blocks,
+    };
     islands.extend(cleanup_blocks.iter().copied());
 
     // Fisher-Yates 打乱原基本块顺序，供状态机布局与 case 值分配使用。
@@ -2025,7 +2103,12 @@ impl ModulePass for ControlFlowFlatteningPass {
 
         if planned.is_empty() {
             pdebug!(tag, module, "当前模块没有可平坦化的函数。");
-            return PreservedAnalyses::All;
+            // 跳过前可能已删除不可达块；此时不能再声称全部分析仍然有效。
+            return if any_modified_pre {
+                PreservedAnalyses::None
+            } else {
+                PreservedAnalyses::All
+            };
         }
 
         let mut needed: Vec<CffRngFamily> = Vec::new();

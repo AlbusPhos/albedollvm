@@ -34,6 +34,7 @@ dispatch = "xoshiro"
 
 - 只有声明、没有任何基本块的函数；
 - 基本块数小于 2 或超过 `skip_total_blocks` 的函数（`skip_total_blocks = 0` 时不设上限）；
+- 含 EH pad（`landingpad` / `catchpad` / `cleanuppad` / `catchswitch`）且基本块数超过 512 的函数。512 是 cleanup 支配分析上限，不是 `skip_total_blocks`：超过后无法区分“没有 cleanup”与“算不出来”，因此在任何平坦化改写之前整函数跳过。不含 EH pad 的大函数不受该上限影响；
 - 存在指向入口块后继的函数；
 - 含 `naked` / `returns_twice` / `presplitcoroutine` 属性的函数、`rust_eh_personality` 与 `_llvm_cff_*` PRNG helper 函数；
 - 入口块含 `inalloca` 的函数（栈布局约束要求其保持在入口块且不被后续改写打乱）；入口块的动态大小 alloca 不再跳过：切分点取在最后一个 alloca 之后，保证全部 alloca 留在入口块；
@@ -57,7 +58,7 @@ dispatch = "xoshiro"
 - 离开岛：岛终结符保持原样（`invoke`、`resume`、`catchret`、`cleanupret`、`catchswitch`、funclet 内部 `br`），从岛指向普通块的边直连目标，目标块结束时再写下一状态；
 - invoke 结果：`fixStack` 不降级 invoke 结果；正常边插入桥接块（`cff.invoke.bridge`），在此把结果一次性 store 到入口专属栈槽，并把正常后继 PHI 中来自 invoke 块的入边改为从桥接块取值，避免 `DemoteRegToStack` 对终结符结果不收敛；
 - token 结果（`catchswitch` / `catchpad` / `cleanuppad`）同样不降级，其使用都在 funclet 岛内；
-- Itanium cleanup 区域必须闭环：被 `landingpad` 支配的区域若仍能回到普通控制流，整函数跳过。该区域内的栈槽值只有在原 CFG 路径上才保证已初始化，区域重新汇入分发器会破坏这一动态支配关系（实测会破坏 `thread_rng` 的 `Rc` 引用计数）；
+- Itanium cleanup 区域必须闭环：被 `landingpad` 支配的区域若仍能回到普通控制流，整函数跳过。该区域内的栈槽值只有在原 CFG 路径上才保证已初始化，区域重新汇入分发器会破坏这一动态支配关系（实测会破坏 `thread_rng` 的 `Rc` 引用计数）。支配分析在基本块数超过 512 时不再计算；含 EH pad 的函数因此整函数跳过。插入 invoke 桥接或切分入口后若块数越过该上限且函数仍含 EH，中止后续终结符改写，且不生成 `cff.loopEntry`；
 - pad 块内的 PHI 降级 store 由后处理挪到 pad 指令之后，保证 pad 始终是块首非 PHI 指令；无法挪动时整函数跳过。
 
 ## 与 `target_func` 的配合
@@ -66,7 +67,7 @@ dispatch = "xoshiro"
 - 显式包含：强制启用并绕过 `other_pct`；
 - `exclude = true`：跳过匹配函数；
 - 未命中规则（`Abstain`）：按 `other_pct` 抽样；
-- 规则内可覆盖 `skip_total_blocks`、`max_native_switch_cases`、`max_total_switch_cases`、`max_fix_stack_iters`、`decoy_cases_pct`、`dispatch`；`enabled` 与 `other_pct` 只能放在全局 `[control_flow_flattening]`。
+- 规则内可覆盖 `skip_total_blocks`、`max_native_switch_cases`、`max_total_switch_cases`、`max_fix_stack_iters`、`decoy_cases_pct`、`dispatch`；`enabled` 与 `other_pct` 只能放在全局 `[control_flow_flattening]`。规则级 `skip_total_blocks` 省略或为负时视为未设置并继承全局值；显式 `0` 才表示该规则无上限。全局字段的负值仍告警后按 `0`（无上限）处理。
 
 ```toml
 [[target_func.rules]]
@@ -114,4 +115,4 @@ dispatch = "splitmix64"
 - 完整且 ABI 兼容（函数类型、C 调用约定、无 `byval` / `sret` / `inalloca` 等 ABI 参数属性）的 `_llvm_cff_*` helper 定义会被复用；定义不完整或 ABI 不匹配时，只让该生成器族失效：以唯一 `_llvm_cff_*_<随机后缀>` internal 名字重新链接一份 helper 副本并告警，不影响其它族与整模块平坦化；仅有声明时会重新链接 helper 定义覆盖声明；
 - 改写涉及函数控制流图时必须返回 `PreservedAnalyses::None`；
 - WinEH 的运行期行为只在 Windows 目标上可验证；非 Windows 宿主仅通过 `opt -passes=cff,verify` 与 `llc -mtriple=x86_64-pc-windows-msvc` 做静态校验；
-- Itanium cleanup 区域未闭环（如异常路径汇入普通合并块）的函数仍整函数跳过，EH 覆盖范围受该保守门控限制。
+- Itanium cleanup 区域未闭环（如异常路径汇入普通合并块）的函数仍整函数跳过，EH 覆盖范围受该保守门控限制。含 EH pad 且基本块数超过 512 的函数同样整函数跳过，因为 cleanup 支配关系无法在该上限内计算。
