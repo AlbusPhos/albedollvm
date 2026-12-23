@@ -38,8 +38,8 @@ dispatch = "xoshiro"
 - 含 `naked` / `returns_twice` / `presplitcoroutine` 属性的函数、`rust_eh_personality` 与 `_llvm_cff_*` PRNG helper 函数；
 - 入口块含 `inalloca` 的函数（栈布局约束要求其保持在入口块且不被后续改写打乱）；入口块的动态大小 alloca 不再跳过：切分点取在最后一个 alloca 之后，保证全部 alloca 留在入口块；
 - 非 entry 块 alloca 的指针逃出该块、且被 `llvm.lifetime.*` / `llvm.gcroot` / `llvm.stackprotector` / `llvm.localescape` / `llvm.localrecover` / `llvm.invariant.*` 等结构约束 intrinsic 使用的函数；不逃出块或只有普通使用者的 alloca 允许被 `fixStack` 降级；
-- 含 token 型指令（`catchpad` / `cleanuppad` 等）、`landingpad`、`musttail` 调用，或含 target extension / `x86_amx` 等不支持栈槽降级结果类型（含嵌套在聚合类型中）且该值会被降级（PHI 或逃出块）的函数；
-- 含 `returns_twice` 调用点（如 `setjmp` / `llvm.eh.sjlj.*`；经 `GlobalAlias` 链调用同样识别）或 `llvm.localescape` / `llvm.localrecover` / `llvm.coro.*` / `llvm.experimental.deoptimize` 等入口块/协程/去优化敏感 intrinsic 的函数；
+- 含 token 型指令（`catchpad` / `cleanuppad` 等）、`landingpad`，或含 target extension / `x86_amx` 等不支持栈槽降级结果类型（含嵌套在聚合类型中）且该值会被降级（PHI 或逃出块）的函数；
+- 含 `returns_twice` 调用点（如 `setjmp` / `llvm.eh.sjlj.*`；经 `GlobalAlias` 链调用同样识别）或 `llvm.localescape` / `llvm.localrecover` / `llvm.coro.*` / `llvm.experimental.deoptimize` 等入口块/协程/去优化敏感 intrinsic 的函数；`llvm.experimental.deoptimize` 仅在其返回值只被紧邻 `ret` 使用时豁免；
 - 含 `invoke` / `catchswitch` / `cleanupret` / `catchret` / `resume` / `indirectbr` / `callbr` 或未知带后继终结指令的函数；
 - 含原生 switch 且其 case 数超过 `max_native_switch_cases`（`0` 表示禁止任何 switch，包括无 case 的 switch），或全部 switch case 总数超过 `max_total_switch_cases` 的函数；
 - 缺少终结指令或终结符形态（switch 条件/默认目标/case、分支后继/条件）无法安全改写的函数；
@@ -97,6 +97,7 @@ dispatch = "splitmix64"
 - 本 Pass 依赖 `rs2ir` 编译 helper 桩，需要与当前工具链匹配的 Rust 工具链（触发 `-Z build-std` 回退时还需 `rust-src`）；测试配置中需提供 `[rust_toolchain] toolchain = "__TEST_TOOLCHAIN__"`；
 - 每次函数调用都会执行一次 helper init（`from_seed` 开销随生成器族不同），热路径极高频调用的小函数应结合 `target_func` 排除或选择轻量生成器；
 - 每个被平坦化函数固定增加上述 PRNG 状态槽以及若干 SSA 降级栈槽；深递归、中断/受限栈环境需评估栈帧膨胀风险；
+- `musttail` 调用不阻止平坦化：入口新增栈槽后 `llc -O2` 仍在尾 `jmp` 前释放整个栈帧（`addq` 栈大小 + `popq`），`musttail` 与 `ret` 的相邻关系由 `fixStack` 后校验保持（被破坏时跳过该函数）；
 - 函数平坦化会显著增加基本块数量与编译时间，建议通过 `skip_total_blocks`、`decoy_cases_pct` 与 `other_pct` 控制规模；原生 switch 会按 case 数线性展开为 `icmp/select` 链，请关注 `max_native_switch_cases` 与函数级总量 `max_total_switch_cases` 对指令数的影响；
 - 完整且 ABI 兼容（函数类型、C 调用约定、无 `byval` / `sret` / `inalloca` 等 ABI 参数属性）的 `_llvm_cff_*` helper 定义会被复用；定义不完整或 ABI 不匹配时，只让该生成器族失效：以唯一 `_llvm_cff_*_<随机后缀>` internal 名字重新链接一份 helper 副本并告警，不影响其它族与整模块平坦化；仅有声明时会重新链接 helper 定义覆盖声明；
 - 改写涉及函数控制流图时必须返回 `PreservedAnalyses::None`。

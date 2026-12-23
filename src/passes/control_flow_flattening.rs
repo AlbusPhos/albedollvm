@@ -32,9 +32,9 @@ use llvm_pass::llvm_sys::core::{
     LLVMCountStructElementTypes, LLVMDeleteBasicBlock, LLVMDisposeMessage,
     LLVMGetBlockAddressFunction, LLVMGetCalledValue, LLVMGetElementType, LLVMGetFirstUse,
     LLVMGetIncomingBlock, LLVMGetIncomingValue, LLVMGetInstructionOpcode, LLVMGetInstructionParent,
-    LLVMGetNextUse, LLVMGetNumOperands, LLVMGetOperand, LLVMGetPoison, LLVMGetTailCallKind,
-    LLVMGetTypeKind, LLVMGetUser, LLVMGetValueKind, LLVMIsAConstant, LLVMIsAFunction,
-    LLVMIsAGlobalAlias, LLVMIsAInstruction, LLVMIsASwitchInst, LLVMIsOpaqueStruct,
+    LLVMGetNextInstruction, LLVMGetNextUse, LLVMGetNumOperands, LLVMGetOperand, LLVMGetPoison,
+    LLVMGetTailCallKind, LLVMGetTypeKind, LLVMGetUser, LLVMGetValueKind, LLVMIsAConstant,
+    LLVMIsAFunction, LLVMIsAGlobalAlias, LLVMIsAInstruction, LLVMIsASwitchInst, LLVMIsOpaqueStruct,
     LLVMPrintValueToString, LLVMReplaceAllUsesWith, LLVMSetAlignment, LLVMSetVolatile,
     LLVMStructGetTypeAtIndex, LLVMTypeOf,
 };
@@ -318,6 +318,46 @@ fn call_is_returns_twice(inst: InstructionValue<'_>) -> bool {
         .is_some()
         || resolve_called_function(inst)
             .is_some_and(|callee| function_has_enum_attribute(callee, "returns_twice"))
+}
+
+/// deopt 返回值是否只被紧邻的 `ret` 使用（精确豁免条件：不逃逸、不跨块）。
+fn deopt_result_only_feeds_next_ret(inst: InstructionValue<'_>) -> bool {
+    let next = unsafe { LLVMGetNextInstruction(inst.as_value_ref()) };
+    if next.is_null() || unsafe { LLVMGetInstructionOpcode(next) } != LLVMOpcode::LLVMRet {
+        return false;
+    }
+    let mut use_ref = unsafe { LLVMGetFirstUse(inst.as_value_ref()) };
+    while !use_ref.is_null() {
+        if unsafe { LLVMGetUser(use_ref) } != next {
+            return false;
+        }
+        use_ref = unsafe { LLVMGetNextUse(use_ref) };
+    }
+    true
+}
+
+/// musttail / 精确豁免的 deopt 调用之后必须仍然紧邻 ret（fix_stack 可能插入 reload）。
+fn special_calls_keep_ret_adjacency(func: FunctionValue<'_>) -> bool {
+    for bb in func.get_basic_blocks() {
+        for inst in bb.get_instructions() {
+            let opcode = unsafe { LLVMGetInstructionOpcode(inst.as_value_ref()) };
+            if opcode != LLVMOpcode::LLVMCall {
+                continue;
+            }
+            let is_musttail = unsafe { LLVMGetTailCallKind(inst.as_value_ref()) }
+                == LLVMTailCallKind::LLVMTailCallKindMustTail;
+            let is_deopt = called_function_name(inst)
+                .is_some_and(|name| name.starts_with("llvm.experimental.deoptimize"));
+            if !is_musttail && !is_deopt {
+                continue;
+            }
+            let next = unsafe { LLVMGetNextInstruction(inst.as_value_ref()) };
+            if next.is_null() || unsafe { LLVMGetInstructionOpcode(next) } != LLVMOpcode::LLVMRet {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// 校验模块内已存在的 CFF helper 是否与预期 ABI 一致：函数类型、C 调用约定，
@@ -792,24 +832,21 @@ fn should_skip_shape(
                 );
                 return (true, false);
             }
-            if opcode == LLVMOpcode::LLVMCall
-                && unsafe { LLVMGetTailCallKind(inst.as_value_ref()) }
-                    == LLVMTailCallKind::LLVMTailCallKindMustTail
-            {
-                pdebug!(tag, module, "函数 {} 跳过: 含 musttail 调用", name);
-                return (true, false);
-            }
             if opcode == LLVMOpcode::LLVMCall {
                 if call_is_returns_twice(inst) {
                     pdebug!(tag, module, "函数 {} 跳过: 含 returns_twice 调用点", name);
                     return (true, false);
                 }
+                let deopt_exempt = called_function_name(inst)
+                    .is_some_and(|name| name.starts_with("llvm.experimental.deoptimize"))
+                    && deopt_result_only_feeds_next_ret(inst);
                 if let Some(callee_name) = called_function_name(inst)
                     && (callee_name.starts_with("llvm.localescape")
                         || callee_name.starts_with("llvm.localrecover")
                         || callee_name.starts_with("llvm.coro.")
                         || callee_name.starts_with("llvm.eh.sjlj.")
-                        || callee_name.starts_with("llvm.experimental.deoptimize"))
+                        || (callee_name.starts_with("llvm.experimental.deoptimize")
+                            && !deopt_exempt))
                 {
                     pdebug!(
                         tag,
@@ -1092,6 +1129,15 @@ fn flatten_function<'ctx>(
         return (true, false);
     }
     hoist_static_allocas(func);
+    if !special_calls_keep_ret_adjacency(func) {
+        pdebug!(
+            tag,
+            module,
+            "函数 {} 跳过: fixStack 后 musttail/deopt 调用不再紧邻 ret",
+            func_name
+        );
+        return (true, false);
+    }
 
     let Some(split_pt) = entry_split_point(entry) else {
         return (true, false);
