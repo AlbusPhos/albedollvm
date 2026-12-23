@@ -343,6 +343,10 @@ name = "slice_obfuscation_ir_untracked_deriv"
 path = "tests/passes/slice_obfuscation/test_ir_untracked_deriv.rs"
 
 [[test]]
+name = "slice_obfuscation_ir_store_escape"
+path = "tests/passes/slice_obfuscation/test_ir_store_escape.rs"
+
+[[test]]
 name = "slice_obfuscation_ir_vector_gep_align"
 path = "tests/passes/slice_obfuscation/test_ir_vector_gep_align.rs"
 

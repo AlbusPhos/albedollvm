@@ -763,7 +763,12 @@ unsafe fn handle_memory_access(
     };
     unsafe {
         if LLVMGetOperand(inst, addr_idx) != tracked {
-            // 指针作为被存储或交换的值逃逸到内存，后续对齐假设跟不住。
+            // 指针作为值写入内存（如把 `&str` / 切片指针存进栈槽，后续经内存在本函数内
+            // 读回）：这不是对缓冲区的对齐访问，内存别名也不在静态派生链上；沿用旧行为
+            // 放行该逃逸，只对直接派生链上的访问做对齐约束。
+            if opcode == LLVMOpcode::LLVMStore && LLVMGetOperand(inst, 0) == tracked {
+                return Ok(());
+            }
             return Err(SkipReason::Untrackable);
         }
         let Some(access_ty) = memory_access_type(inst, opcode) else {
