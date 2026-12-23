@@ -23,17 +23,18 @@ use llvm_pass::inkwell::values::{AsValueRef, FunctionValue, InstructionValue, In
 use llvm_pass::llvm_sys::LLVMTypeKind;
 use llvm_pass::llvm_sys::core::{
     LLVMBuildFreeze, LLVMConstInt, LLVMConstIntGetZExtValue, LLVMConstSub, LLVMConstTrunc,
-    LLVMCountIncoming, LLVMGetBasicBlockTerminator, LLVMGetEntryBasicBlock,
-    LLVMGetFirstInstruction, LLVMGetICmpPredicate, LLVMGetICmpSameSign, LLVMGetIncomingBlock,
-    LLVMGetIncomingValue, LLVMGetInstructionOpcode, LLVMGetInstructionParent, LLVMGetIntTypeWidth,
-    LLVMGetNSW, LLVMGetNUW, LLVMGetNextInstruction, LLVMGetNumOperandBundles, LLVMGetNumOperands,
-    LLVMGetNumSuccessors, LLVMGetOperand, LLVMGetPreviousInstruction, LLVMGetSuccessor,
-    LLVMGetTailCallKind, LLVMGetTypeContext, LLVMGetTypeKind, LLVMInt64TypeInContext,
-    LLVMIsAArgument, LLVMIsAConstant, LLVMIsAConstantInt, LLVMIsAInstruction,
-    LLVMReplaceAllUsesWith, LLVMSetICmpSameSign, LLVMSetNSW, LLVMSetNUW, LLVMSetOperand,
-    LLVMTypeOf,
+    LLVMConstVector, LLVMCountIncoming, LLVMGetBasicBlockTerminator, LLVMGetAggregateElement,
+    LLVMGetElementType, LLVMGetEntryBasicBlock, LLVMGetFirstInstruction, LLVMGetICmpPredicate,
+    LLVMGetICmpSameSign, LLVMGetIncomingBlock, LLVMGetIncomingValue, LLVMGetInstructionOpcode,
+    LLVMGetInstructionParent, LLVMGetIntTypeWidth, LLVMGetNSW, LLVMGetNUW, LLVMGetNextInstruction,
+    LLVMGetNumOperandBundles, LLVMGetNumOperands, LLVMGetNumSuccessors, LLVMGetOperand,
+    LLVMGetPreviousInstruction, LLVMGetSuccessor, LLVMGetTailCallKind, LLVMGetTypeContext,
+    LLVMGetTypeKind, LLVMGetVectorSize, LLVMInt64TypeInContext, LLVMIsAArgument,
+    LLVMIsAConstant, LLVMIsAConstantAggregateZero, LLVMIsAConstantDataVector,
+    LLVMIsAConstantInt, LLVMIsAConstantVector, LLVMIsAInstruction, LLVMReplaceAllUsesWith,
+    LLVMSetICmpSameSign, LLVMSetNSW, LLVMSetNUW, LLVMSetOperand, LLVMTypeOf,
 };
-use llvm_pass::llvm_sys::prelude::{LLVMBasicBlockRef, LLVMValueRef};
+use llvm_pass::llvm_sys::prelude::{LLVMBasicBlockRef, LLVMTypeRef, LLVMValueRef};
 use llvm_pass::llvm_sys::{LLVMIntPredicate, LLVMOpcode, LLVMTailCallKind};
 use llvm_pass::{InstructionExt, ModulePass, ModuleRef, PreservedAnalyses};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -94,22 +95,57 @@ fn is_constant(raw: LLVMValueRef) -> bool {
     !unsafe { LLVMIsAConstant(raw) }.is_null()
 }
 
-fn int_type_info<'ctx>(raw: LLVMValueRef) -> Option<(IntType<'ctx>, u32)> {
-    let ty = unsafe { LLVMTypeOf(raw) };
-    if ty.is_null() || unsafe { LLVMGetTypeKind(ty) } != LLVMTypeKind::LLVMIntegerTypeKind {
+/// 标量整数或定长整数向量的形状：元素整型、元素位宽与 lane 数。
+#[derive(Debug, Clone, Copy)]
+struct IntShape<'ctx> {
+    elem_ty: IntType<'ctx>,
+    elem_width: u32,
+    lanes: u32,
+}
+
+fn type_int_shape<'ctx>(ty: LLVMTypeRef) -> Option<IntShape<'ctx>> {
+    if ty.is_null() {
         return None;
     }
-    let width = unsafe { LLVMGetIntTypeWidth(ty) } as u32;
-    Some((unsafe { IntType::new(ty) }, width))
+    // SAFETY: ty 来自值的有效类型；只读查询 kind / 元素类型 / lane 数。
+    unsafe {
+        match LLVMGetTypeKind(ty) {
+            LLVMTypeKind::LLVMIntegerTypeKind => Some(IntShape {
+                elem_ty: IntType::new(ty),
+                elem_width: LLVMGetIntTypeWidth(ty) as u32,
+                lanes: 1,
+            }),
+            LLVMTypeKind::LLVMVectorTypeKind => {
+                let elem = LLVMGetElementType(ty);
+                if elem.is_null() || LLVMGetTypeKind(elem) != LLVMTypeKind::LLVMIntegerTypeKind {
+                    return None;
+                }
+                let lanes = LLVMGetVectorSize(ty);
+                if lanes == 0 {
+                    return None;
+                }
+                Some(IntShape {
+                    elem_ty: IntType::new(elem),
+                    elem_width: LLVMGetIntTypeWidth(elem) as u32,
+                    lanes,
+                })
+            }
+            _ => None,
+        }
+    }
+}
+
+fn int_shape<'ctx>(raw: LLVMValueRef) -> Option<IntShape<'ctx>> {
+    type_int_shape(unsafe { LLVMTypeOf(raw) })
 }
 
 fn is_eligible_width(width: u32) -> bool {
     (2..=MAX_AFFINE_BIT_WIDTH).contains(&width)
 }
 
-/// 读取整数常量；宽于 64 位的常量按 `x - zext(trunc(x))` 拆分高低 64 位，
+/// 读取整数标量常量；宽于 64 位的常量按 `x - zext(trunc(x))` 拆分高低 64 位，
 /// 避免 [`LLVMConstIntGetZExtValue`] 在活跃位超过 64 时断言。
-fn constant_int_value(raw: LLVMValueRef, width: u32) -> Option<u128> {
+fn scalar_constant_value(raw: LLVMValueRef, width: u32) -> Option<u128> {
     if unsafe { LLVMIsAConstantInt(raw) }.is_null() {
         return None;
     }
@@ -127,6 +163,40 @@ fn constant_int_value(raw: LLVMValueRef, width: u32) -> Option<u128> {
         let high_part = LLVMConstSub(raw, LLVMConstInt(ty, low64, 0));
         let high = LLVMConstIntGetZExtValue(LLVMConstTrunc(high_part, i64_ty)) as u128;
         Some((low | (high << 64)) & width_mask(width))
+    }
+}
+
+/// 读取整数常量（标量或 splat 向量）；非 splat 向量返回 `None`，交由边界解码。
+fn constant_int_value(raw: LLVMValueRef, width: u32) -> Option<u128> {
+    let shape = int_shape(raw)?;
+    if shape.lanes == 1 {
+        return scalar_constant_value(raw, width);
+    }
+    // SAFETY: raw 是向量常量；按常量种类枚举 lane，全部只读。
+    unsafe {
+        let lanes = shape.lanes;
+        let mut value: Option<u128> = None;
+        for idx in 0..lanes {
+            let lane = if !LLVMIsAConstantVector(raw).is_null() {
+                if LLVMGetNumOperands(raw) as u32 != lanes {
+                    return None;
+                }
+                LLVMGetOperand(raw, idx)
+            } else if !LLVMIsAConstantDataVector(raw).is_null() {
+                LLVMGetAggregateElement(raw, idx)
+            } else if !LLVMIsAConstantAggregateZero(raw).is_null() {
+                return Some(0);
+            } else {
+                return None;
+            };
+            let lane_value = scalar_constant_value(lane, width)?;
+            match value {
+                Some(prev) if prev != lane_value => return None,
+                Some(_) => {}
+                None => value = Some(lane_value),
+            }
+        }
+        value
     }
 }
 
@@ -274,13 +344,30 @@ impl<'a, 'ctx> FunctionRewriter<'a, 'ctx> {
         }
     }
 
-    fn const_int(&self, ty: IntType<'ctx>, value: u128, width: u32) -> IntValue<'ctx> {
+    fn scalar_const(&self, elem_ty: IntType<'ctx>, value: u128, width: u32) -> IntValue<'ctx> {
         let value = value & width_mask(width);
         if width <= 64 {
-            ty.const_int(value as u64, false)
+            elem_ty.const_int(value as u64, false)
         } else {
-            ty.const_int_arbitrary_precision(&[value as u64, (value >> 64) as u64])
+            elem_ty.const_int_arbitrary_precision(&[value as u64, (value >> 64) as u64])
         }
+    }
+
+    /// 按 `like` 的类型构建常量：标量直接构建，向量构建逐 lane 相同的 splat。
+    fn const_int(&self, like: LLVMValueRef, value: u128, width: u32) -> IntValue<'ctx> {
+        let Some(shape) = int_shape(like) else {
+            return self.scalar_const(unsafe { IntType::new(LLVMTypeOf(like)) }, value, width);
+        };
+        let lane = self.scalar_const(shape.elem_ty, value, width);
+        if shape.lanes == 1 {
+            return lane;
+        }
+        // SAFETY: lane 是元素整型常量；LLVMConstVector 按 lane 数构造同型向量常量。
+        let raw = unsafe {
+            let mut lanes = vec![lane.as_value_ref(); shape.lanes as usize];
+            LLVMConstVector(lanes.as_mut_ptr(), shape.lanes)
+        };
+        self.int_value(raw)
     }
 
     fn int_value(&self, raw: LLVMValueRef) -> IntValue<'ctx> {
@@ -412,12 +499,12 @@ impl<'a, 'ctx> FunctionRewriter<'a, 'ctx> {
     ) -> Option<IntValue<'ctx>> {
         let coeff = coeff & width_mask(width);
         if coeff == 0 {
-            return Some(self.const_int(value.get_type(), 0, width));
+            return Some(self.const_int(value.as_value_ref(), 0, width));
         }
         if coeff == 1 {
             return Some(value);
         }
-        let c = self.const_int(value.get_type(), coeff, width);
+        let c = self.const_int(value.as_value_ref(), coeff, width);
         self.builder.build_int_mul(value, c, name).ok()
     }
 
@@ -432,7 +519,7 @@ impl<'a, 'ctx> FunctionRewriter<'a, 'ctx> {
         if offset == 0 {
             return Some(value);
         }
-        let c = self.const_int(value.get_type(), offset, width);
+        let c = self.const_int(value.as_value_ref(), offset, width);
         self.builder.build_int_add(value, c, name).ok()
     }
 
@@ -447,14 +534,14 @@ impl<'a, 'ctx> FunctionRewriter<'a, 'ctx> {
         if offset == 0 {
             return Some(value);
         }
-        let c = self.const_int(value.get_type(), offset, width);
+        let c = self.const_int(value.as_value_ref(), offset, width);
         self.builder.build_int_sub(value, c, name).ok()
     }
 
     /// 构建 `Σ coeff_i * value_i + offset (mod 2^width)`。
     fn build_linear(
         &self,
-        ty: IntType<'ctx>,
+        like: LLVMValueRef,
         width: u32,
         terms: &[(IntValue<'ctx>, u128)],
         offset: u128,
@@ -478,7 +565,7 @@ impl<'a, 'ctx> FunctionRewriter<'a, 'ctx> {
         }
         let result = match acc {
             Some(value) => value,
-            None => self.const_int(ty, 0, width),
+            None => self.const_int(like, 0, width),
         };
         self.build_add_const(result, offset, width, &format!("{name}.res"))
     }
@@ -522,14 +609,13 @@ impl<'a, 'ctx> FunctionRewriter<'a, 'ctx> {
         }
         self.modified = true;
         let value = self.int_value(raw);
-        let ty = value.get_type();
         let mut result = value;
         if key.a != 1 {
-            let c = self.const_int(ty, key.a, width);
+            let c = self.const_int(raw, key.a, width);
             result = self.builder.build_int_mul(value, c, "ae.enc.mul").ok()?;
         }
         if key.b != 0 {
-            let c = self.const_int(ty, key.b, width);
+            let c = self.const_int(raw, key.b, width);
             result = self.builder.build_int_add(result, c, "ae.enc.add").ok()?;
         }
         let out_raw = result.as_value_ref();
@@ -547,9 +633,8 @@ impl<'a, 'ctx> FunctionRewriter<'a, 'ctx> {
         fallback_before: LLVMValueRef,
     ) -> Option<LLVMValueRef> {
         if let Some(c) = constant_int_value(raw, width) {
-            let ty = unsafe { IntType::new(LLVMTypeOf(raw)) };
             return Some(
-                self.const_int(ty, target.encode_const(c, width), width)
+                self.const_int(raw, target.encode_const(c, width), width)
                     .as_value_ref(),
             );
         }
@@ -595,7 +680,7 @@ impl<'a, 'ctx> FunctionRewriter<'a, 'ctx> {
             self.rekey_cache.insert(cache_key, raw);
             return Some(raw);
         }
-        let result = self.build_linear(ty, width, &[(value, p)], offset, "ae.rekey")?;
+        let result = self.build_linear(raw, width, &[(value, p)], offset, "ae.rekey")?;
         let out_raw = result.as_value_ref();
         self.encoded.insert(raw_key(out_raw), target);
         self.rekey_cache.insert(cache_key, out_raw);
@@ -639,7 +724,7 @@ impl<'a, 'ctx> FunctionRewriter<'a, 'ctx> {
         if let Some(&cached) = self.decode_cache.get(&raw_key(raw)) {
             return Some(cached);
         }
-        let (ty, width) = int_type_info(raw)?;
+        let width = int_shape(raw)?.elem_width;
         let anchor = self
             .anchor_after_value(raw)
             .or_else(|| Self::fallback_anchor(fallback_before))?;
@@ -650,7 +735,7 @@ impl<'a, 'ctx> FunctionRewriter<'a, 'ctx> {
         let value = self.int_value(raw);
         let mut result = self.build_sub_const(value, key.b, width, "ae.dec.sub")?;
         if key.a_inv != 1 {
-            let c = self.const_int(ty, key.a_inv, width);
+            let c = self.const_int(raw, key.a_inv, width);
             result = self.builder.build_int_mul(result, c, "ae.dec.mul").ok()?;
         }
         let plain = result.as_value_ref();
@@ -746,22 +831,16 @@ impl<'a, 'ctx> FunctionRewriter<'a, 'ctx> {
         true
     }
 
-    fn rewrite_add_sub(
-        &mut self,
-        raw: LLVMValueRef,
-        width: u32,
-        ty: IntType<'ctx>,
-        is_sub: bool,
-    ) -> bool {
+    fn rewrite_add_sub(&mut self, raw: LLVMValueRef, width: u32, is_sub: bool) -> bool {
         let op0 = unsafe { LLVMGetOperand(raw, 0) };
         let op1 = unsafe { LLVMGetOperand(raw, 1) };
-        let Some((_, w0)) = int_type_info(op0) else {
+        let Some(s0) = int_shape(op0) else {
             return false;
         };
-        let Some((_, w1)) = int_type_info(op1) else {
+        let Some(s1) = int_shape(op1) else {
             return false;
         };
-        if w0 != width || w1 != width {
+        if s0.elem_width != width || s1.elem_width != width || s0.lanes != s1.lanes {
             return false;
         }
         if (is_constant(op0) && constant_int_value(op0, width).is_none())
@@ -812,7 +891,7 @@ impl<'a, 'ctx> FunctionRewriter<'a, 'ctx> {
             return false;
         }
         self.modified = true;
-        let Some(result) = self.build_linear(ty, width, &terms, offset, "ae.addsub") else {
+        let Some(result) = self.build_linear(raw, width, &terms, offset, "ae.addsub") else {
             return false;
         };
         self.replace_with_encoded(raw, result, out_key)
@@ -822,7 +901,6 @@ impl<'a, 'ctx> FunctionRewriter<'a, 'ctx> {
         &mut self,
         raw: LLVMValueRef,
         width: u32,
-        ty: IntType<'ctx>,
         var_raw: LLVMValueRef,
         c: u128,
     ) -> bool {
@@ -849,22 +927,22 @@ impl<'a, 'ctx> FunctionRewriter<'a, 'ctx> {
             return false;
         }
         self.modified = true;
-        let Some(result) = self.build_linear(ty, width, &[(value, q)], offset, "ae.mulc") else {
+        let Some(result) = self.build_linear(raw, width, &[(value, q)], offset, "ae.mulc") else {
             return false;
         };
         self.replace_with_encoded(raw, result, out_key)
     }
 
-    fn rewrite_mul(&mut self, raw: LLVMValueRef, width: u32, ty: IntType<'ctx>) -> bool {
+    fn rewrite_mul(&mut self, raw: LLVMValueRef, width: u32) -> bool {
         let op0 = unsafe { LLVMGetOperand(raw, 0) };
         let op1 = unsafe { LLVMGetOperand(raw, 1) };
-        let Some((_, w0)) = int_type_info(op0) else {
+        let Some(s0) = int_shape(op0) else {
             return false;
         };
-        let Some((_, w1)) = int_type_info(op1) else {
+        let Some(s1) = int_shape(op1) else {
             return false;
         };
-        if w0 != width || w1 != width {
+        if s0.elem_width != width || s1.elem_width != width || s0.lanes != s1.lanes {
             return false;
         }
         let c0 = constant_int_value(op0, width);
@@ -873,10 +951,10 @@ impl<'a, 'ctx> FunctionRewriter<'a, 'ctx> {
             return false;
         }
         if let Some(c0) = c0 {
-            return self.rewrite_mul_const(raw, width, ty, op1, c0);
+            return self.rewrite_mul_const(raw, width, op1, c0);
         }
         if let Some(c1) = c1 {
-            return self.rewrite_mul_const(raw, width, ty, op0, c1);
+            return self.rewrite_mul_const(raw, width, op0, c1);
         }
         if is_constant(op0) || is_constant(op1) {
             return false;
@@ -916,13 +994,7 @@ impl<'a, 'ctx> FunctionRewriter<'a, 'ctx> {
         self.replace_with_encoded(raw, result, out_key)
     }
 
-    fn rewrite_not(
-        &mut self,
-        raw: LLVMValueRef,
-        width: u32,
-        ty: IntType<'ctx>,
-        operand_raw: LLVMValueRef,
-    ) -> bool {
+    fn rewrite_not(&mut self, raw: LLVMValueRef, width: u32, operand_raw: LLVMValueRef) -> bool {
         if is_constant(operand_raw) {
             return false;
         }
@@ -945,7 +1017,7 @@ impl<'a, 'ctx> FunctionRewriter<'a, 'ctx> {
                 }
                 self.modified = true;
                 let Some(result) =
-                    self.build_linear(ty, width, &[(value, coeff)], offset, "ae.not")
+                    self.build_linear(raw, width, &[(value, coeff)], offset, "ae.not")
                 else {
                     return false;
                 };
@@ -956,10 +1028,11 @@ impl<'a, 'ctx> FunctionRewriter<'a, 'ctx> {
 
     fn rewrite_select(&mut self, raw: LLVMValueRef, width: u32) -> bool {
         let cond = unsafe { LLVMGetOperand(raw, 0) };
-        let Some((_, cond_width)) = int_type_info(cond) else {
+        let Some(cond_shape) = int_shape(cond) else {
             return false;
         };
-        if cond_width != 1 {
+        // 条件可以是标量 i1，也可以是与数据同 lane 数的 <N x i1>。
+        if cond_shape.elem_width != 1 {
             return false;
         }
         if self.encoded.contains_key(&raw_key(cond)) {
@@ -968,13 +1041,17 @@ impl<'a, 'ctx> FunctionRewriter<'a, 'ctx> {
 
         let op_true = unsafe { LLVMGetOperand(raw, 1) };
         let op_false = unsafe { LLVMGetOperand(raw, 2) };
-        let Some((_ty, w_true)) = int_type_info(op_true) else {
+        let Some(s_true) = int_shape(op_true) else {
             return false;
         };
-        let Some((_, w_false)) = int_type_info(op_false) else {
+        let Some(s_false) = int_shape(op_false) else {
             return false;
         };
-        if w_true != width || w_false != width {
+        if s_true.elem_width != width
+            || s_false.elem_width != width
+            || s_true.lanes != s_false.lanes
+            || (cond_shape.lanes != 1 && cond_shape.lanes != s_true.lanes)
+        {
             return false;
         }
         if (is_constant(op_true) && constant_int_value(op_true, width).is_none())
@@ -1002,10 +1079,17 @@ impl<'a, 'ctx> FunctionRewriter<'a, 'ctx> {
 
     fn rewrite_trunc(&mut self, raw: LLVMValueRef, result_width: u32) -> bool {
         let src = unsafe { LLVMGetOperand(raw, 0) };
-        let Some((_, src_width)) = int_type_info(src) else {
+        let Some(src_shape) = int_shape(src) else {
             return false;
         };
-        if !is_eligible_width(src_width) || src_width <= result_width {
+        let Some(result_shape) = int_shape(raw) else {
+            return false;
+        };
+        let src_width = src_shape.elem_width;
+        if !is_eligible_width(src_width)
+            || src_width <= result_width
+            || src_shape.lanes != result_shape.lanes
+        {
             return false;
         }
         if is_constant(src) {
@@ -1064,15 +1148,19 @@ impl<'a, 'ctx> FunctionRewriter<'a, 'ctx> {
         }
         let op0 = unsafe { LLVMGetOperand(raw, 0) };
         let op1 = unsafe { LLVMGetOperand(raw, 1) };
-        let Some((ty, width)) = int_type_info(op0) else {
+        let Some(shape0) = int_shape(op0) else {
             self.decode_operands_boundary(raw);
             return;
         };
-        let Some((_, width1)) = int_type_info(op1) else {
+        let Some(shape1) = int_shape(op1) else {
             self.decode_operands_boundary(raw);
             return;
         };
-        if width1 != width || !is_eligible_width(width) {
+        let width = shape0.elem_width;
+        if shape1.elem_width != width
+            || shape0.lanes != shape1.lanes
+            || !is_eligible_width(width)
+        {
             self.decode_operands_boundary(raw);
             return;
         }
@@ -1096,7 +1184,6 @@ impl<'a, 'ctx> FunctionRewriter<'a, 'ctx> {
             self.decode_operands_boundary(raw);
             return;
         };
-        let _ = ty;
         unsafe {
             LLVMSetOperand(raw, 0, enc0);
             LLVMSetOperand(raw, 1, enc1);
@@ -1121,10 +1208,11 @@ impl<'a, 'ctx> FunctionRewriter<'a, 'ctx> {
             self.decode_operands_boundary(raw);
             return;
         }
-        let result_info = int_type_info(raw);
-        if let Some((ty, width)) = result_info
-            && is_eligible_width(width)
+        let result_info = int_shape(raw);
+        if let Some(shape) = result_info
+            && is_eligible_width(shape.elem_width)
         {
+            let width = shape.elem_width;
             let eligible_op = matches!(
                 opcode,
                 LLVMOpcode::LLVMAdd
@@ -1146,9 +1234,9 @@ impl<'a, 'ctx> FunctionRewriter<'a, 'ctx> {
             let flags_block = has_checked_flags && !self.cfg.poison_refinement_enabled;
             if eligible_op && pct_hit(self.cfg.encode_pct) && !flags_block {
                 let changed = match opcode {
-                    LLVMOpcode::LLVMAdd => self.rewrite_add_sub(raw, width, ty, false),
-                    LLVMOpcode::LLVMSub => self.rewrite_add_sub(raw, width, ty, true),
-                    LLVMOpcode::LLVMMul => self.rewrite_mul(raw, width, ty),
+                    LLVMOpcode::LLVMAdd => self.rewrite_add_sub(raw, width, false),
+                    LLVMOpcode::LLVMSub => self.rewrite_add_sub(raw, width, true),
+                    LLVMOpcode::LLVMMul => self.rewrite_mul(raw, width),
                     LLVMOpcode::LLVMShl => {
                         let op1 = unsafe { LLVMGetOperand(raw, 1) };
                         let shift = constant_int_value(op1, width);
@@ -1157,13 +1245,16 @@ impl<'a, 'ctx> FunctionRewriter<'a, 'ctx> {
                                 let shift = shift as u32;
                                 let coeff = (1u128 << shift) & width_mask(width);
                                 let op0 = unsafe { LLVMGetOperand(raw, 0) };
-                                let Some((_, w0)) = int_type_info(op0) else {
+                                let Some(shape0) = int_shape(op0) else {
                                     return self.decode_operands_boundary(raw);
                                 };
-                                if w0 != width || is_constant(op0) {
+                                if shape0.elem_width != width
+                                    || shape0.lanes != shape.lanes
+                                    || is_constant(op0)
+                                {
                                     false
                                 } else {
-                                    self.rewrite_mul_const(raw, width, ty, op0, coeff)
+                                    self.rewrite_mul_const(raw, width, op0, coeff)
                                 }
                             }
                             _ => false,
@@ -1176,9 +1267,9 @@ impl<'a, 'ctx> FunctionRewriter<'a, 'ctx> {
                         let op1 = unsafe { LLVMGetOperand(raw, 1) };
                         let all_ones = width_mask(width);
                         if constant_int_value(op0, width) == Some(all_ones) {
-                            self.rewrite_not(raw, width, ty, op1)
+                            self.rewrite_not(raw, width, op1)
                         } else if constant_int_value(op1, width) == Some(all_ones) {
-                            self.rewrite_not(raw, width, ty, op0)
+                            self.rewrite_not(raw, width, op0)
                         } else {
                             false
                         }

@@ -76,7 +76,7 @@ exclude = false
 - 声明函数、无基本块函数、指令数超过 `skip_total_insts` 的函数；
 - 含 `naked` / `returns_twice` 属性或 `rust_eh_personality` 的函数；
 - 位宽不在 `2..=128` 的标量整数指令（`i128` 的密钥与模逆使用 `u128` 计算）；
-- 向量、指针、浮点、`i1` 值（`i1` 比较结果保持明文）；
+- 指针、浮点、可缩放向量与 `i1` 值（`i1` 比较结果保持明文）；
 - 带 `nsw` / `nuw` 标志的加减乘、移位与 `trunc` 指令（`poison_refinement_enabled = false` 时保持原指令并按边界解码操作数；`trunc` 若保留原有标志作用在编码操作数上会错误引入 poison）；
 - 带 `samesign` 标志的 `icmp`（`poison_refinement_enabled = false` 或非 `eq/ne` 时保持原指令与标志，按边界解码操作数，避免编码改变符号位后产生错误 poison）；
 - 未命中 `encode_pct` 抽样的可编码运算/转换候选，或达到 `max_replaced_insts` 后的非 `icmp eq/ne` 指令（`icmp eq/ne` 只要存在已编码操作数仍按编码域比较改写）。
@@ -91,6 +91,10 @@ exclude = false
 - 不可达块：只做边界解码，不改写其中的非 PHI 指令。
 
 边界块中定义的值只有在紧跟定义、且插入点不在 pad 指令之前时才可被其它块带入编码域；PHI 入边仍由 `fix_phi_incoming` 统一解码。
+
+## 向量
+
+定长整数向量（`<N x iT>`）与标量共用同一套公式：同一仿射密钥逐 lane 作用，`add` / `sub` / `mul` / `not` / 常量 `shl` / `trunc` / `select` 均按 lane 封闭。常量操作数必须能表示为 splat（全部 lane 相同），否则按边界解码；向量 `icmp eq/ne` 输出 `<N x i1>` 保持明文；`select` 的条件可以是标量 `i1` 或与数据同 lane 数的 `<N x i1>`。
 
 ## Poison refinement
 
