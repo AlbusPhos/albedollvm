@@ -404,15 +404,17 @@ unsafe fn downgrade_call_arg_alignment(
     }
 }
 
-/// 沿 GEP/PHI/select 等指针派生链，降级所有超自然对齐的 Load/Store align 及
+/// 沿 GEP/PHI/select 等指针派生链，降级所有超自然对齐的内存访问 align 及
 /// 调用参数 align 属性，避免对仅自然对齐的 Lazy 堆缓冲区提出高对齐假设。
+///
+/// 仅用 `visited` 防环，不限制链深度：深层 GEP/select/phi 链上的高对齐访问
+/// 与浅层同样会产生未对齐访问 UB。
 unsafe fn downgrade_pointer_alignment(
     value_ref: LLVMValueRef,
     natural_align: u32,
     visited: &mut FxHashSet<usize>,
-    depth: usize,
 ) {
-    if depth > MAX_GEP_ESCAPE_DEPTH || !visited.insert(value_ref as usize) {
+    if !visited.insert(value_ref as usize) {
         return;
     }
     let mut users = Vec::new();
@@ -424,12 +426,19 @@ unsafe fn downgrade_pointer_alignment(
         });
         for user in users {
             match LLVMGetInstructionOpcode(user) {
-                LLVMOpcode::LLVMLoad | LLVMOpcode::LLVMStore => {
+                // `LLVMGetAlignment` / `LLVMSetAlignment` 对 load/store、
+                // atomicrmw/cmpxchg 读取/改写各自的 align 字段。
+                LLVMOpcode::LLVMLoad
+                | LLVMOpcode::LLVMStore
+                | LLVMOpcode::LLVMAtomicRMW
+                | LLVMOpcode::LLVMAtomicCmpXchg => {
                     if LLVMGetAlignment(user) > natural_align {
                         LLVMSetAlignment(user, natural_align as c_uint);
                     }
                 }
                 LLVMOpcode::LLVMCall | LLVMOpcode::LLVMInvoke => {
+                    // memcpy/memset 的 align 是实参上的参数属性（C API 不支持对其
+                    // 使用 LLVMGetAlignment），与普通调用参数属性一并降级。
                     downgrade_call_arg_alignment(user, value_ref, natural_align);
                 }
                 LLVMOpcode::LLVMGetElementPtr
@@ -441,7 +450,7 @@ unsafe fn downgrade_pointer_alignment(
                 | LLVMOpcode::LLVMFreeze => {
                     let ty = LLVMTypeOf(user);
                     if !ty.is_null() && LLVMGetTypeKind(ty) == LLVMTypeKind::LLVMPointerTypeKind {
-                        downgrade_pointer_alignment(user, natural_align, visited, depth + 1);
+                        downgrade_pointer_alignment(user, natural_align, visited);
                     }
                 }
                 _ => {}
@@ -1244,7 +1253,6 @@ impl ModulePass for SliceObfuscationPass {
                                     call_val_ref,
                                     natural_align,
                                     &mut align_visited,
-                                    0,
                                 );
                             }
                         } else {
@@ -1283,7 +1291,6 @@ impl ModulePass for SliceObfuscationPass {
                                     call_val_ref,
                                     natural_align,
                                     &mut align_visited,
-                                    0,
                                 );
                             }
                         }
