@@ -1,12 +1,14 @@
 [rust_toolchain]
-toolchain = "stable"                # 必须与所启用的 llvm* 特性匹配；stub_mem_builtins 需含 rust-src 的 nightly
+toolchain = "stable"                # 必须与所启用的 llvm* 特性匹配；stub_mem_builtins 需安装 rust-src（stable 亦可）
 target = "x86_64-unknown-linux-gnu" # 可选，目标三元组：如 x86_64-unknown-linux-gnu / aarch64-apple-darwin
 target_dir = "/tmp/albedollvm" # 必须是当前平台支持的绝对路径（非 Windows 仅 POSIX；Windows 额外支持盘符 / UNC），不得含 NUL / 空段 / `.` / `..` 段；非法值回退默认临时目录（别名 build_dir）
+allocator = "talc"             # talc | libc | std，默认 talc
+talc_heap_size = 4194304       # talc 静态堆大小（4096..=1073741824，默认 4 MiB；别名 heap_size）
 
 [rust_remove_panic]
 enabled = true
 mode = "exit"            # trap | exit
-exit_code = 101          # 仅 exit 模式使用；POSIX 只保留低 8 位
+exit_code = 101          # 仅 exit 模式使用；越界告警并截断到 0..=255
 redirect_indirect = false # 把保留的 panic 声明的间接引用重定向到内部终止桩
 
 [remove_leak]
@@ -46,9 +48,11 @@ exclude = true             # 在 core 中单独为 rpp64 排除 basic_block_spli
 # 纯切分与边纠缠通常成对启用：-C passes=bbs,cfe（bbs 先切分，cfe 再守卫无条件 br）。
 [slice_obfuscation]
 enabled = true
+stack_budget = 4096      # 单函数栈解密最大字节预算（上限 65536，越界截断；0 表示全部使用 Lazy 静态堆模式）
 other_pct = 20
 other_pct_wide = 0        # 16/32/64/128-bit 元素的未命中抽样概率 (%)；0 仅抽样 8-bit
 max_bytes = 4096         # 单个常量参与混淆的最大字节数；0 表示不限制
+other_level = 1          # other_pct / other_pct_wide 命中时使用的混淆等级（0..=3，越界截断）
 
 [[slice_obfuscation.rules]]
 name = "SoE2ESecret"
@@ -96,14 +100,14 @@ other_pct = 100
 whitelist = "strict"       # strict | extra | off：系统库白名单强制程度
 resolve_dso_local = false # 是否解析 dso_local 外部声明
 resolve_delay_load = false # 是否解析 COFF delayed-load 槽（__imp_load_*）
-# stub_mem_builtins = false        # 转发 rust-src 的 compiler_builtins::mem 实现
+# stub_mem_builtins = false        # 转发 rust-src 的 compiler_builtins::mem 实现（工具链须安装 rust-src，stable 亦可）
 # resolve_math_intrinsics = false  # 启用后由解析桩按需加载 libm；-nostartfiles 场景需保留 -lc
 # 注意：动态符号必须先通过「系统 C ABI 白名单」入口闸门（见 assets/symbols/ 与 cargo xtask symbols）
 
 [anti_disassembly]
 enabled = true
 other_pct = 55             # 未命中 target_func 规则时的函数抽样概率 (%)
-insert_count_max = 5       # 入口之外的额外中间注入点上限；0 表示仅入口注入
+insert_count_max = 5       # 入口之外的额外中间注入点上限；0 表示不追加中间注入点
 insert_pct = 50            # 已选中函数追加中间注入点的概率 (%)
 asm_count = 2              # anti_disassembly!(count = ...) 每个注入点的 gadget 数量
 asm_garbage = 12           # anti_disassembly!(garbage = ...) 垃圾字节基准大小
@@ -123,6 +127,6 @@ enabled = true
 other_pct = 55             # 未命中 target_func 规则时的函数抽样概率 (%)
 skip_total_insts = 20000    # 函数原始指令数超过此值整函数跳过（0 表示跳过所有非空函数）
 max_replaced_insts = 4096  # 单函数最多成功替换的原始候选指令数
-inst_pct = 80              # 候选二元/比较指令参与纯 MBA 替换的概率 (%)
+inst_pct = 80              # 候选二元/比较/select 指令参与纯 MBA 替换的概率 (%)
 simd_enabled = true        # 是否启用整数向量（SIMD）指令的 MBA 替换
 poison_refinement_enabled = true # 是否允许移除 nsw/nuw/disjoint 标志做合法 poison refinement

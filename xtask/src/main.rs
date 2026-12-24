@@ -8,6 +8,8 @@
 
 // xtask/src/main.rs
 
+//! `cargo xtask` 入口：符号资产维护与 CI 定向测试计划子命令。
+
 mod ci;
 mod symbols;
 
@@ -22,7 +24,7 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Maintain the resolve_declare system C ABI whitelist.
+    /// 维护 resolve_declare 的系统 C ABI 白名单。
     Symbols {
         #[command(subcommand)]
         command: symbols::SymbolsCommand,

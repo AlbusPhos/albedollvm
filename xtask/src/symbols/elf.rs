@@ -8,6 +8,8 @@
 
 // xtask/src/symbols/elf.rs
 
+//! ELF / NDK 系统库导出符号抓取与过滤。
+
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::ErrorKind;
@@ -101,7 +103,7 @@ pub(crate) fn collect_extra_dir(dir: &Path, max_skipped: usize) -> Result<Collec
     )
 }
 
-/// 扫描 Android NDK 的 sysroot：bionic 等价于 Android 的 resolver 范围。
+/// 递归扫描 Android NDK 中路径包含 `sysroot` 的共享库并收集 ELF C ABI 符号。
 pub(crate) fn collect_ndk(root: &Path, max_skipped: usize) -> Result<CollectedSymbols> {
     if !root.is_dir() {
         bail!("Android NDK 目录不存在: {}", root.display());
@@ -224,7 +226,8 @@ fn collect_elf_file(path: &Path, symbols: &mut BTreeSet<String>, stats: &mut Sca
     }
 }
 
-/// 对齐 `lib-unknown-sys` 的 `finalize` 条件：排除 TLS、地址 0、受限可见性与非法 binding。
+/// 对齐 `lib-unknown-sys` 的 `finalize` 条件：排除未定义、local、common、TLS、
+/// 地址 0、受限可见性与非法 binding。
 fn resolver_can_resolve(symbol: &object::Symbol<'_, '_>) -> bool {
     if symbol.is_undefined() || symbol.is_local() || symbol.is_common() {
         return false;

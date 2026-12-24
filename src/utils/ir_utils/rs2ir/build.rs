@@ -212,7 +212,8 @@ fn command_label(cmd: &Command) -> String {
 /// 带超时执行命令并收集 stdout / stderr。
 ///
 /// 管道由独立线程读取避免子进程写满缓冲区阻塞；超时后终止子进程，错误信息包含
-/// stderr 尾部；正常退出时返回与 [`Command::output`] 等价的 [`Output`]。
+/// stderr 尾部；正常退出时返回已捕获的 `Output` 字段（管道读取线程有 5 秒宽限，
+/// 孙进程仍持有管道写端时可能提前放弃 join）。
 pub(super) fn run_command_with_timeout(
     cmd: &mut Command,
     timeout: Duration,

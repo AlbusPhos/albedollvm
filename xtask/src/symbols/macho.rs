@@ -8,6 +8,8 @@
 
 // xtask/src/symbols/macho.rs
 
+//! Mach-O 系统库导出符号抓取、名称归一与过滤。
+
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::ErrorKind;

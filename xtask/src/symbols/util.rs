@@ -8,6 +8,8 @@
 
 // xtask/src/symbols/util.rs
 
+//! 符号抓取公共工具：扫描配置、跳过数量上限、C ABI 名称过滤与原子写出资产。
+
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -16,7 +18,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use anyhow::{Context, Result, bail, ensure};
 
 /// 单个数据源默认允许跳过的最大文件数；解析失败不受此阈值豁免。
-/// 每类数据源的实际情况不同，可由 `cargo xtask symbols fetch --max-skipped-files` 覆盖。
+/// 三类数据源共享该默认上限，可由 `cargo xtask symbols fetch --max-skipped-files` 统一覆盖。
 pub(crate) const MAX_SKIPPED_FILES: usize = 64;
 
 /// 单个数据源扫描 / 解析统计。

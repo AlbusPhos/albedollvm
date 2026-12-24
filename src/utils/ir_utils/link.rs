@@ -48,8 +48,10 @@ struct DiscardValueNamesGuard {
 
 impl DiscardValueNamesGuard {
     fn suspend(ctx_ref: LLVMContextRef) -> Self {
+        // SAFETY: ctx_ref 是调用方传入的当前存活 LLVMContext 指针；只读查询值名丢弃开关。
         let previous = unsafe { LLVMContextShouldDiscardValueNames(ctx_ref) };
         if previous != 0 {
+            // SAFETY: 同一存活上下文；仅临时关闭值名丢弃，Drop 时按 previous 恢复。
             unsafe {
                 LLVMContextSetDiscardValueNames(ctx_ref, 0);
             }
@@ -61,6 +63,7 @@ impl DiscardValueNamesGuard {
 impl Drop for DiscardValueNamesGuard {
     fn drop(&mut self) {
         if self.previous != 0 {
+            // SAFETY: self.ctx_ref 在 guard 生命周期内保持存活；恢复进入前保存的开关值。
             unsafe {
                 LLVMContextSetDiscardValueNames(self.ctx_ref, self.previous);
             }
@@ -82,6 +85,7 @@ fn parse_ir_module<'ctx>(
     let ir_bytes = &ir_buf.as_bytes()[..ir_buf.len() - 1];
     let mem_buf = MemoryBuffer::create_from_memory_range(ir_bytes, "obf_ir");
 
+    // SAFETY: target_module 是当前存活的宿主模块引用；只读获取其所属上下文指针。
     let ctx_ref = unsafe { LLVMGetModuleContext(target_module.as_mut_ptr()) };
     let _discard_guard = DiscardValueNamesGuard::suspend(ctx_ref);
     let src_mod = context
@@ -128,8 +132,20 @@ fn parse_ir_module<'ctx>(
 ///
 /// ThinLTO 的 `GlobalValue::getGUID()` 要求定义已分配 GUID，否则 release 构建
 /// 可能 SIGSEGV 或报 `expected function definition X to have an associated value info`。
-unsafe fn ensure_guid_metadata(ctx_ref: LLVMContextRef, value_ref: LLVMValueRef, kind: u32) {
-    // 调用方保证 `value_ref` 与 `ctx_ref` 属于同一存活上下文，且为 GlobalObject 定义。
+///
+/// # Safety
+/// `ctx_ref` 必须是当前存活的 `LLVMContext`，且 `value_ref` 是同一上下文中存活、
+/// 非空的 `GlobalObject`（函数或全局变量）定义；`kind` 须为已注册的元数据种类 ID，
+/// `file_name` 在调用期间有效。函数仅在缺失时向该值附加 `!guid` 元数据，不修改常量池。
+unsafe fn ensure_guid_metadata(
+    ctx_ref: LLVMContextRef,
+    value_ref: LLVMValueRef,
+    kind: u32,
+    file_name: &[u8],
+    local_linkage: bool,
+) {
+    // SAFETY: 调用方保证 value_ref 与 ctx_ref 属于同一存活上下文且为 GlobalObject 定义；
+    // 缺失元数据时仅向该值写入新建节点，不触碰常量池唯一化表。
     unsafe {
         if !LLVMGetMetadata(value_ref, kind).is_null() {
             return;
@@ -140,7 +156,7 @@ unsafe fn ensure_guid_metadata(ctx_ref: LLVMContextRef, value_ref: LLVMValueRef,
             return;
         }
         let name = std::slice::from_raw_parts(name_ptr as *const u8, name_len);
-        let guid = guid_for_name(name);
+        let guid = guid_for_global(name, local_linkage, file_name);
         let i64_ty = LLVMInt64TypeInContext(ctx_ref);
         if i64_ty.is_null() {
             return;
@@ -161,7 +177,26 @@ unsafe fn ensure_guid_metadata(ctx_ref: LLVMContextRef, value_ref: LLVMValueRef,
     }
 }
 
-/// LLVM `GlobalValue::getGUID()` 使用 `MD5Hash(name)`：MD5 摘要前 8 字节按小端解释为 u64。
+/// 按 LLVM `GlobalValue::getGlobalIdentifier` 语义计算 GUID：
+/// 外部链接取本地名称 MD5 低 64 位；`Internal` / `Private` 先拼接源文件名与非空判定后的
+/// 分隔符 `;`，并去除名称前导 `\x01`。
+fn guid_for_global(name: &[u8], local_linkage: bool, file_name: &[u8]) -> u64 {
+    let name = name.strip_prefix(b"\x01").unwrap_or(name);
+    if !local_linkage {
+        return guid_for_name(name);
+    }
+    let mut identifier = Vec::with_capacity(file_name.len() + 1 + name.len());
+    if file_name.is_empty() {
+        identifier.extend_from_slice(b"<unknown>");
+    } else {
+        identifier.extend_from_slice(file_name);
+    }
+    identifier.push(b';');
+    identifier.extend_from_slice(name);
+    guid_for_name(&identifier)
+}
+
+/// LLVM `getGUIDAssumingExternalLinkage` 对全局标识串取 `MD5Hash`：前 8 字节按小端解释为 u64。
 ///
 /// LLVM 的 `Result.low()` 直接读取前 8 字节小端，不对 0 做映射。
 fn guid_for_name(name: &[u8]) -> u64 {
@@ -307,16 +342,20 @@ fn md5(input: &[u8]) -> [u8; 16] {
 /// 直接在源值上设置可随 IRMover 一并搬运。`LLVMGlobalSetMetadata` 仅接受
 /// `GlobalObject`（函数 / 全局变量），`GlobalAlias` 不在 C API 覆盖范围内。
 fn ensure_definition_guids(src_mod: &Module<'_>, ctx_ref: LLVMContextRef, guid_kind: u32) {
+    let file_name = src_mod.get_source_file_name().to_bytes();
+    // SAFETY: 迭代器与原始值引用均源自调用方传入的存活 Module，调用期间不释放模块；
+    // ensure_guid_metadata 仅向同上下文 GlobalObject 补充元数据，不修改常量池。
     unsafe {
-        // 本块内迭代器与原始值引用均源自有效 Module，调用期间不释放模块。
         for func in src_mod.get_functions() {
             if func.count_basic_blocks() > 0 {
-                ensure_guid_metadata(ctx_ref, func.as_value_ref(), guid_kind);
+                let local = matches!(func.get_linkage(), Linkage::Internal | Linkage::Private);
+                ensure_guid_metadata(ctx_ref, func.as_value_ref(), guid_kind, file_name, local);
             }
         }
         for global in src_mod.get_globals() {
             if global.get_initializer().is_some() {
-                ensure_guid_metadata(ctx_ref, global.as_value_ref(), guid_kind);
+                let local = matches!(global.get_linkage(), Linkage::Internal | Linkage::Private);
+                ensure_guid_metadata(ctx_ref, global.as_value_ref(), guid_kind, file_name, local);
             }
         }
     }
@@ -340,28 +379,26 @@ fn collect_internalize_targets(
 ) -> (Vec<String>, Vec<String>) {
     let mut functions = Vec::new();
     let mut globals = Vec::new();
-    unsafe {
-        for func in src_mod.get_functions() {
-            if func.count_basic_blocks() > 0
-                && should_internalize_linkage(func.get_linkage())
-                && let Ok(name) = func.get_name().to_str()
-                && target_module
-                    .get_function(name)
-                    .is_none_or(|f| f.count_basic_blocks() == 0)
-            {
-                functions.push(name.to_owned());
-            }
+    for func in src_mod.get_functions() {
+        if func.count_basic_blocks() > 0
+            && should_internalize_linkage(func.get_linkage())
+            && let Ok(name) = func.get_name().to_str()
+            && target_module
+                .get_function(name)
+                .is_none_or(|f| f.count_basic_blocks() == 0)
+        {
+            functions.push(name.to_owned());
         }
-        for gv in src_mod.get_globals() {
-            if gv.get_initializer().is_some()
-                && should_internalize_linkage(gv.get_linkage())
-                && let Ok(name) = gv.get_name().to_str()
-                && target_module
-                    .get_global(name)
-                    .is_none_or(|g| g.get_initializer().is_none())
-            {
-                globals.push(name.to_owned());
-            }
+    }
+    for gv in src_mod.get_globals() {
+        if gv.get_initializer().is_some()
+            && should_internalize_linkage(gv.get_linkage())
+            && let Ok(name) = gv.get_name().to_str()
+            && target_module
+                .get_global(name)
+                .is_none_or(|g| g.get_initializer().is_none())
+        {
+            globals.push(name.to_owned());
         }
     }
     (functions, globals)
@@ -370,6 +407,8 @@ fn collect_internalize_targets(
 /// 链接源模块到宿主模块；`LLVMLinkModules2` 接管并销毁源模块。
 fn link_modules_owned(target_module: &Module<'_>, src_mod: Module<'_>) -> Result<(), String> {
     let dst_ref: LLVMModuleRef = target_module.as_mut_ptr();
+    // SAFETY: dst_ref 来自调用方持有的存活宿主模块；src_mod 通过 forget 交出所有权，
+    // 由 LLVMLinkModules2 接管并在成功或失败时销毁，避免 inkwell Drop 二次释放。
     unsafe {
         let src_ref: LLVMModuleRef = src_mod.as_mut_ptr();
         // LLVMLinkModules2 接管并销毁 src_ref，forget 避免 inkwell Drop 二次释放。
@@ -386,6 +425,7 @@ fn apply_internalize(target_module: &Module<'_>, functions: &[String], globals: 
     for name in functions {
         if let Some(func) = target_module.get_function(name) {
             func.set_linkage(Linkage::Internal);
+            // SAFETY: func 是宿主模块中存活的 FunctionValue，刚设为内部链接；仅写 DLL 存储类。
             unsafe {
                 LLVMSetDLLStorageClass(
                     func.as_value_ref(),
@@ -397,6 +437,7 @@ fn apply_internalize(target_module: &Module<'_>, functions: &[String], globals: 
     for name in globals {
         if let Some(gv) = target_module.get_global(name) {
             gv.set_linkage(Linkage::Internal);
+            // SAFETY: gv 是宿主模块中存活的 GlobalVariable，刚设为内部链接；仅写 DLL 存储类。
             unsafe {
                 LLVMSetDLLStorageClass(
                     gv.as_value_ref(),
@@ -407,7 +448,10 @@ fn apply_internalize(target_module: &Module<'_>, functions: &[String], globals: 
     }
 }
 
-/// 将 LLVM IR 文本解析并链接到 `target_module`。
+/// 将 LLVM IR 文本解析并链接到 `target_module`，成功后按 `options` 收敛链接属性。
+///
+/// 空 IR 直接返回 `Ok(())` 且不修改模块；解析、布局/triple 校验或链接失败返回错误，
+/// 链接失败时目标模块可能已被部分改写，调用方应保守作废分析。
 pub(crate) fn link_ir_to_module(
     target_module: &Module<'_>,
     ir_str: impl Into<String>,
@@ -421,7 +465,9 @@ pub(crate) fn link_ir_to_module(
     let context = target_module.get_context();
     let src_mod = parse_ir_module(context, target_module, ir_str)?;
 
+    // SAFETY: target_module 是调用方持有的存活宿主模块；只读获取其所属上下文指针。
     let ctx_ref = unsafe { LLVMGetModuleContext(target_module.as_mut_ptr()) };
+    // SAFETY: ctx_ref 属于同一存活上下文；字面量 `guid` 长度 4 有效，仅注册并取回元数据种类 ID。
     let guid_kind = unsafe { LLVMGetMDKindIDInContext(ctx_ref, c"guid".as_ptr(), 4) };
     ensure_definition_guids(&src_mod, ctx_ref, guid_kind);
 
@@ -485,6 +531,22 @@ mod tests {
         assert_eq!(
             guid_for_name(b"abc"),
             u64::from_le_bytes(md5(b"abc")[..8].try_into().expect("MD5 摘要固定 16 字节"))
+        );
+        assert_eq!(
+            guid_for_global(b"foo", false, b"mod.rs"),
+            guid_for_name(b"foo")
+        );
+        assert_eq!(
+            guid_for_global(b"foo", true, b"mod.rs"),
+            guid_for_name(b"mod.rs;foo")
+        );
+        assert_eq!(
+            guid_for_global(b"foo", true, b""),
+            guid_for_name(b"<unknown>;foo")
+        );
+        assert_eq!(
+            guid_for_global(b"\x01foo", false, b""),
+            guid_for_name(b"foo")
         );
     }
 }

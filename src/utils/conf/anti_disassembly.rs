@@ -11,8 +11,9 @@
 //! `[anti_disassembly]` 配置段：反反汇编模板注入；函数选择复用
 //! [`super::target_func::TargetFuncConfig`]，未命中规则时由 `other_pct` 决定。
 //!
-//! 只要函数被选中并通过安全门控，入口注入始终执行；`insert_count_max` /
-//! `insert_pct` 只控制入口之外的额外中间注入点。
+//! 入口块通过安全检查时执行入口注入；入口块不满足条件时，`entry_required = true`
+//! 跳过整函数，`false` 仅尝试中间注入点。`insert_count_max` / `insert_pct` 只控制
+//! 入口之外的额外中间注入点。
 
 use serde::Deserialize;
 
@@ -27,21 +28,22 @@ const MAX_INSERT_COUNT: usize = 128;
 
 /// `target_func` 规则中 `anti_disassembly` 的专有覆盖配置。
 ///
-/// 未设置的字段回退到全局 `[anti_disassembly]` 配置；`enabled` 与 `other_pct`
-/// 只属于全局 Pass 配置。
+/// 未设置的字段回退到全局 `[anti_disassembly]` 配置；`enabled`、`other_pct` 与
+/// `entry_required` 只属于全局 Pass 配置。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AntiDisassemblyRuleConfig {
-    /// 入口之外的额外中间注入点上限（不含入口注入）。
+    /// 入口之外的额外中间注入点上限（不含入口注入）；`0` 表示不追加中间注入点，
+    /// 允许范围 `0..=128`，越界截断。
     #[serde(deserialize_with = "crate::utils::conf::clamped_de::opt_usize")]
     pub insert_count_max: Option<usize>,
-    /// 已选中的函数追加中间注入点的概率 (0..=100)。
+    /// 已选中的函数追加中间注入点的概率 (0..=100)，仅 `insert_count_max > 0` 时生效。
     #[serde(deserialize_with = "crate::utils::conf::clamped_de::opt_u8")]
     pub insert_pct: Option<u8>,
-    /// 传给 `anti_disassembly!(count = ...)` 的每个注入点 gadget 数量。
+    /// 传给 `anti_disassembly!(count = ...)` 的每个注入点 gadget 数量，允许范围 `1..=8`。
     #[serde(deserialize_with = "crate::utils::conf::clamped_de::opt_u8")]
     pub asm_count: Option<u8>,
-    /// 传给 `anti_disassembly!(garbage = ...)` 的垃圾字节基准大小。
+    /// 传给 `anti_disassembly!(garbage = ...)` 的垃圾字节基准大小，允许范围 `1..=64`。
     #[serde(deserialize_with = "crate::utils::conf::clamped_de::opt_u8")]
     pub asm_garbage: Option<u8>,
 }
@@ -117,20 +119,21 @@ impl AntiDisassemblyRuleConfig {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AntiDisassemblyConfig {
+    /// 是否启用该 Pass（关闭时输出跳过日志并返回）。
     pub enabled: bool,
     /// 未命中 target_func 规则的函数参与注入的概率 (0..=100)。
     #[serde(deserialize_with = "crate::utils::conf::clamped_de::u8")]
     pub other_pct: u8,
-    /// 入口之外的额外中间注入点上限；`0` 表示仅入口注入。
+    /// 入口之外的额外中间注入点上限；`0` 表示不追加中间注入点，允许范围 `0..=128`，越界截断。
     #[serde(deserialize_with = "crate::utils::conf::clamped_de::usize")]
     pub insert_count_max: usize,
-    /// 已选中的函数追加中间注入点的概率 (0..=100)。
+    /// 已选中的函数追加中间注入点的概率 (0..=100)，仅 `insert_count_max > 0` 时生效。
     #[serde(deserialize_with = "crate::utils::conf::clamped_de::u8")]
     pub insert_pct: u8,
-    /// 传给 `anti_disassembly!(count = ...)` 的每个注入点 gadget 数量。
+    /// 传给 `anti_disassembly!(count = ...)` 的每个注入点 gadget 数量，允许范围 `1..=8`。
     #[serde(deserialize_with = "crate::utils::conf::clamped_de::u8")]
     pub asm_count: u8,
-    /// 传给 `anti_disassembly!(garbage = ...)` 的垃圾字节基准大小。
+    /// 传给 `anti_disassembly!(garbage = ...)` 的垃圾字节基准大小，允许范围 `1..=64`。
     #[serde(deserialize_with = "crate::utils::conf::clamped_de::u8")]
     pub asm_garbage: u8,
     /// 入口块不满足注入条件时是否跳过整函数（默认 `true`；`false` 时仅放弃入口

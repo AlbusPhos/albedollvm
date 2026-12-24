@@ -25,7 +25,9 @@ pub(crate) enum ResolveFailure {
     ReturnNull,
 }
 
-/// 生成支持多候选名回退的动态符号解析桩源码（候选顺序依次尝试）。
+/// 生成支持多候选名回退的动态符号解析桩源码，返回 `(源码, 解析函数名)`。
+///
+/// 候选顺序依次尝试；所有候选为空或被过滤时返回两个空字符串；`level` 为混淆等级。
 pub(crate) fn resolve_sym_multi<S: AsRef<str>>(
     syms: &[S],
     level: u8,

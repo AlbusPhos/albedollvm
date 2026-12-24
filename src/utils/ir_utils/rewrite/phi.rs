@@ -19,11 +19,18 @@ use llvm_pass::llvm_sys::core::{
 use llvm_pass::llvm_sys::prelude::{LLVMBasicBlockRef, LLVMValueRef};
 
 /// 获取 PHI 前驱块的可插桩终结符（排除空块与 `catchswitch`）。
+///
+/// # Safety
+///
+/// `phi_inst` 须为存活 `LLVMContext` 中的有效 PHI 指令，`incoming_idx` 须小于其
+/// incoming 数量；调用期间 PHI、所属函数的前驱块与终结指令不得被删除或改写。
 #[inline]
 pub(crate) unsafe fn get_phi_incoming_terminator(
     phi_inst: LLVMValueRef,
     incoming_idx: c_uint,
 ) -> Option<(LLVMBasicBlockRef, LLVMValueRef)> {
+    // SAFETY: phi_inst 为有效存活 PHI 且 incoming_idx 在 incoming 范围内，
+    // LLVMGetIncomingBlock 返回同一函数内存活块，终结符查询只读 CFG。
     unsafe {
         let incoming_bb = LLVMGetIncomingBlock(phi_inst, incoming_idx);
         if incoming_bb.is_null() {

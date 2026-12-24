@@ -8,6 +8,9 @@
 
 // src/utils/mod.rs
 
+//! 插件共享工具：配置加载（`conf`）、LLVM IR 改写与 rs2ir 基础设施（`ir_utils`）
+//! 与日志后端（`logger`）。
+
 pub(crate) mod conf;
 pub(crate) mod ir_utils;
 pub(crate) mod logger;

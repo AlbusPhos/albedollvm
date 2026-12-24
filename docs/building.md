@@ -17,7 +17,7 @@ Albedollvm 通过 Cargo 特性选择 LLVM 主版本，支持 LLVM 21 ~ 23，默�
 - `inkwell` 及与版本匹配的 `llvm-sys` 互操作层始终启用。
 - 当前绑定的 LLVM 主版本可通过 `llvm_pass::LLVM_VERSION_MAJOR` 获取。
 - 插件、宿主 `opt` / `rustc` 与 `[rust_toolchain] toolchain` 三者的 LLVM 主版本必须一致（该约束实际用于启用 rs2ir 的 Pass 及其运行期桩）。
-- 使用依赖 `rs2ir` 的 Pass（`slice_obfuscation`、`resolve_declare`、`control_flow_entanglement` 谓词桩、`control_flow_flattening` PRNG helper、`anti_disassembly` 模板）时，`[rust_toolchain] toolchain` 的 LLVM 主版本必须与插件一致；启用 `stub_mem_builtins` 或需要 `-Z build-std` 回退（如目标标准库未安装的交叉构建）时，还需在该工具链安装 `rust-src`。
+- 使用依赖 `rs2ir` 的 Pass（`slice_obfuscation`、`resolve_declare`、`control_flow_entanglement` 谓词桩、`control_flow_flattening` PRNG helper、`anti_disassembly` 模板）时，`[rust_toolchain] toolchain` 的 LLVM 主版本必须与插件一致；启用 `stub_mem_builtins` 或需要 `-Z build-std` 回退（如目标标准库未安装的交叉构建）时，还需在该工具链安装 `rust-src`（`stub_mem_builtins` 等内部编译路径会注入 `RUSTC_BOOTSTRAP=1`，stable 工具链亦可）。
 
 ## 构建命令
 
@@ -47,7 +47,7 @@ LLVM_SYS_221_PREFIX=/opt/llvm-22 \
 - `mem_builtins` 缓存读取时校验非空、包含 `define` 特征与至少一个期望的 mem/str 符号；进程内只缓存成功结果，失败可重试。
 - cargo 构建与 `rustc --print sysroot` / `--print target-libdir` 等探测命令统一带 600 秒超时；超时终止子进程并在错误中附带 stderr 尾部。
 - `OLLVM_TEST_TARGET` 必须通过 Target Triple 正则校验（拒绝路径分隔符、`..`、绝对路径等），非法值记录警告并忽略，回退到配置 `target` 或宿主。
-- 链接临时 IR 前为源模块的函数与全局变量定义直接写入 `!guid`；GUID 与 LLVM `GlobalValue::getGUID()` 对齐，取符号名 MD5 摘要前 8 字节的小端 u64（不把 0 映射为 1）。
+- 链接临时 IR 前为源模块的函数与全局变量定义直接写入 `!guid`；GUID 与 LLVM `GlobalValue::getGUID()` 对齐：外部链接取名称 MD5 摘要前 8 字节的小端 u64（不把 0 映射为 1），`Internal` / `Private` 链接先去除名称前导 `\x01` 并拼接源文件名与 `;` 后再取 MD5 低 64 位。
 
 ## 符号资产构建期校验
 

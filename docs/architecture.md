@@ -45,6 +45,7 @@ rustc -Z llvm-plugins=... -C passes=<pass>
 │   ├── architecture.md               # 本文件
 │   ├── building.md                   # LLVM 版本、构建与 CI
 │   ├── configuration.md              # 配置查找顺序与全局配置语义
+│   ├── cross-compile-windows.md       # 用户工程交叉编译到 Windows 的步骤与限制
 │   ├── roadmap.md                    # 版本规划
 │   ├── sponsorship.md                # 赞助说明
 │   ├── testing.md                    # 测试体系与常用命令

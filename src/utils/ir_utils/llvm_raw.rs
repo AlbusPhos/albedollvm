@@ -31,6 +31,7 @@ impl RawBuilder {
     /// 调用前提：`ctx_ref` 必须是当前线程存活的 `LLVMContext`；`as_raw()` 返回的
     /// 指针只能在 `self` 存活期间、与该上下文一致地使用，不得跨线程或在 `Drop` 后继续持有。
     pub(crate) fn new(ctx_ref: LLVMContextRef) -> Option<Self> {
+        // SAFETY: ctx_ref 是调用方保证存活的 LLVMContext；返回的非空 builder 归属该上下文。
         let raw = unsafe { LLVMCreateBuilderInContext(ctx_ref) };
         (!raw.is_null()).then_some(Self { raw })
     }
@@ -40,6 +41,7 @@ impl RawBuilder {
     /// 调用前提：`inst` 必须非空且是与构建器同一 LLVMContext 中的存活指令；定位后到下次
     /// 定位之间不得删除该指令。
     pub(crate) fn position_before(&self, inst: LLVMValueRef) {
+        // SAFETY: self.raw 属于存活上下文，inst 为同上下文存活指令；定位后调用方维持其存活。
         unsafe {
             LLVMPositionBuilderBefore(self.raw, inst);
         }
@@ -53,6 +55,7 @@ impl RawBuilder {
 
 impl Drop for RawBuilder {
     fn drop(&mut self) {
+        // SAFETY: self.raw 由 new 创建且尚未释放，Drop 独占释放且上下文仍存活。
         unsafe {
             LLVMDisposeBuilder(self.raw);
         }
@@ -71,6 +74,8 @@ impl RawOperandBundle {
     /// bundle 使用期间存活；`tag` 为 ASCII 字节串，长度由 `tag.len()` 指定，
     /// 不要求 NUL 终止。
     pub(crate) fn new(tag: &[u8], args: &mut [LLVMValueRef]) -> Option<Self> {
+        // SAFETY: tag 与 args 指针/长度在调用期间有效，args 值属于同一存活上下文；
+        // 非空返回的 bundle 归该上下文所有。
         let raw = unsafe {
             LLVMCreateOperandBundle(
                 tag.as_ptr() as *const c_char,
@@ -90,6 +95,7 @@ impl RawOperandBundle {
 
 impl Drop for RawOperandBundle {
     fn drop(&mut self) {
+        // SAFETY: self.raw 由 new 创建且尚未释放，Drop 独占释放且上下文仍存活。
         unsafe {
             LLVMDisposeOperandBundle(self.raw);
         }

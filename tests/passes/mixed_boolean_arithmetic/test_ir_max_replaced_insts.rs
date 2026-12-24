@@ -40,7 +40,7 @@ fn run() {
     );
     let budget = func_region(&ir, "budget");
     assert!(
-        logs.contains("函数 budget 完成 MBA 指令替换: 1 条二元/比较运算"),
+        logs.contains("函数 budget 完成 MBA 指令替换: 1 条二元/比较/select 运算"),
         "max_replaced_insts = 1 应只替换 1 条候选:\n{logs}"
     );
     assert!(
@@ -71,7 +71,7 @@ fn run() {
     );
     let budget_rule = func_region(&ir_rule, "budget");
     assert!(
-        logs_rule.contains("函数 budget 完成 MBA 指令替换: 2 条二元/比较运算"),
+        logs_rule.contains("函数 budget 完成 MBA 指令替换: 2 条二元/比较/select 运算"),
         "规则覆盖 max_replaced_insts = 2 应允许替换 2 条候选:\n{logs_rule}"
     );
     assert!(

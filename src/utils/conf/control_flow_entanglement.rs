@@ -20,7 +20,7 @@ use crate::pwarn;
 /// 函数原始基本块数超过该值时整函数跳过的默认安全阈值。
 pub(crate) const SKIP_TOTAL_BLOCKS: usize = 4096;
 
-/// 内部固定假块拓扑（rich 档）：每条受守卫边生成的垃圾块数量范围。
+/// 内部固定假块拓扑（rich 档）：未命中真实块假边时，每条受守卫边生成的克隆垃圾块数量范围。
 pub(crate) const BOGUS_MIN_BLOCKS: usize = 1;
 pub(crate) const BOGUS_MAX_BLOCKS: usize = 3;
 /// 假块簇追加额外真实出口的概率 (%)。
@@ -49,21 +49,30 @@ pub enum PredLevel {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ControlFlowEntanglementRuleConfig {
+    /// 规则覆盖的函数原始基本块数跳过阈值；`0` 表示无上限。
     #[serde(deserialize_with = "crate::utils::conf::clamped_de::opt_usize")]
     pub skip_total_blocks: Option<usize>,
+    /// 规则覆盖的单函数新增块预算上限；`0` 表示不处理站点。
     #[serde(deserialize_with = "crate::utils::conf::clamped_de::opt_usize")]
     pub max_added_blocks: Option<usize>,
+    /// 规则覆盖的无条件 `br` 普通谓词守卫概率（0..=100）。
     #[serde(deserialize_with = "crate::utils::conf::clamped_de::opt_u8")]
     pub uncond_pct: Option<u8>,
+    /// 规则覆盖的不透明谓词强度层级。
     pub pred_level: Option<PredLevel>,
+    /// 规则覆盖的真实块假边概率（0..=100）。
     #[serde(deserialize_with = "crate::utils::conf::clamped_de::opt_u8")]
     pub real_block_pct: Option<u8>,
+    /// 规则覆盖的条件分支纠缠概率（0..=100）。
     #[serde(deserialize_with = "crate::utils::conf::clamped_de::opt_u8")]
     pub cond_br_pct: Option<u8>,
+    /// 规则覆盖的 switch 目标 trampoline 纠缠概率（0..=100）。
     #[serde(deserialize_with = "crate::utils::conf::clamped_de::opt_u8")]
     pub switch_pct: Option<u8>,
+    /// 规则覆盖的 invoke 正常后继纠缠概率（0..=100）。
     #[serde(deserialize_with = "crate::utils::conf::clamped_de::opt_u8")]
     pub invoke_pct: Option<u8>,
+    /// 规则覆盖的语义双胞胎分支概率（0..=100）。
     #[serde(deserialize_with = "crate::utils::conf::clamped_de::opt_u8")]
     pub twin_pct: Option<u8>,
 }
@@ -129,9 +138,11 @@ impl ControlFlowEntanglementRuleConfig {
     }
 }
 
+/// `[control_flow_entanglement]` 顶层配置。
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ControlFlowEntanglementConfig {
+    /// 是否启用该 Pass（关闭时输出跳过日志并返回）。
     pub enabled: bool,
     /// 未命中 target_func 规则的函数参与纠缠的概率 (0..=100)。
     #[serde(deserialize_with = "crate::utils::conf::clamped_de::u8")]
@@ -145,6 +156,7 @@ pub struct ControlFlowEntanglementConfig {
     /// 无条件 `br` 未被 `twin_pct` 命中时参与普通谓词守卫的概率 (0..=100)。
     #[serde(deserialize_with = "crate::utils::conf::clamped_de::u8")]
     pub uncond_pct: u8,
+    /// 不透明谓词强度层级（`fast` / `medium` / `heavy` / `mixed` 按 4:2:1 加权）。
     pub pred_level: PredLevel,
     /// 每条受守卫边的假分支使用同函数内真实基本块作为目标的概率 (0..=100)。
     #[serde(deserialize_with = "crate::utils::conf::clamped_de::u8")]

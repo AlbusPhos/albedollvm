@@ -8,6 +8,10 @@
 
 // src/utils/conf/rust_toolchain.rs
 
+//! `[rust_toolchain]` 配置：rs2ir 使用的 Rust 工具链、目标、构建目录、分配器与堆大小校验。
+//!
+//! 字段默认值、别名与归一规则见 `docs/configuration.md`；校验只在 `finalize()` 中告警并就地修正。
+
 use super::TAG;
 use crate::pwarn;
 use regex::Regex;
@@ -16,13 +20,13 @@ use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// 合法工具链名：安全字符集 `[A-Za-z0-9._-]{1,64}`，首字符不得为 `-` / `+` / `.`，
-/// 末字符不得为 `.`，并直接拒绝 `.` 与 `..`。
+/// 合法工具链名（校验前先裁剪空白并剥离最多一个前导 `+`）：
+/// 安全字符集 `[A-Za-z0-9._-]{1,64}`，剥离后首字符不得为 `-` / `.`，末字符不得为 `.`，
+/// 并直接拒绝 `.` 与 `..`。
 ///
-/// 允许自定义工具链名（如 `my-toolchain`），因此不再限定 `stable` / `nightly-日期` /
-/// `X.Y[.Z]` 形式；是否存在该工具链由 `rustup` / `rustc` 在运行期裁决。字符集与长度
-/// 限制保证名称可作为单个 argv 传给 `cargo +<toolchain>`，不会引入空白、控制字符、
-/// 选项前缀或路径段 `.` / `..`。名称仍以单个 argv 传递，不拼进 shell。
+/// 允许自定义工具链名（如 `my-toolchain`），是否存在由 `rustup` / `rustc` 在运行期裁决。
+/// 字符集与长度限制保证名称可作为单个 argv 传给 `cargo +<toolchain>`，不会引入选项前缀或路径段；
+/// 名称始终以单个 argv 传递，不拼进 shell。
 static TOOLCHAIN_REGEX: LazyLock<Regex> = LazyLock::new(|| {
     // 首字符不含 `.`，末字符不含 `.`；中间仍允许 `.`（`1.98.0`）。
     Regex::new(r"^[A-Za-z0-9_](?:[A-Za-z0-9._-]{0,62}[A-Za-z0-9_-])?$")
@@ -42,14 +46,15 @@ static TARGET_REGEX: LazyLock<Regex> = LazyLock::new(|| {
 #[serde(default, deny_unknown_fields)]
 pub struct RustToolchainConfig {
     /// 用于 `rs2ir` 动态生成 LLVM IR 的 Rust 工具链版本（LLVM 主版本必须与
-    /// 当前启用的 `llvm*` 特性 / `llvm_pass::LLVM_VERSION_MAJOR` 一致）
+    /// 当前启用的 `llvm*` 特性 / `llvm_pass::LLVM_VERSION_MAJOR` 一致）；可带首尾空白
+    /// 与单个前导 `+`，校验前裁剪/剥离。
     pub toolchain: String,
     /// 可选：目标平台三元组（`--target`）
     pub target: Option<String>,
     /// 必须是当前宿主平台支持的绝对路径（非 Windows 仅 POSIX；Windows 额外支持盘符 / UNC），
     /// 不得包含 NUL、空段或 `.` / `..` 段；空格、非 ASCII 与 `+` / `@` 等普通字符允许；
-    /// 非法时回退默认临时目录（`/tmp/albedollvm/...` 或 `C:\albedollvm\...`），
-    /// 默认是临时目录下的 `albedollvm/target_YYYY_MM_DD`
+    /// 非法时回退默认临时目录（`/tmp/albedollvm/...` 或 `C:\albedollvm\...`）；
+    /// 默认是临时目录下的 `albedollvm/target_YYYY_MM_DD`（别名 `build_dir`）。
     #[serde(alias = "build_dir")]
     pub target_dir: String,
     /// 可选：内存分配器策略（`"talc"` | `"libc"` | `"std"`），默认 `"talc"`
@@ -90,20 +95,27 @@ impl RustToolchainConfig {
     pub const DEFAULT_TALC_HEAP_SIZE: usize = 4 * 1024 * 1024;
 
     pub(super) fn finalize(&mut self) {
-        let trimmed_tc = self.toolchain.trim().trim_start_matches('+');
-        if trimmed_tc.is_empty() {
-            self.toolchain = "stable".to_owned();
-        } else if !Self::is_valid_toolchain(trimmed_tc) {
-            let fallback = "stable".to_owned();
+        let trimmed_raw = self.toolchain.trim();
+        if trimmed_raw.is_empty() {
             pwarn!(
                 TAG,
-                "[rust_toolchain] toolchain（长度 {} 字节）未通过工具链名校验（允许 [A-Za-z0-9._-]，最长 64 字节，首字符不得为 `-` / `+` / `.`，末字符不得为 `.`，且不得为 `.` / `..`），已回退为 '{}'。",
-                self.toolchain.len(),
-                fallback
+                "[rust_toolchain] toolchain 为空或仅含空白，已回退为 'stable'。"
             );
-            self.toolchain = fallback;
-        } else if trimmed_tc.len() != self.toolchain.len() {
-            self.toolchain = trimmed_tc.to_owned();
+            self.toolchain = "stable".to_owned();
+        } else {
+            let trimmed_tc = trimmed_raw.strip_prefix('+').unwrap_or(trimmed_raw);
+            if !Self::is_valid_toolchain(trimmed_tc) {
+                let fallback = "stable".to_owned();
+                pwarn!(
+                    TAG,
+                    "[rust_toolchain] toolchain（长度 {} 字节）未通过工具链名校验（允许首尾空白与单个前导 `+` 并在校验前剥离；其余须为 [A-Za-z0-9._-]，最长 64 字节，首字符不得为 `-` / `.`，末字符不得为 `.`，且不得为 `.` / `..`），已回退为 '{}'。",
+                    self.toolchain.len(),
+                    fallback
+                );
+                self.toolchain = fallback;
+            } else if trimmed_tc.len() != self.toolchain.len() {
+                self.toolchain = trimmed_tc.to_owned();
+            }
         }
 
         if let Some(raw_target) = &self.target {
@@ -114,7 +126,7 @@ impl RustToolchainConfig {
                 let fallback = None;
                 pwarn!(
                     TAG,
-                    "[rust_toolchain] target（长度 {} 字节）未通过目标三元组正则校验，已回退为 {:?}。",
+                    "[rust_toolchain] target（长度 {} 字节）未通过目标三元组校验（正则、通道前缀与路径段约束），已回退为 {:?}。",
                     raw_target.len(),
                     fallback
                 );
@@ -219,7 +231,7 @@ impl RustToolchainConfig {
     /// 校验是否为当前宿主平台支持的绝对路径（非 Windows 仅 POSIX；Windows 额外支持盘符 / UNC）。
     ///
     /// 按 [`Path`] 语义判定绝对性，并要求根之下至少一个路径段，且不含 NUL、空段与 `.` / `..` 段；
-    /// 空格、非 ASCII 等普通字符不再受限。
+    /// 空格、非 ASCII 等普通字符允许。
     #[inline]
     pub fn is_valid_target_dir(s: &str) -> bool {
         target_dir_segments(s).is_some_and(|segments| {
@@ -268,7 +280,7 @@ fn default_target_dir() -> String {
     if RustToolchainConfig::is_valid_target_dir(&candidate) {
         return candidate;
     }
-    // temp_dir 含空格 / 非 ASCII 等非法段时退回到固定 ASCII 路径。
+    // `temp_dir()` 不是当前宿主支持的合法绝对路径（或含空段 / `.` / `..` / NUL）时回退固定路径。
     if cfg!(windows) {
         format!(r"C:\albedollvm\{date_dir}")
     } else {
@@ -296,7 +308,8 @@ fn target_dir_root_len(path: &str) -> Option<usize> {
     )
 }
 
-/// 去除绝对路径末尾的一个平台分隔符；根路径本身保持不变。
+/// 去除绝对路径末尾的平台分隔符；根路径或不满足“至少一个路径段”校验的路径返回 `None`。
+/// 实现循环移除尾随分隔符，合法输入至少保留一个根外路径段。
 fn normalize_absolute_target_dir(path: &str) -> Option<String> {
     let root_len = target_dir_root_len(path)?;
     if !RustToolchainConfig::is_valid_target_dir(path) {
@@ -374,6 +387,26 @@ mod tests {
             assert_eq!(
                 cfg.talc_heap_size(),
                 RustToolchainConfig::DEFAULT_TALC_HEAP_SIZE
+            );
+        }
+
+        let mut padded = RustToolchainConfig {
+            toolchain: "  +nightly-2026-04-02  ".to_owned(),
+            ..Default::default()
+        };
+        padded.finalize();
+        assert_eq!(padded.toolchain(), "nightly-2026-04-02");
+
+        for invalid in ["++nightly-2026-04-02", "+", "   "] {
+            let mut cfg = RustToolchainConfig {
+                toolchain: invalid.to_owned(),
+                ..Default::default()
+            };
+            cfg.finalize();
+            assert_eq!(
+                cfg.toolchain(),
+                "stable",
+                "非法 toolchain 应回退 stable: {invalid}"
             );
         }
 

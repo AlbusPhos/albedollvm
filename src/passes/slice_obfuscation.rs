@@ -8,6 +8,10 @@
 
 // src/passes/slice_obfuscation.rs
 
+//! 常量数组混淆 Pass：按规则匹配模块内常量数组并改写为运行期解密调用，支持
+//! 栈/Lazy 模式、对齐降级与 operand bundle 安全判定；配置见 `[slice_obfuscation]`
+//! 与 `docs/passes/slice_obfuscation.md`。
+
 use std::ffi::{CStr, c_char, c_uint};
 
 use llvm_pass::inkwell::module::Linkage;
@@ -82,7 +86,14 @@ struct Candidate<'ctx> {
 }
 
 /// 解析 128-bit `ConstantInt`（兼容无符号十进制与补码负数字符串输出）
+///
+/// # Safety
+///
+/// `elem_val` 必须是当前存活 `LLVMContext` 中的有效常量值引用；函数只打印
+/// 文本并立即释放返回字符串，不修改 IR 或常量池。
 unsafe fn parse_const_i128(elem_val: LLVMValueRef) -> Option<u128> {
+    // SAFETY: elem_val 是调用方保证存活的 LLVM 常量值；LLVMPrintValueToString
+    // 返回的新分配字符串仅只读解析，并在返回前由 LLVMDisposeMessage 释放。
     unsafe {
         let msg_ptr = LLVMPrintValueToString(elem_val);
         if msg_ptr.is_null() {
@@ -111,16 +122,20 @@ unsafe fn parse_const_i128(elem_val: LLVMValueRef) -> Option<u128> {
 /// `ConstantArray` 表示，因此必须同时接受两种数组常量。
 fn extract_const_data_array(array: ArrayValue<'_>) -> Option<(Vec<u8>, u8)> {
     let array_ref = array.as_value_ref();
+    // SAFETY: array_ref 来自存活的 ArrayValue，LLVMIsAConstantDataArray 仅做只读类型判定。
     let is_data_array = unsafe { !LLVMIsAConstantDataArray(array_ref).is_null() };
+    // SAFETY: 同一存活常量数组引用，LLVMIsAConstantArray 仅做只读类型判定，不修改常量池。
     let is_constant_array = unsafe { !LLVMIsAConstantArray(array_ref).is_null() };
     if !is_data_array && !is_constant_array {
         return None;
     }
 
+    // SAFETY: array_ref 是已确认的常量数组，LLVMTypeOf/LLVMGetElementType 只读查询其类型。
     let elem_ty = unsafe { LLVMGetElementType(LLVMTypeOf(array_ref)) };
     if elem_ty.is_null() {
         return None;
     }
+    // SAFETY: elem_ty 是上一步非空类型查询结果，属于当前存活 Context，仅只读查询类型种类。
     let elem_kind = unsafe { LLVMGetTypeKind(elem_ty) };
     let is_fp = matches!(
         elem_kind,
@@ -129,6 +144,7 @@ fn extract_const_data_array(array: ArrayValue<'_>) -> Option<(Vec<u8>, u8)> {
             | LLVMTypeKind::LLVMDoubleTypeKind
     );
     let bit_width: u8 = match elem_kind {
+        // SAFETY: elem_kind 已确认为整数类型且 elem_ty 非空存活，仅只读查询整数位宽。
         LLVMTypeKind::LLVMIntegerTypeKind => match unsafe { LLVMGetIntTypeWidth(elem_ty) } {
             8 => 8,
             16 => 16,
@@ -159,6 +175,9 @@ fn extract_const_data_array(array: ArrayValue<'_>) -> Option<(Vec<u8>, u8)> {
     let elem_bytes = usize::from(bit_width / 8);
     let mut raw_bytes = Vec::with_capacity(elem_count as usize * elem_bytes);
 
+    // SAFETY: array_ref 是当前模块中存活的常量数组，idx 在 [0, elem_count)
+    // 合法范围内；LLVMGetAggregateElement/类型查询继承同一 Context，常量构造经
+    // LLVMConstBitCast 等合法接口完成，不破坏常量池唯一化表或 Use 链。
     unsafe {
         for idx in 0..elem_count {
             let elem_val = LLVMGetAggregateElement(array_ref, idx as c_uint);
@@ -232,6 +251,7 @@ fn collect_instruction_users(global_ref: LLVMValueRef) -> (Vec<LLVMValueRef>, bo
     let mut inst_users = Vec::new();
     let mut seen_users = FxHashSet::default();
     let mut all_direct_inst = true;
+    // SAFETY: global_ref 是当前模块中存活的常量全局量；仅只读遍历其 Use/User 与 ConstantExpr 链，不修改 IR。
     unsafe {
         for_each_user(global_ref, |user| {
             if !LLVMIsAInstruction(user).is_null() {
@@ -257,6 +277,13 @@ fn collect_instruction_users(global_ref: LLVMValueRef) -> (Vec<LLVMValueRef>, bo
 /// 将指令操作数中直接引用或经 `ConstantExpr` 间接引用的常量替换为运行期值。
 /// `call_val_ref` 为解密调用结果，作为 `ConstantExpr` 物化的运行期叶子。
 // 参数较多用于直接传递日志上下文，避免为单一调用点引入额外结构体。
+///
+/// # Safety
+///
+/// `user` 须为当前存活模块内指令，`global_ref`、`call_val_ref` 与可选
+/// `raw_builder` 同属存活 `LLVMContext` 且插入点有效；函数会改写 `user` 操作数
+/// 并插入物化指令，不修改常量池唯一化节点。
+// 参数较多用于直接传递常量改写上下文，避免为单一调用点引入额外结构体。
 #[allow(clippy::too_many_arguments)]
 unsafe fn replace_uses_with_runtime_value(
     user: LLVMValueRef,
@@ -268,10 +295,14 @@ unsafe fn replace_uses_with_runtime_value(
     module: &ModuleRef<'_>,
     global_name: &str,
 ) -> usize {
+    // SAFETY: user 是当前存活模块内指令，global_ref 与 call_val_ref 同属该存活
+    // Context；replace_instruction_operand 仅改写 user 的直接操作数。
     let mut replaced = unsafe { replace_instruction_operand(user, global_ref, call_val_ref) };
     if seen_exprs.is_empty() {
         return replaced;
     }
+    // SAFETY: user 为存活指令，idx 遍历于操作数范围；raw_builder 若存在已定位
+    // 到 user 前，物化仅插入新指令并通过 LLVMSetOperand 改写操作数。
     unsafe {
         let num_ops = LLVMGetNumOperands(user);
         for idx in 0..num_ops {
@@ -323,7 +354,14 @@ unsafe fn replace_uses_with_runtime_value(
 
 /// 判断 ConstantExpr 是否已无任何存活使用者（其用户也全部为死亡的 ConstantExpr）。
 /// LLVM 常量池不会回收未使用的 ConstantExpr，其操作数 Use 仍会挂在全局量上。
+///
+/// # Safety
+///
+/// `expr_ref` 必须是当前存活模块/上下文中的有效 ConstantExpr 引用，遍历期间
+/// 不会被释放；函数只读遍历 Use/User 链，`visiting` 仅记录当前递归路径。
 unsafe fn constant_expr_is_dead(expr_ref: LLVMValueRef, visiting: &mut FxHashSet<usize>) -> bool {
+    // SAFETY: expr_ref 为当前存活常量表达式；visiting 防止递归成环，Use/User
+    // 查询均为只读且不修改 Use 链或常量池。
     unsafe {
         if !visiting.insert(expr_ref as usize) {
             return false;
@@ -347,7 +385,14 @@ unsafe fn constant_expr_is_dead(expr_ref: LLVMValueRef, visiting: &mut FxHashSet
 }
 
 /// 判断 `value_ref` 的剩余引用是否全部来自不再被任何指令/全局使用的 ConstantExpr。
+///
+/// # Safety
+///
+/// `value_ref` 必须是当前存活模块/上下文中的有效 LLVM 值引用，遍历期间其 Use
+/// 链不被修改；函数只读遍历 Use 与 ConstantExpr 递归链。
 unsafe fn has_only_dead_const_expr_uses(value_ref: LLVMValueRef) -> bool {
+    // SAFETY: value_ref 是当前存活值引用；只读遍历其 Use 链，递归调用的
+    // constant_expr_is_dead 仅查询 ConstantExpr Use，不改写任何节点。
     unsafe {
         let mut use_ref = LLVMGetFirstUse(value_ref);
         if use_ref.is_null() {
@@ -403,15 +448,32 @@ struct AlignWalk {
 }
 
 /// `align` 枚举属性 KindID（找不到时返回 0）。
+///
+/// # Safety
+///
+/// 必须在已初始化的 LLVM 进程中调用；函数仅按静态属性名只读查询枚举属性名表，
+/// 不接收或保留外部指针，也不修改 LLVM 状态。
 unsafe fn align_attr_kind() -> c_uint {
+    // SAFETY: b"align" 是长度 5 的静态字面量，调用期间地址有效；在已初始化
+    // LLVM 中查询属性名表为只读操作。
     unsafe { LLVMGetEnumAttributeKindForName(b"align".as_ptr() as *const c_char, 5) }
 }
 
+/// 查询指定字节属性名对应的枚举属性 kind（未识别返回 0）。
+///
+/// # Safety
+///
+/// 必须在已初始化的 LLVM 进程中调用；`name` 的字节指针与长度须在调用期间
+/// 有效，函数只读查询属性名表，不保留指针、不修改 LLVM 状态。
 unsafe fn enum_attr_kind(name: &[u8]) -> c_uint {
+    // SAFETY: name 切片由调用方保证在调用期间有效；LLVM 仅按 name.len()
+    // 读取且不保留指针，查询只读属性名表。
     unsafe { LLVMGetEnumAttributeKindForName(name.as_ptr() as *const c_char, name.len()) }
 }
 
 fn abi_sensitive_kinds() -> [c_uint; 4] {
+    // SAFETY: 四个静态字节字面量在调用期间地址有效且长度正确；
+    // enum_attr_kind 只读查询属性名表，不修改 LLVM 状态。
     unsafe {
         [
             enum_attr_kind(b"byval"),
@@ -422,7 +484,15 @@ fn abi_sensitive_kinds() -> [c_uint; 4] {
     }
 }
 
+/// 返回枚举属性的 kind；空属性或字符串属性没有枚举 kind，返回 `None`。
+///
+/// # Safety
+///
+/// `attr` 必须是当前存活 `LLVMContext` 返回的有效属性引用（允许为空指针，
+/// 函数会判空）；仅只读查询属性形态与 kind，不修改属性表或常量池。
 unsafe fn attr_kind_of(attr: LLVMAttributeRef) -> Option<c_uint> {
+    // SAFETY: attr 由调用方保证为存活 Context 中的属性引用或空指针；先判空
+    // 再调用只读的 LLVMIsStringAttribute/LLVMGetEnumAttributeKind。
     unsafe {
         if attr.is_null() || LLVMIsStringAttribute(attr) != 0 {
             None
@@ -434,6 +504,11 @@ unsafe fn attr_kind_of(attr: LLVMAttributeRef) -> Option<c_uint> {
 
 /// 枚举某一属性索引上的全部属性。类型属性（`byval` / `sret` 等）不能靠
 /// `LLVMGet*EnumAttribute` 按 kind 查到，必须整表比对 kind。
+///
+/// # Safety
+///
+/// `value` 必须是当前存活模块/Context 中的有效函数或调用指令引用（允许为空，
+/// 函数会判空返回 `false`），`idx` 为合法属性索引；仅只读枚举属性不改写 IR。
 unsafe fn index_has_kind(
     value: LLVMValueRef,
     idx: LLVMAttributeIndex,
@@ -443,6 +518,8 @@ unsafe fn index_has_kind(
     if value.is_null() || kind == 0 {
         return false;
     }
+    // SAFETY: value 非空且为当前存活函数或调用指令，idx 合法；按查询到的 count
+    // 分配缓冲区并由 LLVMGet*Attributes* 填充，全程只读。
     unsafe {
         let count = if on_call {
             LLVMGetCallSiteAttributeCount(value, idx)
@@ -463,12 +540,20 @@ unsafe fn index_has_kind(
 }
 
 /// 实参（调用点或被调声明）是否带有不能换成栈/堆缓冲区的 ABI 属性。
+///
+/// # Safety
+///
+/// `call_inst` 与 `callee_fn` 须属于同一存活模块/Context（`callee_fn` 可为空
+/// 表示非直接函数调用），`arg_idx` 为合法实参索引且 `arg_idx + 1` 不越界；
+/// 函数只读查询调用点与被调声明的属性。
 unsafe fn arg_is_abi_sensitive(
     call_inst: LLVMValueRef,
     callee_fn: LLVMValueRef,
     arg_idx: u32,
 ) -> bool {
     let attr_idx = (arg_idx + 1) as LLVMAttributeIndex;
+    // SAFETY: call_inst 与 callee_fn 为当前存活模块/Context 内的调用指令与函数值
+    // （可为空）；attr_idx 由合法 arg_idx 计算，index_has_kind 只读枚举属性。
     unsafe {
         abi_sensitive_kinds().into_iter().any(|kind| {
             index_has_kind(call_inst, attr_idx, kind, true)
@@ -477,7 +562,15 @@ unsafe fn arg_is_abi_sensitive(
     }
 }
 
+/// 读取调用点指定实参的 `align` 属性值；属性缺失或无法识别名字时返回 0。
+///
+/// # Safety
+///
+/// `call_inst` 必须是当前存活模块/Context 中的有效调用指令，`arg_idx` 为合法
+/// 实参索引（`arg_idx + 1` 不越界）；函数只读查询调用点属性，不修改 IR。
 unsafe fn callsite_align(call_inst: LLVMValueRef, arg_idx: u32) -> u32 {
+    // SAFETY: call_inst 为存活调用指令；属性 kind 查询只读，按合法属性索引
+    // 读取调用点枚举属性不修改属性表。
     unsafe {
         let kind = align_attr_kind();
         if kind == 0 {
@@ -493,10 +586,18 @@ unsafe fn callsite_align(call_inst: LLVMValueRef, arg_idx: u32) -> u32 {
     }
 }
 
+/// 读取被调函数声明指定参数位置的 `align` 属性值；无声明或属性时返回 0。
+///
+/// # Safety
+///
+/// `callee_fn` 可为空，非空时必须是当前存活模块/Context 中的有效函数引用，
+/// `arg_idx + 1` 为合法参数属性索引；函数只读查询声明参数属性。
 unsafe fn callee_align(callee_fn: LLVMValueRef, arg_idx: u32) -> u32 {
     if callee_fn.is_null() {
         return 0;
     }
+    // SAFETY: callee_fn 已判空且为存活函数引用；属性 kind 与索引合法，
+    // LLVMGetEnumAttributeAtIndex/GetEnumAttributeValue 仅只读查询。
     unsafe {
         let kind = align_attr_kind();
         if kind == 0 {
@@ -512,7 +613,14 @@ unsafe fn callee_align(callee_fn: LLVMValueRef, arg_idx: u32) -> u32 {
     }
 }
 
-/// 把调用点（以及更高的声明）align 改成 `new_align`，但保留属性本身。
+/// 将调用点实参的 `align` 属性值改为 `new_align`；被调声明对应参数若已有更高
+/// `align`，也一并降低，两边都保留属性项并替换为新枚举属性值。
+///
+/// # Safety
+///
+/// `ctx` 须为存活 `LLVMContext`；`call_inst`、`callee_fn` 须同属该上下文
+/// 的存活模块（`callee_fn` 可为空），`arg_idx + 1` 为合法参数属性索引。
+/// 函数会改写调用点与被调声明的 `align` 属性，二者必须是可变的存活 IR 节点。
 unsafe fn set_call_arg_align(
     ctx: LLVMContextRef,
     call_inst: LLVMValueRef,
@@ -520,6 +628,9 @@ unsafe fn set_call_arg_align(
     arg_idx: u32,
     new_align: u32,
 ) {
+    // SAFETY: ctx 为当前存活上下文（已判空），call_inst 与 callee_fn 属于同一
+    // 存活模块/Context；attr_idx 合法，新建枚举属性并替换调用点/被调声明的
+    // align 属性，不触碰常量池或 Use 链。
     unsafe {
         let kind = align_attr_kind();
         if kind == 0 || ctx.is_null() || new_align == 0 {
@@ -542,13 +653,23 @@ unsafe fn set_call_arg_align(
     }
 }
 
-/// 只删除高于 `natural_align` 的普通 align 属性；不提升、也不动等于或更低的承诺。
+/// 只删除高于 `natural_align` 的实参 `align` 属性（包括调用点与 `callee_fn`
+/// 声明对应参数上的属性）；不提升、也不动等于或更低的承诺。
+///
+/// # Safety
+///
+/// `call_inst` 与 `callee_fn` 须属于同一存活模块/上下文（`callee_fn` 可为空），
+/// `arg_idx + 1` 为合法参数属性索引；函数会从调用点及被调声明移除指定的
+/// `align` 枚举属性，相关指令与声明必须是可写的存活 IR 节点。
 unsafe fn remove_overaligned_call_arg(
     call_inst: LLVMValueRef,
     callee_fn: LLVMValueRef,
     arg_idx: u32,
     natural_align: u32,
 ) {
+    // SAFETY: call_inst 与 callee_fn 同属当前存活模块/Context（callee_fn 可空）；
+    // attr_idx 合法，只移除调用点和被调声明参数上高于 natural_align 的 align
+    // 属性，不修改其他属性或 IR。
     unsafe {
         let kind = align_attr_kind();
         if kind == 0 {
@@ -572,10 +693,18 @@ unsafe fn remove_overaligned_call_arg(
     }
 }
 
+/// 判断类型是否直接或经向量/数组元素携带指针地址。
+///
+/// # Safety
+///
+/// `ty` 可为空（函数返回 `false`），非空时必须是当前存活 `LLVMContext` 中的
+/// 有效类型引用；递归只读查询类型种类与元素类型，不修改常量池。
 unsafe fn type_carries_address(ty: LLVMTypeRef) -> bool {
     if ty.is_null() {
         return false;
     }
+    // SAFETY: ty 已判空且来自存活 Context；LLVMGetTypeKind/LLVMGetElementType
+    // 只读遍历类型结构，不修改类型或常量池。
     unsafe {
         match LLVMGetTypeKind(ty) {
             LLVMTypeKind::LLVMPointerTypeKind => true,
@@ -590,10 +719,18 @@ unsafe fn type_carries_address(ty: LLVMTypeRef) -> bool {
     }
 }
 
+/// 判断类型是否为整数或整数元素构成的（可伸缩）向量。
+///
+/// # Safety
+///
+/// `ty` 可为空（函数返回 `false`），非空时须为当前存活 Context 中的有效类型
+/// 引用；仅只读查询类型种类与元素类型，不修改类型或常量池。
 unsafe fn type_is_integer(ty: LLVMTypeRef) -> bool {
     if ty.is_null() {
         return false;
     }
+    // SAFETY: ty 已判空并属于当前存活 Context；只读查询类型种类与元素类型，
+    // 递归仅一层向量元素判定。
     unsafe {
         match LLVMGetTypeKind(ty) {
             LLVMTypeKind::LLVMIntegerTypeKind => true,
@@ -606,10 +743,18 @@ unsafe fn type_is_integer(ty: LLVMTypeRef) -> bool {
     }
 }
 
+/// 判断类型是否为可伸缩向量，或递归包含可伸缩元素的向量/数组。
+///
+/// # Safety
+///
+/// `ty` 可为空（函数返回 `false`），非空时须为当前存活 Context 中的有效类型
+/// 引用；递归仅只读查询类型种类与元素类型，不修改任何 LLVM 对象。
 unsafe fn type_is_scalable(ty: LLVMTypeRef) -> bool {
     if ty.is_null() {
         return false;
     }
+    // SAFETY: ty 已判空且为存活类型引用；LLVMGetTypeKind/LLVMGetElementType
+    // 只读遍历类型结构。
     unsafe {
         match LLVMGetTypeKind(ty) {
             LLVMTypeKind::LLVMScalableVectorTypeKind => true,
@@ -623,17 +768,32 @@ unsafe fn type_is_scalable(ty: LLVMTypeRef) -> bool {
 }
 
 /// 访问类型的 store size。算不出来就无法证明对齐下限，调用方必须放弃该常量。
+///
+/// # Safety
+///
+/// `dl` 必须是当前存活模块的 `LLVMTargetDataRef`（可为空，函数返回 `None`），
+/// `ty` 可为空，非空时须属于匹配的存活 `LLVMContext`；查询只读。
 unsafe fn type_store_size(dl: LLVMTargetDataRef, ty: LLVMTypeRef) -> Option<u32> {
     if dl.is_null() || ty.is_null() {
         return None;
     }
+    // SAFETY: dl 与 ty 已判空且分别属于当前存活模块的 DataLayout 与当前 Context；
+    // LLVMStoreSizeOfType 仅只读计算类型存储大小。
     unsafe {
         let size = LLVMStoreSizeOfType(dl, ty);
         u32::try_from(size).ok().filter(|size| *size > 0)
     }
 }
 
+/// 返回内存访问指令（load/store/atomicrmw/cmpxchg）访问的值类型。
+///
+/// # Safety
+///
+/// `inst` 必须是当前存活模块内与 `opcode` 一致的指令值引用；函数按操作码
+/// 读取合法操作数的类型，全程只读查询不修改 IR。
 unsafe fn memory_access_type(inst: LLVMValueRef, opcode: LLVMOpcode) -> Option<LLVMTypeRef> {
+    // SAFETY: inst 为存活且操作码匹配的内存访问指令，所取操作数存在且属于
+    // 当前 Context；LLVMTypeOf/LLVMGetOperand 仅只读查询。
     unsafe {
         match opcode {
             LLVMOpcode::LLVMLoad | LLVMOpcode::LLVMAtomicRMW => {
@@ -671,7 +831,15 @@ fn address_operand_index(opcode: LLVMOpcode) -> Option<u32> {
     }
 }
 
+/// 判断被调函数是否为 `llvm.memcpy/memmove/memset.element.unordered.atomic.*` 声明。
+///
+/// # Safety
+///
+/// `callee_fn` 必须是当前存活模块/Context 中的有效函数值引用（函数内会判空）；
+/// 名称查询返回的借用字节仅在本次调用期间使用，不修改 IR。
 unsafe fn is_element_unordered_atomic_mem(callee_fn: LLVMValueRef) -> bool {
+    // SAFETY: callee_fn 已判空且为存活函数值；LLVMCountBasicBlocks 与
+    // LLVMGetValueName2 只读查询，名称字节仅在本次调用期间借用。
     unsafe {
         if callee_fn.is_null() || LLVMCountBasicBlocks(callee_fn) != 0 {
             return false;
@@ -695,7 +863,14 @@ unsafe fn is_element_unordered_atomic_mem(callee_fn: LLVMValueRef) -> bool {
 }
 
 /// element size 是第 4 个实参（immarg）。不是常量就无法证明 align 下限。
+///
+/// # Safety
+///
+/// `call_inst` 必须是当前存活模块/Context 中的有效调用指令，且参数个数与
+/// `llvm.*.element.unordered.atomic` 声明匹配；仅只读读取第 4 个实参常量。
 unsafe fn element_atomic_size(call_inst: LLVMValueRef) -> Option<u32> {
+    // SAFETY: call_inst 为存活调用指令；先确认实参数 >= 4 再读取索引 3 的操作数，
+    // 并仅对 ConstantInt 调用只读的 LLVMConstIntGetZExtValue。
     unsafe {
         if LLVMGetNumArgOperands(call_inst) < 4 {
             return None;
@@ -709,7 +884,15 @@ unsafe fn element_atomic_size(call_inst: LLVMValueRef) -> Option<u32> {
     }
 }
 
+/// 判断值是否为常量向量、常量数组或常量结构体。
+///
+/// # Safety
+///
+/// `value` 必须是当前存活 `LLVMContext` 中的有效 LLVM 值引用；仅做只读类型
+/// 类别判定，不修改值、常量池或 Use 链。
 unsafe fn is_constant_aggregate(value: LLVMValueRef) -> bool {
+    // SAFETY: value 为调用方保证存活的 LLVM 值；LLVMIsAConstantVector/Array/Struct
+    // 只读类型判定，不改写常量池。
     unsafe {
         !LLVMIsAConstantVector(value).is_null()
             || !LLVMIsAConstantArray(value).is_null()
@@ -730,6 +913,12 @@ fn is_terminal_opcode(opcode: LLVMOpcode) -> bool {
     )
 }
 
+/// 根据值的类型把派生节点加入对齐跟踪工作表；类型不符返回 `Untrackable`。
+///
+/// # Safety
+///
+/// `value` 可为空（函数显式返回错误），非空时须为当前存活 Context 内的有效
+/// LLVM 值；仅只读查询类型并压入工作表，不修改 IR。
 unsafe fn enqueue_derived(
     value: LLVMValueRef,
     kind: DerivKind,
@@ -738,6 +927,8 @@ unsafe fn enqueue_derived(
     if value.is_null() {
         return Err(SkipReason::Untrackable);
     }
+    // SAFETY: value 已判空且为当前存活 Context 内的 LLVM 值；LLVMTypeOf 与
+    // type_carries_address/type_is_integer 仅只读查询类型。
     unsafe {
         let ty = LLVMTypeOf(value);
         if type_carries_address(ty) {
@@ -752,6 +943,13 @@ unsafe fn enqueue_derived(
     Err(SkipReason::Untrackable)
 }
 
+/// 检查并（`walk.apply` 时）降级内存访问指令的对齐约束。
+///
+/// # Safety
+///
+/// `inst` 必须是当前存活模块中与 `opcode` 一致的存活内存访问指令，
+/// `tracked` 为所属 Context 内的有效值；`walk.dl` 属于同一存活模块。
+/// `walk.apply` 为真时会通过 `LLVMSetAlignment` 改写 `inst` 的对齐字段。
 unsafe fn handle_memory_access(
     inst: LLVMValueRef,
     opcode: LLVMOpcode,
@@ -761,11 +959,14 @@ unsafe fn handle_memory_access(
     let Some(addr_idx) = address_operand_index(opcode) else {
         return Err(SkipReason::Untrackable);
     };
+    // SAFETY: inst 是存活且操作码匹配的内存访问指令，tracked 与 walk.dl 同属
+    // 当前存活模块/Context；按合法操作数索引读取对齐，apply 时仅改写该指令的
+    // align 字段（不满足下限时提前返回错误）。
     unsafe {
         if LLVMGetOperand(inst, addr_idx) != tracked {
             // 指针作为值写入内存（如把 `&str` / 切片指针存进栈槽，后续经内存在本函数内
-            // 读回）：这不是对缓冲区的对齐访问，内存别名也不在静态派生链上；沿用旧行为
-            // 放行该逃逸，只对直接派生链上的访问做对齐约束。
+            // 读回）：store 的值操作数不构成对缓冲区的对齐访问，放行该逃逸；只对地址
+            // 操作数沿直接派生链做对齐约束。
             if opcode == LLVMOpcode::LLVMStore && LLVMGetOperand(inst, 0) == tracked {
                 return Ok(());
             }
@@ -802,11 +1003,22 @@ unsafe fn handle_memory_access(
     }
 }
 
+/// 检查调用实参的对齐约束，并在 `walk.apply` 时降级调用点/被调声明的
+/// `align` 属性。
+///
+/// # Safety
+///
+/// `call_inst` 必须是当前存活模块中的调用指令，`tracked` 须为同一存活
+/// Context 的有效值；`walk.ctx`/`walk.dl` 属于该模块。应用改写时会移除或
+/// 替换调用点及被调声明参数的 `align` 属性。
 unsafe fn handle_call_alignment(
     call_inst: LLVMValueRef,
     tracked: LLVMValueRef,
     walk: &mut AlignWalk,
 ) -> Result<(), SkipReason> {
+    // SAFETY: call_inst 为存活调用指令，tracked 与 walk.ctx/walk.dl 同属当前
+    // 存活模块/Context；实参索引与属性索引合法，apply 时经 set/remove 辅助函数
+    // 仅改写调用点与被调声明的 align 属性。
     unsafe {
         let num_args = LLVMGetNumArgOperands(call_inst);
         if LLVMGetOperand(call_inst, num_args) == tracked {
@@ -861,6 +1073,12 @@ unsafe fn handle_call_alignment(
     }
 }
 
+/// 判断并跟踪可传播指针/整数派生关系的指令或常量表达式。
+///
+/// # Safety
+///
+/// `user` 必须是当前存活 Context 中与 `opcode` 一致的有效指令或 ConstantExpr，
+/// `tracked` 为其操作数之一；只读查询操作数与类型并压入工作表，不修改 IR。
 unsafe fn consider_propagator(
     user: LLVMValueRef,
     opcode: LLVMOpcode,
@@ -868,6 +1086,8 @@ unsafe fn consider_propagator(
     kind: DerivKind,
     worklist: &mut Vec<(LLVMValueRef, DerivKind)>,
 ) -> Result<(), SkipReason> {
+    // SAFETY: user 为存活指令或 ConstantExpr 且 opcode 匹配，tracked 属于同一
+    // Context；操作数查询与类型检查均只读，不修改 IR 或常量池。
     unsafe {
         match opcode {
             LLVMOpcode::LLVMGetElementPtr => {
@@ -944,6 +1164,13 @@ unsafe fn consider_propagator(
     }
 }
 
+/// 按 User 形态分派：内存访问/调用做对齐约束，终结指令忽略，其余作为派生继续跟踪。
+///
+/// # Safety
+///
+/// `user` 可为空，非空时须为当前存活模块/Context 中的有效指令、ConstantExpr、
+/// 常量聚合或全局量，`tracked` 为同一 Context 的存活值；`walk` 的 `dl`/`ctx`
+/// 属于同一存活模块，`apply` 为真时可能改写对齐字段与调用 `align` 属性。
 unsafe fn consider_user(
     user: LLVMValueRef,
     tracked: LLVMValueRef,
@@ -954,6 +1181,8 @@ unsafe fn consider_user(
     if user.is_null() {
         return Ok(());
     }
+    // SAFETY: user 已判空且为当前存活 Context 中的 LLVM 值；按形态只读查询指令/
+    // 常量表达式/聚合常量，apply 时仅通过带安全前件的辅助函数改写 align 约束。
     unsafe {
         if !LLVMIsAInstruction(user).is_null() {
             let opcode = LLVMGetInstructionOpcode(user);
@@ -992,6 +1221,12 @@ unsafe fn consider_user(
 /// 显式工作表加节点预算，环只靠 `visited` 截断。`ptrtoint`/`inttoptr` 与
 /// 结果为 `<N x ptr>` 的向量 GEP（再 `extractelement`）都算派生。未知操作码、
 /// 超预算或 ABI 敏感实参失败时，调用方必须放弃整段常量。
+///
+/// # Safety
+///
+/// `root` 必须是当前存活模块/Context 中的有效值，`walk.dl` 属于同一存活模块；
+/// 遍历会读取 Use/User 链，若 `walk.apply` 为真还会改写可达指令的对齐字段与
+/// 调用点及被调声明的 `align` 属性；遍历期间可达节点必须保持存活。
 unsafe fn walk_pointer_derivations(
     root: LLVMValueRef,
     walk: &mut AlignWalk,
@@ -1008,6 +1243,9 @@ unsafe fn walk_pointer_derivations(
             return Err(SkipReason::Untrackable);
         }
         let mut users = Vec::new();
+        // SAFETY: value 是当前存活值，for_each_user 只读遍历其 Use/User 链并先
+        // 收集到 users 再处理，避免迭代中改写 Use 链；apply 时只在合法节点上
+        // 改写 align 字段/属性。
         unsafe {
             for_each_user(value, |user| users.push(user));
             for user in users {
@@ -1018,6 +1256,12 @@ unsafe fn walk_pointer_derivations(
     Ok(())
 }
 
+/// 预扫描指针派生链，统计声明的对齐下限与需保留的最小对齐（只读模式）。
+///
+/// # Safety
+///
+/// `root` 必须是当前存活模块/Context 中的有效值，`dl` 须为该模块的存活
+/// `LLVMTargetDataRef`；`apply=false` 仅读取 Use/User 链与类型，不改写 IR。
 unsafe fn scan_pointer_uses(
     root: LLVMValueRef,
     dl: LLVMTargetDataRef,
@@ -1030,6 +1274,8 @@ unsafe fn scan_pointer_uses(
         declared_align: 1,
         preserve_align: 1,
     };
+    // SAFETY: root 是当前存活模块中的值，dl 为该模块的存活 DataLayout；
+    // AlignWalk 设为 apply=false 且 ctx 为空，只读遍历、不改写 IR。
     unsafe {
         walk_pointer_derivations(root, &mut walk)?;
     }
@@ -1068,6 +1314,12 @@ fn log_pointer_skip(tag: &str, module: &ModuleRef<'_>, name: &str, reason: SkipR
 }
 
 /// 在改写引用之前降级。失败表示预扫描与实际图不一致，调用方不得继续替换。
+///
+/// # Safety
+///
+/// `root` 须为当前存活模块/Context 中的有效值，`dl` 与 `ctx` 须属于同一存活
+/// 模块/上下文；调用前必须由预扫描确认派生链可降级。`apply=true` 会改写可达
+/// 指令的对齐字段，并移除/降低调用点及被调声明参数的 `align` 属性。
 unsafe fn apply_pointer_alignment(
     root: LLVMValueRef,
     natural_align: u32,
@@ -1082,14 +1334,24 @@ unsafe fn apply_pointer_alignment(
         declared_align: 1,
         preserve_align: 1,
     };
+    // SAFETY: root、dl、ctx 同属当前存活模块/Context，且调用方已由预扫描确认
+    // 可降级；walk_pointer_derivations 在 apply=true 下只改写合法对齐字段与
+    // align 属性。
     unsafe { walk_pointer_derivations(root, &mut walk) }
 }
 
 /// 判断指令是否位于 MSVC WinEH funclet 内
+///
+/// # Safety
+///
+/// `inst` 必须是当前存活模块中的存活指令，`funclet_cache` 中的函数/块引用
+/// 必须对应当前模块且仍存活；仅只读查询父块、父函数与 funclet 映射。
 unsafe fn instruction_in_funclet_region(
     inst: LLVMValueRef,
     funclet_cache: &mut FuncletCache,
 ) -> bool {
+    // SAFETY: inst 为当前存活指令，其父块/父函数查询只读且属于同一存活模块；
+    // funclet_cache 由本 Pass 维护并对应存活 CFG。
     unsafe {
         let block = LLVMGetInstructionParent(inst);
         if block.is_null() {
@@ -1107,7 +1369,14 @@ unsafe fn instruction_in_funclet_region(
 ///
 /// 名称必须按 `.` 分段精确匹配且被调函数不得带函数体：同名定义或仅前缀相似的
 /// 普通函数可能读取/逃逸栈指针，不能享受只读内存 intrinsic 豁免。
+///
+/// # Safety
+///
+/// `callee_fn` 必须是当前存活模块/Context 中的有效函数值引用；只读查询函数
+/// 基本块数量与名称，返回的名称字节切片仅在本次调用期间借用。
 unsafe fn is_supported_mem_intrinsic_decl(callee_fn: LLVMValueRef) -> bool {
+    // SAFETY: callee_fn 为当前存活函数值引用；LLVMCountBasicBlocks 与
+    // LLVMGetValueName2 只读查询，名称字节仅在调用期间借用。
     unsafe {
         if LLVMCountBasicBlocks(callee_fn) != 0 {
             return false;
@@ -1136,7 +1405,14 @@ unsafe fn is_supported_mem_intrinsic_decl(callee_fn: LLVMValueRef) -> bool {
 ///
 /// `musttail` 必须紧邻 `ret`，返回前插入擦除指令会破坏该约束，因此这类 `ret`
 /// 跳过收尾擦除；函数内其它 `ret` 不受影响。
+///
+/// # Safety
+///
+/// `ret_inst` 必须是当前存活基本块内的有效 `ret` 指令；仅只读查询其前驱
+/// 指令、操作码与 tail call kind，不修改 IR。
 unsafe fn ret_is_musttail_adjacent(ret_inst: LLVMValueRef) -> bool {
+    // SAFETY: ret_inst 为当前存活 ret 指令；LLVMGetPreviousInstruction、
+    // LLVMGetInstructionOpcode 与 LLVMGetTailCallKind 仅只读遍历同块前驱指令。
     unsafe {
         let mut prev = LLVMGetPreviousInstruction(ret_inst);
         for _ in 0..2 {
@@ -1160,7 +1436,14 @@ unsafe fn ret_is_musttail_adjacent(ret_inst: LLVMValueRef) -> bool {
 ///
 /// 返回 `Some(true)` 表示明确不捕获，`Some(false)` 表示明确存在捕获成分，
 /// `None` 表示未声明。
+///
+/// # Safety
+///
+/// `value` 必须是当前存活模块/Context 中的有效函数值引用，`attr_idx` 为合法
+/// 参数属性索引；函数只读查询枚举属性，不修改声明属性表。
 unsafe fn param_nocapture(value: LLVMValueRef, attr_idx: LLVMAttributeIndex) -> Option<bool> {
+    // SAFETY: value 为调用方保证存活的函数引用，attr_idx 合法；属性名查询使用
+    // 静态字面量，LLVMGetEnumAttributeAtIndex/GetEnumAttributeValue 仅只读查询。
     unsafe {
         let legacy = LLVMGetEnumAttributeKindForName(b"nocapture".as_ptr() as *const c_char, 9);
         if legacy != 0 {
@@ -1181,10 +1464,17 @@ unsafe fn param_nocapture(value: LLVMValueRef, attr_idx: LLVMAttributeIndex) -> 
 
 /// 调用点版本的 [`param_nocapture`]：`LLVMGetEnumAttributeAtIndex` 只接受
 /// Function，调用点必须走 `LLVMGetCallSiteEnumAttribute`。
+///
+/// # Safety
+///
+/// `call_inst` 必须是当前存活模块/Context 中的有效调用指令，`attr_idx` 为
+/// 合法参数属性索引；函数只读查询调用点枚举属性，不修改调用点属性表。
 unsafe fn callsite_param_nocapture(
     call_inst: LLVMValueRef,
     attr_idx: LLVMAttributeIndex,
 ) -> Option<bool> {
+    // SAFETY: call_inst 为存活调用指令，attr_idx 合法；使用静态属性名字面量与
+    // 合法属性索引调用只读的 LLVMGetCallSiteEnumAttribute/GetEnumAttributeValue。
     unsafe {
         let legacy = LLVMGetEnumAttributeKindForName(b"nocapture".as_ptr() as *const c_char, 9);
         if legacy != 0 {
@@ -1207,13 +1497,24 @@ unsafe fn callsite_param_nocapture(
 ///
 /// 深度受限且不追踪内存，用于 operand bundle 捕获检查；宁可保守拒绝也不放过
 /// 间接携带缓冲区指针的 bundle。
+///
+/// # Safety
+///
+/// `value` 与 `target` 必须是当前存活模块/Context 中的 LLVM 值引用；函数按
+/// 操作数链递归只读查询指令与常量操作数，不修改 IR 或常量池。
 unsafe fn value_derives_from(value: LLVMValueRef, target: LLVMValueRef, depth: usize) -> bool {
     if value == target {
         return true;
     }
-    if depth >= 8 || value.is_null() {
+    if value.is_null() {
         return false;
     }
+    // 超过追踪深度时无法证明未派生，按保守拒绝处理。
+    if depth >= 8 {
+        return true;
+    }
+    // SAFETY: value 已判空且为当前存活 Context 中的 LLVM 值；先确认其为常量或
+    // 指令再按合法操作数索引只读遍历，depth 上限防止无限递归。
     unsafe {
         if LLVMIsAConstant(value).is_null() && LLVMIsAInstruction(value).is_null() {
             return false;
@@ -1230,10 +1531,19 @@ unsafe fn value_derives_from(value: LLVMValueRef, target: LLVMValueRef, depth: u
 }
 
 /// 检查调用传参是否不会造成栈指针逃逸。
+///
+/// # Safety
+///
+/// `call_inst` 与 `ptr_val` 必须属于当前存活模块/Context，`call_inst` 为有效
+/// 调用指令且 `ptr_val` 为待检查逃逸的指针值；仅只读查询实参、属性、operand
+/// bundle 与返回值类型，查询到的 bundle 会立即释放。
 unsafe fn is_call_safe_for_stack_decryption(
     call_inst: LLVMValueRef,
     ptr_val: LLVMValueRef,
 ) -> bool {
+    // SAFETY: call_inst 为存活调用指令，ptr_val、属性与 operand bundle 查询均
+    // 属于当前存活模块/Context；bundle 读取后经 LLVMDisposeOperandBundle 释放，
+    // 不修改调用点或 IR。
     unsafe {
         // `musttail` 必须紧邻 `ret`，无法在调用返回后、`ret` 前插入擦除指令，
         // 故不能安全回收栈缓冲区明文。
@@ -1323,6 +1633,12 @@ unsafe fn is_call_safe_for_stack_decryption(
 }
 
 /// 判定单个指令级 User 是否满足非 Lazy（栈上分配 `alloca`）的安全条件
+///
+/// # Safety
+///
+/// `user` 与 `ptr_val` 须属于当前存活模块/Context，`user` 为待检查的指令级
+/// User；`funclet_cache` 对应同一存活模块。递归沿 GEP User 只读检查逃逸与
+/// operand bundle，不修改 IR。
 unsafe fn is_user_safe_for_stack_decryption(
     user: LLVMValueRef,
     ptr_val: LLVMValueRef,
@@ -1333,6 +1649,9 @@ unsafe fn is_user_safe_for_stack_decryption(
     if user.is_null() || depth > MAX_GEP_ESCAPE_DEPTH || !visited.insert(user as usize) {
         return false;
     }
+    // SAFETY: user 已判空且为当前存活指令，ptr_val 与 funclet_cache 同属当前
+    // 存活模块/Context；操作数、父块/父函数与 funclet 查询均为只读，递归由
+    // depth 与 visited 限制。
     unsafe {
         let block = LLVMGetInstructionParent(user);
         if block.is_null() {
@@ -1392,6 +1711,8 @@ fn is_eligible_for_stack_budget(
         return false;
     }
     let mut visited = FxHashSet::default();
+    // SAFETY: inst_users 中的引用均由当前存活模块的 global_ref Use 链收集，
+    // global_ref 与 funclet_cache 属于同一存活模块/Context；检查函数只读遍历。
     unsafe {
         inst_users.iter().all(|&u| {
             visited.clear();
@@ -1401,10 +1722,17 @@ fn is_eligible_for_stack_budget(
 }
 
 /// 定位到入口块首个非 Alloca 指令之前。
+///
+/// # Safety
+///
+/// `builder` 必须绑定当前存活 `LLVMContext`，`func_ref` 必须是当前存活模块中
+/// 带基本块和指令的函数；函数只读查询入口块并移动 builder 插入点，不修改 IR。
 unsafe fn position_builder_at_entry_alloca(
     builder: &inkwell::builder::Builder,
     func_ref: LLVMValueRef,
 ) -> bool {
+    // SAFETY: builder 绑定当前存活 Context，func_ref 为当前模块存活函数；入口块
+    // 与指令遍历只读，定位到存活指令前仅调整 builder 插入点。
     unsafe {
         let entry_bb = LLVMGetEntryBasicBlock(func_ref);
         if entry_bb.is_null() {
@@ -1424,6 +1752,13 @@ unsafe fn position_builder_at_entry_alloca(
 }
 
 /// 在指定指令前插入 volatile memset 擦除栈缓冲区明文；失败返回 false。
+///
+/// # Safety
+///
+/// `ctx_ref` 须为当前存活上下文，`before_inst`、`stack_buf_ref`、
+/// `byte_len_val_ref` 须属于同一存活模块且分别为指令、指针与长度整数；
+/// 函数会在 `before_inst` 前插入 volatile `llvm.memset` 并改写新指令参数，
+/// 要求该插入点合法且不破坏现有指令/Use 链。
 unsafe fn wipe_stack_buffer_before_inst(
     ctx_ref: LLVMContextRef,
     before_inst: LLVMValueRef,
@@ -1431,6 +1766,9 @@ unsafe fn wipe_stack_buffer_before_inst(
     byte_len_val_ref: LLVMValueRef,
     align: u32,
 ) -> bool {
+    // SAFETY: ctx_ref 与各值同属当前存活模块/Context，before_inst 是合法插入点；
+    // 新建 builder 定位于其前构造 memset 并改写新指令的 volatile 标志，完成后
+    // 释放 builder，不改动已有指令。
     unsafe {
         let raw_builder = LLVMCreateBuilderInContext(ctx_ref);
         if raw_builder.is_null() {
@@ -1462,6 +1800,12 @@ unsafe fn wipe_stack_buffer_before_inst(
 }
 
 /// 在用户指令后用 volatile memset 擦除栈缓冲区明文。
+///
+/// # Safety
+///
+/// `ctx_ref` 须为当前存活上下文，`after_inst`、`stack_buf_ref` 与
+/// `byte_len_val_ref` 须属于同一存活模块且满足 [`wipe_stack_buffer_before_inst`]
+/// 的前件；函数只在其后继指令前插入擦除 memset（跳过终结指令与 GEP）。
 unsafe fn wipe_stack_buffer_after_inst(
     ctx_ref: LLVMContextRef,
     after_inst: LLVMValueRef,
@@ -1469,6 +1813,9 @@ unsafe fn wipe_stack_buffer_after_inst(
     byte_len_val_ref: LLVMValueRef,
     align: u32,
 ) {
+    // SAFETY: ctx_ref 与各值同属当前存活模块/Context，after_inst 为存活指令；
+    // 先检查操作码/终结符并取存活后继，再按 wipe_stack_buffer_before_inst 的
+    // 安全前件插入 memset。
     unsafe {
         if LLVMGetInstructionOpcode(after_inst) == LLVMOpcode::LLVMGetElementPtr
             || !LLVMIsATerminatorInst(after_inst).is_null()
@@ -1492,12 +1839,21 @@ struct StackBufferRecord {
     align: u32,
 }
 
-/// 在每个 `ret` 前用 volatile memset 清零该函数内使用过的全部栈解密缓冲区。
+/// 在函数内每个非紧邻 `musttail` 的 `ret` 前用 volatile memset 清零该函数内使用过的栈解密缓冲区。
 /// GEP 派生读取等不在单个用户指令后立即擦除的路径依赖此函数收尾。
+///
+/// # Safety
+///
+/// `ctx_ref` 须为当前存活上下文，`stack_buffers` 中每个记录的函数、缓冲指针与
+/// 字节长度值都必须属于同一存活模块并在调用期间有效；函数会在各非
+/// `musttail` 相邻的 `ret` 前插入擦除 memset，须保证这些插入点合法。
 unsafe fn wipe_stack_buffers_before_rets(
     ctx_ref: LLVMContextRef,
     stack_buffers: &[StackBufferRecord],
 ) {
+    // SAFETY: ctx_ref 与 stack_buffers 中记录的函数/缓冲区/长度常量均为本次
+    // 改写创建的存活对象且同属当前模块；遍历 CFG/指令只读查询，仅在合法 ret 前
+    // 经 wipe_stack_buffer_before_inst 的安全前件插入 memset。
     unsafe {
         let mut funcs: Vec<LLVMValueRef> = Vec::new();
         for record in stack_buffers {
@@ -1559,8 +1915,12 @@ impl ModulePass for SliceObfuscationPass {
         let stack_budget = cfg.stack_budget;
         let inkwell_module = module.as_inkwell();
         let context = inkwell_module.get_context();
+        // SAFETY: inkwell_module 为本次 run 的存活模块借用，指针非空；
+        // 返回的 ContextRef 在模块存活期间有效。
         let ctx_ref = unsafe { LLVMGetModuleContext(inkwell_module.as_mut_ptr()) };
         // 模块自带的 DataLayout，不要 Dispose。
+        // SAFETY: inkwell_module 为当前存活模块；LLVMGetModuleDataLayout 返回
+        // 模块内部拥有的 DataLayout 指针，生命周期覆盖模块借用且不得释放。
         let data_layout = unsafe { LLVMGetModuleDataLayout(inkwell_module.as_mut_ptr()) };
 
         let mut raw_globals = Vec::new();
@@ -1580,6 +1940,8 @@ impl ModulePass for SliceObfuscationPass {
                 continue;
             }
             let global_ref = global.as_value_ref();
+            // SAFETY: global 取自 inkwell_module 当前存活模块的全局量表，global_ref
+            // 属于同一 Context；仅只读查询类型、种类与指针地址空间。
             unsafe {
                 let g_ty = LLVMTypeOf(global_ref);
                 if !g_ty.is_null()
@@ -1600,6 +1962,8 @@ impl ModulePass for SliceObfuscationPass {
                 _ => continue,
             };
             // 明确记录不支持的元素形态，避免静默跳过。
+            // SAFETY: array 来自当前存活常量的初始化器，array_ref 与元素类型属于
+            // 同一存活 Context；仅只读查询类型种类与整数位宽。
             unsafe {
                 let elem_ty = LLVMGetElementType(LLVMTypeOf(array.as_value_ref()));
                 if !elem_ty.is_null() {
@@ -1655,8 +2019,8 @@ impl ModulePass for SliceObfuscationPass {
             if inst_users.is_empty() {
                 continue;
             }
-            // SAFETY: global_ref 是当前模块的常量；data_layout 是该模块的 DataLayout，
-            // 扫描只读 Use 链表，不改写 IR。
+            // SAFETY: global_ref 为当前模块中存活的常量全局量，data_layout 是该
+            // 存活模块的 DataLayout；扫描只读遍历 Use/User 链，不改写 IR。
             let facts = match unsafe { scan_pointer_uses(global_ref, data_layout) } {
                 Ok(facts) => facts,
                 Err(reason) => {
@@ -1665,6 +2029,8 @@ impl ModulePass for SliceObfuscationPass {
                     continue;
                 }
             };
+            // SAFETY: global_ref 为当前模块中存活的常量全局量；LLVMGetAlignment
+            // 仅只读查询其对齐属性。
             let global_align = unsafe { LLVMGetAlignment(global_ref) };
             let elem_align = u32::from(bit_width / 8).max(1);
             let align = facts.declared_align.max(global_align).max(elem_align);
@@ -1693,7 +2059,11 @@ impl ModulePass for SliceObfuscationPass {
 
         if candidates.is_empty() {
             if skipped_for_safety > 0 {
-                pdebug!(tag, module, "当前模块的常量数组因对齐或 ABI 约束保持原样。");
+                pdebug!(
+                    tag,
+                    module,
+                    "当前模块的常量数组因对齐、ABI 约束或无法跟踪指针派生链而保持原样。"
+                );
             } else {
                 pdebug!(tag, module, "当前模块没有存在指令级引用的常量数组。");
             }
@@ -1723,6 +2093,9 @@ impl ModulePass for SliceObfuscationPass {
 
             let mut parent_fns: Vec<LLVMValueRef> = Vec::new();
             let mut valid = true;
+            // SAFETY: c.inst_users 中的 User 均从当前存活模块的全局常量 Use 链
+            // 收集，LLVMGetInstructionParent/LLVMGetBasicBlockParent 只读返回
+            // 其父块/父函数。
             unsafe {
                 for &user in &c.inst_users {
                     let bb = LLVMGetInstructionParent(user);
@@ -1860,6 +2233,9 @@ impl ModulePass for SliceObfuscationPass {
                 let mut recorded_stack_bufs: FxHashSet<usize> = FxHashSet::default();
 
                 for user in c.inst_users {
+                    // SAFETY: user 为当前存活模块内指令，parent_bb/parent_fn 同属
+                    // 该存活模块；仅在该函数入口/指令前插入 alloca、解密调用并
+                    // 改写操作数、追加 volatile memset，不改常量池唯一化节点。
                     unsafe {
                         let parent_bb = LLVMGetInstructionParent(user);
                         if parent_bb.is_null() {
@@ -1927,8 +2303,9 @@ impl ModulePass for SliceObfuscationPass {
                 // level 0 桩保证 16 字节对齐；其余 Lazy 堆只保证元素自然对齐。
                 // 预扫描已确认可以降到该对齐；先降级再替换，避免堆指针留下高对齐访问。
                 let natural_align = lazy_buffer_align(c.level, c.bit_width);
-                // SAFETY: 预扫描已确认这条派生链可降级；global_ref / ctx_ref / data_layout
-                // 都属于当前模块，只改访问的 align 字段与调用点 align 属性。
+                // SAFETY: 预扫描已确认这条派生链可降级；global_ref、ctx_ref 与
+                // data_layout 都属于当前存活模块/Context，改写仅降级内存访问的
+                // align 字段以及调用点与被调声明参数的 align 属性，不破坏其它 IR。
                 if unsafe {
                     apply_pointer_alignment(global_ref, natural_align, data_layout, ctx_ref)
                 }
@@ -1942,10 +2319,15 @@ impl ModulePass for SliceObfuscationPass {
                     );
                     continue;
                 }
+                // SAFETY: global_ref 为当前存活模块中的常量全局量；
+                // collect_const_expr_users 只读收集引用它的 ConstantExpr。
                 let const_exprs = unsafe { collect_const_expr_users(global_ref) };
                 let seen_exprs: FxHashSet<usize> =
                     const_exprs.iter().map(|&expr| expr as usize).collect();
                 for user in c.inst_users {
+                    // SAFETY: user 为当前存活模块内的存活指令，seen_exprs、global_ref
+                    // 与 decrypt_fn_ref 同属该模块/Context；仅在本模块入口块/PHI 入边
+                    // 插入或复用解密调用并改写指令操作数，不修改常量池唯一化节点。
                     unsafe {
                         let opcode = LLVMGetInstructionOpcode(user);
                         if opcode == LLVMOpcode::LLVMPHI {
@@ -2061,6 +2443,9 @@ impl ModulePass for SliceObfuscationPass {
             }
 
             // 仅当全局常量为模块局部符号且已无任何残留引用时，才彻底删除明文符号
+            // SAFETY: global_ref 为当前存活模块中的常量全局量，所有引用改写已
+            // 完成；无 Use 且链接属性为局部时删除声明，或仅剩死亡 ConstantExpr
+            // 时按合法类型清零初始化器，均不破坏仍有存活引用的符号。
             unsafe {
                 if LLVMGetFirstUse(global_ref).is_null() {
                     if matches!(c.linkage, Linkage::Internal | Linkage::Private) {
@@ -2070,7 +2455,7 @@ impl ModulePass for SliceObfuscationPass {
                         pdebug!(
                             tag,
                             module,
-                            "全局常量 {} 具有外部可见性 ({:?})，保留符号声明以防链接失败。",
+                            "全局常量 {} 具有外部可见性 ({:?})，保留外部可见定义及其明文初始化器（避免破坏外部链接/使用者语义）。",
                             c.name,
                             c.linkage
                         );

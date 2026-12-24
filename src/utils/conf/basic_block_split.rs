@@ -23,10 +23,13 @@ use crate::pwarn;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct BasicBlockSplitRuleConfig {
+    /// 规则覆盖的单函数新增切分子块预算上限；`0` 表示不切分。
     #[serde(deserialize_with = "crate::utils::conf::clamped_de::opt_usize")]
     pub max_added_blocks: Option<usize>,
+    /// 规则覆盖的目标预算利用率（0..=100）；`0` 表示不切分。
     #[serde(deserialize_with = "crate::utils::conf::clamped_de::opt_u8")]
     pub split_pct: Option<u8>,
+    /// 规则覆盖的函数原始基本块数跳过阈值；`0` 表示无上限。
     #[serde(deserialize_with = "crate::utils::conf::clamped_de::opt_usize")]
     pub skip_total_blocks: Option<usize>,
 }
@@ -66,11 +69,12 @@ impl BasicBlockSplitRuleConfig {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct BasicBlockSplitConfig {
+    /// 是否启用该 Pass（关闭时输出跳过日志并返回）。
     pub enabled: bool,
     /// 未命中 target_func 规则的函数参与切分的概率 (0..=100)。
     #[serde(deserialize_with = "crate::utils::conf::clamped_de::u8")]
     pub other_pct: u8,
-    /// 单函数新增切分子块预算上限。
+    /// 单函数新增切分子块预算上限；`0` 表示不切分。
     #[serde(deserialize_with = "crate::utils::conf::clamped_de::usize")]
     pub max_added_blocks: usize,
     /// 单函数目标新增块预算利用率 (0..=100)；0 表示不切分。

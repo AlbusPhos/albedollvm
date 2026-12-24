@@ -23,13 +23,18 @@ use crate::pwarn;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct MixedBooleanArithmeticRuleConfig {
+    /// 规则覆盖的函数原始指令数跳过阈值；`0` 表示跳过所有非空函数。
     #[serde(deserialize_with = "crate::utils::conf::clamped_de::opt_usize")]
     pub skip_total_insts: Option<usize>,
+    /// 规则覆盖的单函数最多成功替换候选指令数；`0` 修正为 `1`。
     #[serde(deserialize_with = "crate::utils::conf::clamped_de::opt_usize")]
     pub max_replaced_insts: Option<usize>,
+    /// 规则覆盖的候选二元/比较/`select` 指令替换概率（0..=100）。
     #[serde(deserialize_with = "crate::utils::conf::clamped_de::opt_u8")]
     pub inst_pct: Option<u8>,
+    /// 规则覆盖的整数向量（SIMD）MBA 替换开关。
     pub simd_enabled: Option<bool>,
+    /// 规则覆盖的合法 poison refinement 开关（同全局字段语义）。
     pub poison_refinement_enabled: Option<bool>,
 }
 
@@ -78,6 +83,7 @@ impl MixedBooleanArithmeticRuleConfig {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct MixedBooleanArithmeticConfig {
+    /// 是否启用该 Pass（关闭时输出跳过日志并返回）。
     pub enabled: bool,
     /// 未命中 target_func 规则的函数参与替换的概率 (0..=100)。
     #[serde(deserialize_with = "crate::utils::conf::clamped_de::u8")]
@@ -88,7 +94,7 @@ pub struct MixedBooleanArithmeticConfig {
     /// 单函数最多成功替换的原始候选指令数（安全阀）；`0` 修正为 1。
     #[serde(deserialize_with = "crate::utils::conf::clamped_de::usize")]
     pub max_replaced_insts: usize,
-    /// 候选二元/比较指令被替换的概率 (0..=100)。
+    /// 候选二元/比较/`select` 指令被替换的概率 (0..=100)。
     #[serde(deserialize_with = "crate::utils::conf::clamped_de::u8")]
     pub inst_pct: u8,
     /// 是否启用整数向量（SIMD）指令的 MBA 替换。

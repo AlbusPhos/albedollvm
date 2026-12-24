@@ -8,6 +8,10 @@
 
 // src/passes/rust_remove_panic.rs
 
+//! Rust panic 处理：识别 panic 入口与相关声明，清空已定义函数体并改写直接调用点，
+//! 可选将外部声明的间接引用重定向到内部终止桩；配置见 `[rust_remove_panic]` 与
+//! `docs/passes/rust_remove_panic.md`。
+
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::{ptr, slice};
@@ -127,7 +131,7 @@ fn is_panic_related(function: FunctionValue<'_>, demangle_buf: &mut String) -> b
     let name = function.get_name().to_string_lossy();
     if !name.contains("panic")
         && !name.contains("unwind")
-        && !name.contains("_failed")
+        && !name.contains("_fail")
         && !name.contains("rust_oom")
         && !name.contains("error_handler")
         && !name.contains("alloc_error")
@@ -162,7 +166,7 @@ struct Terminator<'ctx> {
 
 /// 被调函数能否用 `exit code` 实参按自身签名调用。
 ///
-/// 仅接受「第一个参数为 i32，且只有一个固定参数或为变参」的声明：
+/// 仅接受「首参为 i32 且（只有一个固定参数或为变参）」，或无固定参数但为变参的声明：
 /// 这样调用点的函数类型与被调声明完全一致，不会出现错误类型的直接调用（UB）。
 fn adapt_callee_signature<'ctx>(
     callee: FunctionValue<'ctx>,
@@ -475,7 +479,9 @@ fn is_direct_call_to(instruction: InstructionValue<'_>, target: FunctionValue<'_
     matches!(
         instruction.get_opcode(),
         InstructionOpcode::Call | InstructionOpcode::Invoke | InstructionOpcode::CallBr
-    ) && unsafe { LLVMGetCalledValue(instruction.as_value_ref()) == target.as_value_ref() }
+    ) &&
+    // SAFETY: instruction 是存活调用类指令，target 为同一模块函数值；只读比较被调值。
+    unsafe { LLVMGetCalledValue(instruction.as_value_ref()) == target.as_value_ref() }
 }
 
 /// 按基本块指令顺序收集以 `target` 为被调者的直接调用点。
@@ -582,39 +588,74 @@ fn create_termination_stub<'ctx>(
     stub
 }
 
-/// 把 `target` 的间接引用（非直接调用点、全局初始化器）重定向到内部终止桩。
-///
-/// 返回重定向的引用数。嵌套在 `ConstantExpr` / 聚合常量中的引用无法在不破坏
-/// 常量池唯一化的前提下原位改写，会以 debug 日志报告并保留。
-fn redirect_indirect_uses<'ctx>(
-    terminator: &Terminator<'ctx>,
-    builder: &Builder<'ctx>,
-    module: &Module<'ctx>,
-    target: FunctionValue<'ctx>,
-    stub_index: &mut usize,
-) -> usize {
-    // 只有外部声明需要重定向：已定义函数已被清空，间接调用会进入清空后的函数体。
-    if !target.as_global_value().is_declaration() {
-        return 0;
-    }
+struct RedirectableUses<'ctx> {
+    instructions: Vec<InstructionValue<'ctx>>,
+    globals: Vec<LLVMValueRef>,
+}
 
-    let mut indirect_insts: Vec<InstructionValue<'ctx>> = Vec::new();
-    let mut global_users: Vec<LLVMValueRef> = Vec::new();
+impl RedirectableUses<'_> {
+    fn is_empty(&self) -> bool {
+        self.instructions.is_empty() && self.globals.is_empty()
+    }
+}
+
+/// 收集 `target` 中可被原位改写的间接引用，不修改模块或创建终止桩。
+///
+/// 只接受非直接调用点的指令使用与初始化器就是 `target` 的全局变量；
+/// `GlobalAlias`、`ConstantExpr` 与聚合初始化器只输出 debug 日志。
+fn collect_redirectable_uses<'ctx>(target: FunctionValue<'ctx>) -> RedirectableUses<'ctx> {
+    let mut uses = RedirectableUses {
+        instructions: Vec::new(),
+        globals: Vec::new(),
+    };
     let mut use_ = target.get_first_use();
     while let Some(value_use) = use_ {
         let next_use = value_use.get_next_use();
         let user = value_use.get_user();
         if let Some(instruction) = user.as_instruction_value() {
             if !is_direct_call_to(instruction, target) {
-                indirect_insts.push(instruction);
+                uses.instructions.push(instruction);
             }
         } else {
-            global_users.push(user.as_value_ref());
+            let raw = user.as_value_ref();
+            // SAFETY: user 来自 target 的 Use 链，仍是当前模块内存活值。
+            let global_var = unsafe { LLVMIsAGlobalVariable(raw) };
+            if global_var.is_null() {
+                pdebug!(
+                    TAG,
+                    "panic 符号的非变量全局引用（GlobalAlias / 常量表达式）未重定向。"
+                );
+                use_ = next_use;
+                continue;
+            }
+            // SAFETY: raw 已确认是存活 GlobalVariable。
+            let init = unsafe { LLVMGetInitializer(raw) };
+            if init == target.as_value_ref() {
+                uses.globals.push(raw);
+            } else if !init.is_null() {
+                pdebug!(
+                    TAG,
+                    "全局初始化器以聚合常量间接引用 panic 符号，未重定向（避免破坏常量池唯一化）。"
+                );
+            }
         }
         use_ = next_use;
     }
+    uses
+}
 
-    if indirect_insts.is_empty() && global_users.is_empty() {
+/// 把 `target` 的间接引用（非直接调用点、全局初始化器）重定向到内部终止桩。
+///
+/// 仅在存在可重定向引用时创建桩，返回重定向的引用数。
+fn redirect_indirect_uses<'ctx>(
+    terminator: &Terminator<'ctx>,
+    builder: &Builder<'ctx>,
+    module: &Module<'ctx>,
+    target: FunctionValue<'ctx>,
+    uses: RedirectableUses<'ctx>,
+    stub_index: &mut usize,
+) -> usize {
+    if uses.is_empty() {
         return 0;
     }
 
@@ -622,7 +663,7 @@ fn redirect_indirect_uses<'ctx>(
     *stub_index += 1;
     let mut redirected = 0usize;
 
-    for inst in indirect_insts {
+    for inst in uses.instructions {
         // SAFETY: inst 来自 target 的 Use 链且尚未被修改，stub 属于同一模块。
         redirected += unsafe {
             replace_instruction_operand(
@@ -633,27 +674,12 @@ fn redirect_indirect_uses<'ctx>(
         };
     }
 
-    for user in global_users {
-        // SAFETY: user 是 target 的 Use 链中的 GlobalValue（GlobalVariable / GlobalAlias）。
+    for global in uses.globals {
+        // SAFETY: global 已确认是初始化器直接为 target 的存活 GlobalVariable。
         unsafe {
-            if LLVMIsAGlobalVariable(user).is_null() {
-                pdebug!(
-                    TAG,
-                    "panic 符号的非变量全局引用（GlobalAlias / 常量表达式）未重定向。"
-                );
-                continue;
-            }
-            let init = LLVMGetInitializer(user);
-            if init == target.as_value_ref() {
-                LLVMSetInitializer(user, stub.as_value_ref());
-                redirected += 1;
-            } else if !init.is_null() {
-                pdebug!(
-                    TAG,
-                    "全局初始化器以聚合常量间接引用 panic 符号，未重定向（避免破坏常量池唯一化）。"
-                );
-            }
+            LLVMSetInitializer(global, stub.as_value_ref());
         }
+        redirected += 1;
     }
 
     redirected
@@ -741,30 +767,39 @@ impl ModulePass for RustRemovePanicPass {
         }
 
         // 2. 按基本块指令顺序快照后从后往前改写。靠后的 call 先改，避免
-        //    `change_to_unreachable` 删掉尚未处理的同块后续调用。改写前再确认
-        //    parent：没有 parent 的快照项已经脱离基本块，必须跳过。
+        //    `change_to_unreachable` 删掉尚未处理的同块后续调用。进入改写前先
+        //    过滤掉没有 parent 或位于 naked 函数的调用点，避免无改写时创建终止符号。
         let mut replaced_calls = 0usize;
         for &(function, action) in &targets {
             let sites = collect_direct_call_sites(function);
             if sites.is_empty() {
                 continue;
             }
+            let eligible: Vec<_> = sites
+                .into_iter()
+                .filter(|instruction| {
+                    let Some(parent) = instruction.get_parent() else {
+                        return false;
+                    };
+                    if let Some(parent_fn) = parent.get_parent()
+                        && function_has_enum_attribute(parent_fn, "naked")
+                    {
+                        pdebug!(
+                            tag,
+                            module,
+                            "跳过 naked 函数 {} 中的 panic 调用点。",
+                            parent_fn.get_name().to_string_lossy()
+                        );
+                        return false;
+                    }
+                    true
+                })
+                .collect();
+            if eligible.is_empty() {
+                continue;
+            }
             let terminator = Terminator::new(m, ctx, action);
-            for instruction in sites.into_iter().rev() {
-                let Some(parent) = instruction.get_parent() else {
-                    continue;
-                };
-                if let Some(parent_fn) = parent.get_parent()
-                    && function_has_enum_attribute(parent_fn, "naked")
-                {
-                    pdebug!(
-                        tag,
-                        module,
-                        "跳过 naked 函数 {} 中的 panic 调用点。",
-                        parent_fn.get_name().to_string_lossy()
-                    );
-                    continue;
-                }
+            for instruction in eligible.into_iter().rev() {
                 terminator.build_terminate_call_before(instruction);
                 if has_subsequent_call(instruction) && !instruction.is_terminator() {
                     // 已确认 instruction 仍有 parent，且不是终结符。
@@ -784,10 +819,26 @@ impl ModulePass for RustRemovePanicPass {
         let mut redirected = 0usize;
         if cfg.redirect_indirect {
             let mut stub_index = 0usize;
+            let mut work = Vec::new();
             for &(function, action) in &targets {
+                // 只有外部声明需要重定向：已定义函数已被清空，间接调用会进入清空后的函数体。
+                if function.as_global_value().is_declaration() {
+                    let uses = collect_redirectable_uses(function);
+                    if !uses.is_empty() {
+                        work.push((function, action, uses));
+                    }
+                }
+            }
+            for (function, action, uses) in work {
                 let terminator = Terminator::new(m, ctx, action);
-                redirected +=
-                    redirect_indirect_uses(&terminator, &builder, m, function, &mut stub_index);
+                redirected += redirect_indirect_uses(
+                    &terminator,
+                    &builder,
+                    m,
+                    function,
+                    uses,
+                    &mut stub_index,
+                );
             }
         }
 

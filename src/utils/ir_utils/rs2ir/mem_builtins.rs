@@ -89,7 +89,7 @@ fn compile_mem_builtins_ir() -> Result<String, String> {
     let build_dir = resolve_build_root(tc_cfg)?;
     let shared_target_dir = prepare_shared_target_dir(&build_dir)?;
 
-    // 每个 CGU 是独立 rustc 进程，用 `.ll` 文件做跨进程磁盘缓存。
+    // 生成的 mem IR 写入磁盘缓存，供后续编译进程/构建复用。
     let cache_tag = format!(
         "{}_{}",
         sanitize_cache_tag(tc_cfg.toolchain()),
@@ -227,6 +227,8 @@ fn panic(_: &PanicInfo) -> ! {
 
     cache::with_target_cache(&project, |project| {
         let mut cmd = cargo_command(project, tc_cfg, false);
+        // 生成的 no_std crate 使用 `#![feature(...)]`；显式注入 bootstrap 以支持 stable + rust-src。
+        cmd.env("RUSTC_BOOTSTRAP", "1");
         let output = run_command_with_timeout(&mut cmd, COMMAND_TIMEOUT)
             .map_err(|err| format!("调用 cargo 编译 mem-builtins 失败: {err}"))?;
         if !output.status.success() {
@@ -268,7 +270,7 @@ fn panic(_: &PanicInfo) -> ! {
         ));
     }
 
-    // 原子写入磁盘缓存，供后续 CGU 进程直接读取。
+    // 原子写入磁盘缓存，供后续编译进程/构建直接读取。
     let tmp_path =
         shared_target_dir.join(format!("mem_builtins_{cache_tag}.ll.tmp.{}", project.unit));
     if fs::write(&tmp_path, &ir).is_ok() {

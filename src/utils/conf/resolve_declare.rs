@@ -28,7 +28,8 @@ pub enum WhitelistMode {
     Strict,
     /// 白名单之外的符号仅在 `target_func` 显式启用本 Pass 时解析。
     Extra,
-    /// 关闭白名单闸门（仍拦截 Mangled 声明、`llvm.*` 内部符号与 delayed-load 槽）。
+    /// 关闭白名单闸门（仍拦截 Mangled 声明、`llvm.*` 内部符号与永久拒绝名单；
+    /// delayed-load 槽默认拦截，`resolve_delay_load = true` 时放行）。
     Off,
 }
 
@@ -36,7 +37,7 @@ pub enum WhitelistMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ResolveDeclareRuleConfig {
-    /// 覆盖全局 `resolve_declare.other_level`；未设置时回退全局默认。
+    /// 覆盖全局 `resolve_declare.other_level`；未设置时回退全局 `other_level`。
     #[serde(deserialize_with = "crate::utils::conf::clamped_de::opt_u8")]
     pub level: Option<u8>,
 }
@@ -62,9 +63,11 @@ pub struct ResolveDeclareConfig {
     /// 未命中 target_func 规则时的启用概率 (0..=100)。
     #[serde(deserialize_with = "crate::utils::conf::clamped_de::u8")]
     pub other_pct: u8,
-    /// 将 `compiler_builtins::mem` 编译为 IR 注入每个 CGU，本地化 mem/str 符号（默认 false）。
+    /// 将 `compiler_builtins::mem` 编译为 IR 注入每个 CGU，本地化 mem/str 符号（默认 false）；
+    /// 仅在非 Windows 且模块未定义相关符号时注入。
     pub stub_mem_builtins: bool,
-    /// 将 `llvm.pow` 等数学内建提升为 libm 动态解析（默认 false）。
+    /// 将 `llvm.pow` 等数学内建提升为 libm 动态解析（默认 false）；仅当替代导出名位于
+    /// 目标平台白名单时提升。
     pub resolve_math_intrinsics: bool,
     /// 系统库白名单强制程度（默认 `strict`）。
     pub whitelist: WhitelistMode,
@@ -165,7 +168,7 @@ mod tests {
             resolve_delay_load = true
             "#,
         )
-        .expect("新字段应可解析");
+        .expect("whitelist / resolve_dso_local / resolve_delay_load 应可解析");
         assert_eq!(cfg.whitelist, WhitelistMode::Extra);
         assert!(cfg.resolve_dso_local);
         assert!(cfg.resolve_delay_load);

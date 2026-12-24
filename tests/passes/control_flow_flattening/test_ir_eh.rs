@@ -44,6 +44,19 @@ fn assert_pad_first(region: &str) {
     }
 }
 
+/// 提取函数中每个 switch 指令的文本片段（从 `switch i32` 到 `]`）。
+fn switch_sections(region: &str) -> Vec<&str> {
+    let mut sections = Vec::new();
+    let mut rest = region;
+    while let Some(pos) = rest.find("switch i32") {
+        let segment = &rest[pos..];
+        let end = segment.find(']').map_or(segment.len(), |i| i + 1);
+        sections.push(&segment[..end]);
+        rest = &segment[end..];
+    }
+    sections
+}
+
 #[test]
 fn run() {
     let toml = r#"
@@ -67,6 +80,18 @@ fn run() {
             "{name} 应被平坦化:\n{region}"
         );
         assert!(!region.contains("跳过"), "{name} 不应输出跳过日志:\n{logs}");
+        let sections = switch_sections(region);
+        assert!(!sections.is_empty(), "{name} 应包含分发 switch:\n{region}");
+        for section in sections {
+            assert!(
+                section.contains("label %cff.island"),
+                "{name} 的 switch 应经由 island trampoline 进入 EH 岛:\n{section}\n{region}"
+            );
+            assert!(
+                !section.contains("label %cff.first"),
+                "{name} 的 switch 不得直接指向入口切分岛块:\n{section}\n{region}"
+            );
+        }
     }
 
     let phi = func_region(&ir, "eh_phi");

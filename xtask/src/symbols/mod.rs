@@ -8,6 +8,8 @@
 
 // xtask/src/symbols/mod.rs
 
+//! 符号白名单资产子命令：`fetch` 抓取系统导出并重写资产，`check` 离线校验已提交资产。
+
 mod check;
 mod elf;
 mod macho;
@@ -29,9 +31,9 @@ use util::{
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum SymbolsCommand {
-    /// Fetch system exports and rewrite assets/symbols/*.symbols.
+    /// 抓取系统导出并重写 assets/symbols/*.symbols。
     Fetch(FetchArgs),
-    /// Validate the committed symbol assets without touching the network.
+    /// 离线校验已提交的符号资产（不访问网络）。
     Check(CheckArgs),
 }
 

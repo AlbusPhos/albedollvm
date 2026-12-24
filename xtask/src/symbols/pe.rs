@@ -8,6 +8,8 @@
 
 // xtask/src/symbols/pe.rs
 
+//! PE / COFF 系统库导出符号抓取、修饰名处理与过滤。
+
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::ErrorKind;

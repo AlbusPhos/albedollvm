@@ -8,7 +8,7 @@
 2. 当前工作目录下的 `ollvm.toml`；
 3. 都没有时使用内置默认值。
 
-显式配置读取或 TOML 解析失败时输出 error 级日志（包含配置文件路径、首个错误行的行号 / 列号与内容摘要）并直接回退内置默认配置（不会再尝试当前目录的 `ollvm.toml`）。配置在插件进程内通过 `LazyLock` 只加载一次，并依次调用各模块的 `finalize()` 做校验与归一。
+显式配置读取失败（`OLLVM_CONFIG` 文件不存在或读取错误）时输出 warning 级日志（仅文件名与错误类型）；TOML 解析失败时输出 error 级日志（包含配置文件路径、首个错误行的行号 / 列号与内容摘要）。两种情况都直接回退内置默认配置，不尝试当前目录的 `ollvm.toml`。配置在插件进程内通过 `LazyLock` 只加载一次，并依次调用各模块的 `finalize()` 做校验与归一。
 
 所有配置结构体（顶层 `OllvmConfig`、各 Pass 配置段、`[[target_func.rules]]` 与各规则条目）均启用 `deny_unknown_fields`：出现未知字段时整份配置在 TOML 解析阶段即被拒绝并回退内置默认配置，不会静默忽略拼写错误或已移除字段。一般配置告警日志仅输出文件名、规则名 / 索引、长度与脱敏摘要，不回显完整路径、正则表达式或 Base64 原值；只有配置文件解析失败（error 级）会输出配置文件路径及首个错误行的行号 / 列号与内容摘要，便于直接定位问题。
 
@@ -47,7 +47,7 @@ talc_heap_size = 4194304            # 4096..=1 GiB，别名 heap_size
 
 | 字段 | 默认值 | 说明 |
 |---|---|---|
-| `toolchain` | `"stable"` | 安全字符集 `[A-Za-z0-9._-]`，长度 1~64 字节，首字符不得为 `-` / `+` / `.`，末字符不得为 `.`，并直接拒绝 `.` 与 `..`；常见的 `stable` / `beta` / `nightly[-YYYY-MM-DD]` / `X.Y[.Z]` 与自定义工具链名（如 `my-toolchain`）均可，是否存在由 rustup 运行期裁决；无效值告警并回退 `stable` |
+| `toolchain` | `"stable"` | 允许首尾空白与单个前导 `+` 并在校验前剥离；其余须为安全字符集 `[A-Za-z0-9._-]`（1~64 字节，剥离后首字符不得为 `-` / `.`，末字符不得为 `.`，并直接拒绝 `.` 与 `..`）；常见的 `stable` / `beta` / `nightly[-YYYY-MM-DD]` / `X.Y[.Z]` 与自定义工具链名（如 `my-toolchain`）均可，是否存在由 rustup 运行期裁决；空、纯空白或无效值（含 `++...`）告警并回退 `stable` |
 | `target` | 无 | 可选目标三元组（2~4 段，每段以字母开头）；架构段允许 `.`（如 `thumbv8m.main-none-eabi`），但整体 `.` / `..` 段与路径分隔符仍被拒绝；空值视为未设置；交叉编译时必须与 Cargo `--target` 一致 |
 | `target_dir` | 临时目录下 `albedollvm/target_YYYY_MM_DD` | 必须是当前宿主平台支持的绝对路径（非 Windows 宿主仅接受 POSIX 绝对路径；Windows 宿主额外接受盘符与 UNC 路径），不得包含 NUL、空段或 `.` / `..` 段；空格、非 ASCII 与 `+` / `@` 等普通字符允许；非 Windows 宿主上的 Windows 盘符 / UNC 路径会被拒绝并回退默认目录；别名 `build_dir` |
 | `allocator` | `"talc"` | `"talc"` / `"libc"` / `"std"`；用于运行期桩生成的临时工程（`talc` / `libc` 为 no_std 工程） |
@@ -82,7 +82,7 @@ path = ["lib_unknown", "core"]
 # 省略 passes 或 passes = {} 表示全部 Pass 通配
 ```
 
-> **BREAKING（相对已发布版本）**：旧的 `passes = ["resolve_declare"]` / `pass = "resolve_declare"` 字符串或数组语法以及顶层 `level` 字段已移除，必须迁移为上述 map 语法。
+> **BREAKING（相对 `0.1.1-rc3`）**：旧的 `passes = ["resolve_declare"]` / `pass = "resolve_declare"` 字符串或数组语法以及顶层 `level` 字段已移除，必须迁移为上述 map 语法。
 
 #### `passes` 子表写法与规则归属
 
@@ -118,7 +118,7 @@ pred_level = "mixed"
 | `exclude` | `bool` | `false` | 排除规则；命中后优先于启用规则 |
 | `scope` | 字符串 | `"any"` | `any` / `import`（别名 `imports`、`external`）/ `definition`（别名 `declaration`、`def`、`defined`）/ `unspecified`（别名 `unknown`、`plain`，仅匹配无导入 / 定义上下文的普通符号） |
 
-`passes` 的键统一使用 snake_case（已发布版本中的 `BasicBlockSplit` 等 PascalCase 写法不再接受），与 `ModulePass::name()` / 日志展示用的 PascalCase `PASS_NAME` 解耦（例如规则键 `resolve_declare` 对应日志标签 `ResolveDeclare`，`basic_block_split` 对应 `BasicBlockSplit`，`control_flow_entanglement` 对应 `ControlFlowEntanglement`，`anti_disassembly` 对应 `AntiDisassembly`）；当前仅支持以下键：
+`passes` 的键统一使用 snake_case（更早已发布版本如 `0.1.1-rc3` 中的 `BasicBlockSplit` 等 PascalCase 写法已不接受），与 `ModulePass::name()` / 日志展示用的 PascalCase `PASS_NAME` 解耦（例如规则键 `resolve_declare` 对应日志标签 `ResolveDeclare`，`basic_block_split` 对应 `BasicBlockSplit`，`control_flow_entanglement` 对应 `ControlFlowEntanglement`，`anti_disassembly` 对应 `AntiDisassembly`）；当前仅支持以下键：
 
 | Pass 键 | 专有覆盖字段 |
 |---|---|
@@ -126,7 +126,7 @@ pred_level = "mixed"
 | `basic_block_split` | 见下方规则覆盖字段表；空表 `{}` 表示显式启用但完全继承 `[basic_block_split]` |
 | `control_flow_entanglement` | 见下方规则覆盖字段表；空表 `{}` 表示显式启用但完全继承 `[control_flow_entanglement]` |
 | `control_flow_flattening` | `skip_total_blocks`、`max_native_switch_cases`、`max_total_switch_cases`、`max_fix_stack_iters`、`decoy_cases_pct`、`dispatch`（均为可选覆盖；未设置继承 `[control_flow_flattening]`，详见 [control_flow_flattening.md](passes/control_flow_flattening.md)） |
-| `anti_disassembly` | `insert_count_max`、`insert_pct`、`asm_count`、`asm_garbage`（均为可选覆盖；未设置继承 `[anti_disassembly]`，详见 [anti_disassembly.md](passes/anti_disassembly.md)） |
+| `anti_disassembly` | `insert_count_max`、`insert_pct`、`asm_count`、`asm_garbage`（均为可选覆盖；未设置继承 `[anti_disassembly]`，`entry_required` 仅属于全局配置，详见 [anti_disassembly.md](passes/anti_disassembly.md)） |
 | `mixed_boolean_arithmetic` | `skip_total_insts`、`max_replaced_insts`、`inst_pct`、`simd_enabled`、`poison_refinement_enabled`（均为可选覆盖；未设置继承 `[mixed_boolean_arithmetic]`，详见 [mixed_boolean_arithmetic.md](passes/mixed_boolean_arithmetic.md)） |
 | `affine_encoding` | `skip_total_insts`、`max_replaced_insts`、`encode_pct`、`rekey_pct`、`poison_refinement_enabled`（均为可选覆盖；未设置继承 `[affine_encoding]`，详见 [affine_encoding.md](passes/affine_encoding.md)） |
 | `rust_remove_panic` | `mode`、`exit_code`（均为可选覆盖；未设置继承 `[rust_remove_panic]`，详见 [rust_remove_panic.md](passes/rust_remove_panic.md)） |
@@ -153,7 +153,7 @@ pred_level = "mixed"
 | `invoke_pct` | `Option<u8>` | `invoke` 正常边 trampoline 纠缠的概率（0..=100，越界截断） |
 | `twin_pct` | `Option<u8>` | 无条件边改写为运行期语义双胞胎分支的概率（0..=100，越界截断） |
 
-`[basic_block_split]` 的 `enabled` 与 `other_pct` 是 Pass 级/未命中规则时的全局字段，不能写入 `basic_block_split` 规则表；`[control_flow_entanglement]`、`[control_flow_flattening]`、`[anti_disassembly]`、`[mixed_boolean_arithmetic]`、`[affine_encoding]` 与 `[rust_remove_panic]` 的 `enabled`、`other_pct`（`rust_remove_panic` 为 `enabled`）同样不能写入各自规则表。
+`[basic_block_split]` 的 `enabled` 与 `other_pct` 是 Pass 级/未命中规则时的全局字段，不能写入 `basic_block_split` 规则表；`[control_flow_entanglement]`、`[control_flow_flattening]`、`[anti_disassembly]`（含 `entry_required`）、`[mixed_boolean_arithmetic]`、`[affine_encoding]` 与 `[rust_remove_panic]` 的 `enabled` / `other_pct`（`rust_remove_panic` 仅 `enabled`）以及 `[resolve_declare]` 的 `enabled` / `other_pct` / `other_level` 同样不能写入各自规则表。
 
 > `bbs` 与 `cfe` 是两个独立 Pass：`passes = { basic_block_split = {...} }` 只把函数显式分配给 `bbs`，会让 `cfe` 认为函数已被指定给其他 Pass 而跳过；需要同时生效时请在同一规则中同时列出两个键（或使用空 `passes` 通配规则）。推荐 `-C passes=bbs,cfe`。
 
@@ -192,4 +192,4 @@ pred_level = "mixed"
 配置结构体需使用 `#[serde(default)]` 并手写 `impl Default`，统一加 `deny_unknown_fields` 拒绝未知字段；校验与归一放在 `finalize()` 中（只告警并就地修正，禁止 panic）。完整规范见 [CONTRIBUTING.md](../CONTRIBUTING.md) §4.1。
 
 - 数值字段（`u8` / `usize` 及其可选规则覆盖字段）反序列化时接受越界或负数值并饱和截断，随后由各配置段 `finalize()` 继续归一（如百分比截断至 `0..=100`）；只有语法或类型错误（如字符串写在整数字段）才会触发整份配置回退默认值。
-- 负值不再静默截断：`u8` / `usize` 负值会告警并只说明「按 `0` 处理」（`0` 的具体含义由字段文档决定，例如 `skip_total_blocks = 0` 在 BBS / CFE / CFF 表示无上限，而 `skip_total_insts = 0` 表示跳过所有非空函数，`max_added_blocks = 0` 表示不处理站点）；`Option<u8>` 负值按 `0` 处理，`Option<usize>` 负值告警并回退为未设置（继承全局默认）。
+- 反序列化阶段的数值归一：`u8` / `usize` 负值会告警并只说明「按 `0` 处理」（`0` 的具体含义由字段文档决定，例如 `skip_total_blocks = 0` 在 BBS / CFE / CFF 表示无上限，而 `skip_total_insts = 0` 表示跳过所有非空函数，`max_added_blocks = 0` 表示不处理站点）；`Option<u8>` 负值按 `0` 处理，`Option<usize>` 负值告警并回退为未设置（继承全局默认）。

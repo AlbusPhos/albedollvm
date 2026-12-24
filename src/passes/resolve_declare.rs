@@ -8,6 +8,10 @@
 
 // src/passes/resolve_declare.rs
 
+//! 动态符号解析 Pass：基于系统库白名单与解析桩改写外部声明与调用，支持
+//! delayed-load、TLS、ConstantExpr 及 mem/math 桩注入；配置见 `[resolve_declare]`
+//! 与 `docs/passes/resolve_declare.md`。
+
 use std::ffi::{CStr, c_char, c_uint};
 use std::sync::LazyLock;
 
@@ -83,9 +87,16 @@ impl<'ctx> DeclValue<'ctx> {
         }
     }
 
-    /// SAFETY: 调用方必须保证该声明已无任何 User，且自身仍是模块中的声明。
+    /// 删除当前模块中的该声明并从符号表移除。
+    ///
+    /// # Safety
+    ///
+    /// 调用方必须保证该声明已无任何 Use/User，且自身仍是当前存活模块中的声明；
+    /// 删除后不得再访问该引用。
     #[inline]
     unsafe fn delete(self) {
+        // SAFETY: 调用方已保证声明无任何 User 且属于当前存活模块；inkwell 的
+        // delete 直接释放该声明并从模块符号表移除，此处不再访问旧引用。
         unsafe {
             match self {
                 Self::Function(func) => func.delete(),
@@ -133,8 +144,15 @@ fn classify_failure(
     }
 }
 
-/// LLVM 22 C API 未暴露 `isDSOLocal()`，通过声明文本整词匹配 `dso_local` 判定。
+/// LLVM 21–23 C API 未暴露 `isDSOLocal()`，通过声明文本整词匹配 `dso_local` 判定。
+///
+/// # Safety
+///
+/// `value_ref` 必须是当前存活 `LLVMContext` 中的有效 LLVM 值引用（通常为声明），
+/// 且其所属模块在调用期间存活；函数只读打印文本，不修改 IR 或常量池。
 unsafe fn is_dso_local_decl(value_ref: LLVMValueRef) -> bool {
+    // SAFETY: value_ref 是调用方保证存活的 LLVM 值；LLVMPrintValueToString
+    // 返回新分配字符串，仅只读读取文本后在返回前释放，不修改 IR/常量池。
     unsafe {
         let msg = LLVMPrintValueToString(value_ref);
         if msg.is_null() {
@@ -150,7 +168,14 @@ unsafe fn is_dso_local_decl(value_ref: LLVMValueRef) -> bool {
 }
 
 /// 判断指令是否为 `llvm.*` 内建函数调用（其常量操作数不能被运行期值替换）
+///
+/// # Safety
+///
+/// `inst` 必须是当前存活模块中的有效指令引用，其被调操作数（若有）属于同一
+/// 存活 `LLVMContext`；名称字节仅在调用期间借用，不修改 IR。
 unsafe fn is_llvm_intrinsic_call(inst: LLVMValueRef) -> bool {
+    // SAFETY: inst 为存活指令；LLVMGetCalledValue 只读读取操作数，
+    // LLVMGetValueName2 返回的名称字节在读取期间有效且不保留指针。
     unsafe {
         let called = LLVMGetCalledValue(inst);
         if called.is_null() || LLVMIsAFunction(called).is_null() {
@@ -165,7 +190,14 @@ unsafe fn is_llvm_intrinsic_call(inst: LLVMValueRef) -> bool {
 }
 
 /// 在块顶部（跳过 PHI、入口 alloca 与 EH pad）选择支配所有使用与 PHI 前驱边的插入点。
+///
+/// # Safety
+///
+/// `bb` 必须是当前存活模块中的有效基本块引用且其父函数存活；函数只读遍历
+/// 入口块、指令链表与操作码，不修改 CFG 或 IR。
 unsafe fn find_block_anchor(bb: LLVMBasicBlockRef) -> Option<LLVMValueRef> {
+    // SAFETY: bb 为调用方保证存活的基本块，父函数/入口块及指令链表均属当前
+    // 存活模块；以下遍历均为只读查询。
     unsafe {
         let parent = LLVMGetBasicBlockParent(bb);
         let entry = if parent.is_null() {
@@ -200,6 +232,12 @@ unsafe fn find_block_anchor(bb: LLVMBasicBlockRef) -> Option<LLVMValueRef> {
 }
 
 /// 按 `(resolver, basic block)` 缓存块顶解析调用，同块内共享一次。
+///
+/// # Safety
+///
+/// `ctx_ref`、`resolver_fn_ref` 与 `block` 必须属于同一存活 `LLVMContext`/模块，
+/// 且 `resolver_fn_ref` 为存活函数、`block` 为存活基本块；`cache` 与
+/// `funclet_cache` 不得持有悬空引用。函数会在选定锚点前插入调用并写入缓存。
 unsafe fn ensure_block_resolver_call(
     ctx_ref: LLVMContextRef,
     resolver_fn_ref: LLVMValueRef,
@@ -207,6 +245,9 @@ unsafe fn ensure_block_resolver_call(
     cache: &mut FxHashMap<(usize, usize), LLVMValueRef>,
     funclet_cache: &mut FuncletCache,
 ) -> Option<LLVMValueRef> {
+    // SAFETY: ctx_ref/resolver_fn_ref/block 同属当前存活模块与 Context；缓存命中
+    // 返回的 call_ref 保持存活，未命中时 find_block_anchor 返回 block 内存活指令，
+    // 由 build_funclet_call 在其前插入调用。
     unsafe {
         let key = (resolver_fn_ref as usize, block as usize);
         if let Some(&call_ref) = cache.get(&key) {
@@ -300,7 +341,8 @@ fn attr_kinds(names: &[&str]) -> Vec<c_uint> {
     names
         .iter()
         .map(|name| {
-            // SAFETY: name 切片在调用期间有效，LLVM 不保留指针。
+            // SAFETY: name 字节切片在调用期间有效且非空，LLVMGetEnumAttributeKindForName
+            // 仅按长度读取，不保留指针、不修改 LLVMContext 状态。
             unsafe { LLVMGetEnumAttributeKindForName(name.as_ptr() as *const c_char, name.len()) }
         })
         .filter(|&kind| kind != 0)
@@ -318,7 +360,14 @@ static CALL_SITE_KINDS: LazyLock<Vec<c_uint>> = LazyLock::new(|| attr_kinds(CALL
 static UNSAFE_FN_KINDS: LazyLock<Vec<c_uint>> = LazyLock::new(|| attr_kinds(UNSAFE_FN_ATTRS));
 
 /// 枚举某个属性索引上的全部属性引用（枚举 / 整数 / 类型 / 字符串）。
+///
+/// # Safety
+///
+/// `fn_ref` 必须是当前存活模块/Context 中的有效函数或调用相关值，`idx` 为合法
+/// 属性索引（函数索引或参数索引）；函数只读枚举属性并复制句柄，不修改 IR。
 unsafe fn attrs_at(fn_ref: LLVMValueRef, idx: LLVMAttributeIndex) -> Vec<LLVMAttributeRef> {
+    // SAFETY: fn_ref 为存活 LLVM 值且 idx 合法；按 LLVMGetAttributeCountAtIndex
+    // 查询的数量分配缓冲区并由 LLVMGetAttributesAtIndex 填充，均为只读查询。
     unsafe {
         let count = LLVMGetAttributeCountAtIndex(fn_ref, idx);
         if count == 0 {
@@ -332,7 +381,14 @@ unsafe fn attrs_at(fn_ref: LLVMValueRef, idx: LLVMAttributeIndex) -> Vec<LLVMAtt
 }
 
 /// 属性 kind；字符串属性没有枚举 kind，返回 `None`。
+///
+/// # Safety
+///
+/// `attr` 必须是当前存活 `LLVMContext` 返回的有效非空属性引用；函数只读判断
+/// 属性形态并查询枚举 kind，不修改属性表或常量池。
 unsafe fn attr_kind(attr: LLVMAttributeRef) -> Option<c_uint> {
+    // SAFETY: attr 由调用方保证非空且来自存活 Context；
+    // LLVMIsStringAttribute/LLVMGetEnumAttributeKind 仅只读分派。
     unsafe {
         if LLVMIsStringAttribute(attr) != 0 {
             None
@@ -347,7 +403,15 @@ unsafe fn attr_kind(attr: LLVMAttributeRef) -> Option<c_uint> {
 /// 类型属性（`sret` / `byval` / `byref` / `preallocated` / `inalloca` 等）不带 kind
 /// 查询入口，必须整体枚举后分类：仅 [`FORWARDABLE_TYPE_ATTRS`] 可转发，其余类型属性
 /// （尤其 `preallocated` / `inalloca`）一律拒绝跳板，回退到保留调用点原属性的指令级路径。
+///
+/// # Safety
+///
+/// `fn_ref` 必须是当前存活模块/Context 中的有效函数引用，`param_count` 与
+/// `LLVMCountParams(fn_ref)` 一致以使 1..=param_count 索引合法；函数只读枚举
+/// 参数与返回值属性，不修改函数声明。
 unsafe fn has_unsupported_param_attrs(fn_ref: LLVMValueRef, param_count: c_uint) -> bool {
+    // SAFETY: fn_ref 为存活函数引用，idx 遍历于合法参数属性索引范围；
+    // attrs_at/attr_kind 及 LLVMIsTypeAttribute 均只读查询属性表。
     unsafe {
         for idx in 1..=param_count {
             for attr in attrs_at(fn_ref, idx as LLVMAttributeIndex) {
@@ -369,7 +433,14 @@ unsafe fn has_unsupported_param_attrs(fn_ref: LLVMValueRef, param_count: c_uint)
 }
 
 /// 判断声明是否存在禁止走跳板路径的函数级属性
+///
+/// # Safety
+///
+/// `fn_ref` 必须是当前存活模块/Context 中的有效函数引用；函数仅以合法函数属性
+/// 索引读取枚举属性，不修改声明或常量池。
 unsafe fn has_unsupported_fn_attrs(fn_ref: LLVMValueRef) -> bool {
+    // SAFETY: fn_ref 为存活函数引用；LLVMAttributeFunctionIndex 是合法函数
+    // 属性索引，LLVMGetEnumAttributeAtIndex 仅只读查询。
     unsafe {
         UNSUPPORTED_FN_KINDS.iter().any(|&kind| {
             !LLVMGetEnumAttributeAtIndex(
@@ -386,7 +457,16 @@ unsafe fn has_unsupported_fn_attrs(fn_ref: LLVMValueRef) -> bool {
 ///
 /// 类型属性（`sret` / `byval` / `byref`）按原索引逐属性复制；调用点索引与函数属性
 /// 索引一致（0 为返回值，1 起为参数）。
+///
+/// # Safety
+///
+/// `fn_ref` 与 `call_ref` 必须属于同一存活 `LLVMContext`/模块，前者是存活函数
+/// 声明，后者是本次新建且尚未共享的存活调用指令；`param_count` 与函数参数数量
+/// 一致。函数会向 `call_ref` 追加调用点属性，不修改常量池。
 unsafe fn copy_call_site_attrs(fn_ref: LLVMValueRef, call_ref: LLVMValueRef, param_count: c_uint) {
+    // SAFETY: fn_ref/call_ref 同属当前存活模块与 Context；idx 在合法属性索引内，
+    // 来源属性只读枚举，目标 call_ref 为新建调用指令；LLVMAddCallSiteAttribute
+    // 仅追加属性，不破坏常量池或已有 Use 链。
     unsafe {
         for idx in 0..=param_count {
             for attr in attrs_at(fn_ref, idx as LLVMAttributeIndex) {
@@ -407,7 +487,14 @@ unsafe fn copy_call_site_attrs(fn_ref: LLVMValueRef, call_ref: LLVMValueRef, par
 }
 
 /// 剥离声明阶段残留的回调 / 内存效应 / 可推测 / 不可递归等失效属性
+///
+/// # Safety
+///
+/// `fn_ref` 必须是当前存活模块/Context 中的有效函数引用；函数会移除函数级枚举
+/// 属性，调用方须确保其已是待剥离失效属性的跳板声明，移除后不破坏 IR 语义。
 unsafe fn strip_unsafe_fn_attrs(fn_ref: LLVMValueRef) {
+    // SAFETY: fn_ref 为当前存活函数引用；仅按缓存的枚举 kind 移除函数级属性，
+    // 不触及常量池或操作数 Use 链。
     unsafe {
         for &kind in UNSAFE_FN_KINDS.iter() {
             LLVMRemoveEnumAttributeAtIndex(
@@ -420,7 +507,14 @@ unsafe fn strip_unsafe_fn_attrs(fn_ref: LLVMValueRef) {
 }
 
 /// 是否可原地转为跳板：非变参强符号导入、无 Comdat/section，且无受限属性。
+///
+/// # Safety
+///
+/// `fn_ref` 必须是当前存活模块/Context 中的有效函数声明引用；函数只读查询类型、
+/// 链接属性、Comdat、section 与属性，section 返回的字符串仅在调用期间借用。
 unsafe fn can_convert_to_thunk(fn_ref: LLVMValueRef) -> bool {
+    // SAFETY: fn_ref 为存活函数声明引用；所有查询均为只读，LLVMGetSection 返回
+    // 的字符串在本次调用期间有效，不保留指针、不修改 IR。
     unsafe {
         let fn_ty = LLVMGlobalGetValueType(fn_ref);
         if fn_ty.is_null() || LLVMIsFunctionVarArg(fn_ty) != 0 {
@@ -449,7 +543,16 @@ unsafe fn can_convert_to_thunk(fn_ref: LLVMValueRef) -> bool {
 }
 
 /// 回滚跳板构建：释放 builder 并删除新建基本块。
+///
+/// # Safety
+///
+/// `builder` 非空时必须是本次失败构建创建且尚未释放的 builder；`blocks` 中每个
+/// 非空基本块必须是本次构建新建、仍挂在该存活函数上的基本块且未被其它使用者
+/// 引用。释放 builder 与删除基本块后不得再使用这些句柄。
 unsafe fn abort_thunk_build(builder: LLVMBuilderRef, blocks: &[LLVMBasicBlockRef]) {
+    // SAFETY: builder 与 blocks 均由本次跳板构建在返回失败前创建，尚未释放且
+    // 不再被引用；LLVMDisposeBuilder 释放 builder，LLVMDeleteBasicBlock 清理
+    // 新建块，之后不再访问这些句柄。
     unsafe {
         if !builder.is_null() {
             LLVMDisposeBuilder(builder);
@@ -464,11 +567,21 @@ unsafe fn abort_thunk_build(builder: LLVMBuilderRef, blocks: &[LLVMBasicBlockRef
 
 /// 将强符号外部函数声明原地改写为 `define internal` 跳板：
 /// 解析桩按 `PrintAndTrap` 策略保证失败时不会返回空指针，跳板直接 tail call 转发。
+///
+/// # Safety
+///
+/// `ctx_ref`、`fn_ref`、`resolver_ref` 须同属当前存活模块/上下文；`fn_ref` 须是
+/// 已通过 [`can_convert_to_thunk`] 检查且尚无函数体的外部函数声明，`resolver_ref`
+/// 须是可无参调用并返回指针的存活解析函数。函数会把 `fn_ref` 原地改写为
+/// internal 定义，原有句柄仍有效但此后不再是可扩展声明。
 unsafe fn convert_decl_to_thunk(
     ctx_ref: LLVMContextRef,
     fn_ref: LLVMValueRef,
     resolver_ref: LLVMValueRef,
 ) -> bool {
+    // SAFETY: ctx_ref 与 fn_ref/resolver_ref 同属当前存活模块且其他引用未释放；
+    // fn_ref 为待转跳板的函数声明。新建入口块/调用/返回仅经 LLVM builder 操作
+    // 该函数并使用合法操作数；失败时回滚新建块，最后设置 linkage/可见性字段。
     unsafe {
         let fn_ty = LLVMGlobalGetValueType(fn_ref);
         let resolver_ty = LLVMGlobalGetValueType(resolver_ref);
@@ -567,6 +680,13 @@ struct FallbackOutcome {
 }
 
 /// 用块顶解析调用作为叶子，重建经 ConstantExpr 间接引用目标的指令操作数。
+///
+/// # Safety
+///
+/// `ctx_ref`、`decl_ref`、`resolver_ref` 必须属于同一存活模块/上下文，
+/// `decl_ref` 是仍有合法引用的存活声明值，`resolver_ref` 为存活函数；缓存中
+/// 句柄保持存活。函数通过新建指令与 `LLVMSetOperand` 改写已有指令，不修改
+/// `ConstantExpr` 唯一化常量或其它 Use 链。
 unsafe fn rewrite_const_expr_uses_with_resolver(
     ctx_ref: LLVMContextRef,
     decl_ref: LLVMValueRef,
@@ -574,6 +694,9 @@ unsafe fn rewrite_const_expr_uses_with_resolver(
     call_cache: &mut FxHashMap<(usize, usize), LLVMValueRef>,
     funclet_cache: &mut FuncletCache,
 ) -> usize {
+    // SAFETY: ctx_ref/decl_ref/resolver_ref 同属当前存活模块与 Context，缓存
+    // 句柄保持存活；只读遍历 ConstantExpr/指令 Use 链，在合法基本块/前驱边前
+    // 新建指令并改写指令操作数，不触碰常量池唯一化节点。
     unsafe {
         let const_exprs = collect_const_expr_users(decl_ref);
         if const_exprs.is_empty() {
@@ -643,6 +766,14 @@ unsafe fn rewrite_const_expr_uses_with_resolver(
 }
 
 /// 无法原地转跳板的目标（全局变量、变参/弱符号等）走指令级替换兜底路径。
+///
+/// # Safety
+///
+/// `ctx_ref`、`decl_ref`、`resolver_ref` 与 `module` 必须同属当前存活模块/上下文，
+/// `decl_ref` 为仍在模块中的存活声明且在本轮改写期间不被并发修改，`resolver_ref`
+/// 为存活函数，缓存句柄保持有效。函数会插入调用、改写指令操作数并删除指针槽
+/// `load` 指令，但不修改 `ConstantExpr` 常量池节点。
+// 参数较多用于直接传递解析上下文，避免为单一调用点引入额外结构体。
 #[allow(clippy::too_many_arguments)]
 unsafe fn rewrite_decl_uses_instruction_level(
     ctx_ref: LLVMContextRef,
@@ -657,6 +788,9 @@ unsafe fn rewrite_decl_uses_instruction_level(
 ) -> FallbackOutcome {
     let mut rewritten = 0usize;
 
+    // SAFETY: ctx_ref/decl_ref/resolver_ref/module 同属当前存活模块与 Context，
+    // decl_ref 为待处理声明且遍历到的 User 均存活；改写只经 LLVMSetOperand、
+    // replace_instruction_operand 与删除指针槽 load 完成，保留 ConstantExpr 引用。
     unsafe {
         // 先处理 ConstantExpr 间接引用，再遍历直接 Use；指针槽跳过该路径，
         // 避免把 `__imp_foo` 槽地址经 ConstantExpr 重写。
@@ -846,10 +980,18 @@ fn math_intrinsic_libcall(name: &str) -> Option<&'static str> {
 ///
 /// 只有对应 libm 导出名位于目标平台白名单中时才提升，避免把无法解析的符号
 /// 引入零导入构建。返回 `(替换的调用点数, 是否修改了模块)`。
+///
+/// # Safety
+///
+/// `module_ref` 必须是当前存活模块（其所属 `LLVMContext` 存活）；函数会遍历模块
+/// 函数/基本块/指令并在白名单命中时新增外部 libm 声明、改写调用被调操作数，
+/// 要求调用方独占模块且遍历到的句柄有效。
 unsafe fn promote_math_intrinsics(
     module_ref: LLVMModuleRef,
     target: SymbolTarget,
 ) -> (usize, bool) {
+    // SAFETY: module_ref 为当前存活模块；遍历先缓存 next 再改写，新增声明
+    // 与指令操作数替换都在同一模块/Context 内进行，保持已有句柄与 Use 链有效。
     unsafe {
         let mut promoted = 0usize;
         let mut modified = false;
@@ -1123,8 +1265,10 @@ fn pick_decl(
         }
     };
 
-    // Mangled / 非 C ABI 符号已在入口白名单闸门统一拦截；此处继续做
+    // Mangled / 非 C ABI 符号已在进入目标函数规则决策前拦截；此处继续做
     // dso_local / 可见性等形态过滤。
+    // SAFETY: decl_ref 是调用方传入的当前模块存活声明引用；is_dso_local_decl
+    // 只打印并读取文本，不修改 IR 或常量池。
     if !cfg.resolve_dso_local && unsafe { is_dso_local_decl(decl_ref) } {
         pdebug!(
             TAG,
@@ -1134,6 +1278,8 @@ fn pick_decl(
         return None;
     }
 
+    // SAFETY: decl_ref 是当前模块中存活的函数/全局声明引用；LLVMGetVisibility
+    // 只读查询可见性，不修改 IR。
     if unsafe {
         matches!(
             LLVMGetVisibility(decl_ref),
@@ -1148,6 +1294,8 @@ fn pick_decl(
         return None;
     }
 
+    // SAFETY: decl_ref 是当前模块中存活的声明引用；LLVMGetLinkage 只读查询链接属性。
+    // SAFETY: 同一 decl_ref 仍存活；LLVMGetDLLStorageClass 只读查询 DLL 存储类。
     let failure = classify_failure(unsafe { LLVMGetLinkage(decl_ref) }, unsafe {
         LLVMGetDLLStorageClass(decl_ref)
     })?;
@@ -1229,6 +1377,8 @@ impl ModulePass for ResolveDeclarePass {
 
         let inkwell_module = module.as_inkwell();
         let m = &*inkwell_module;
+        // SAFETY: m 是本次 run 中存活的模块（inkwell_module 借用自 module），
+        // 其指针非空；返回的 LLVMContextRef 在模块存活期间有效。
         let ctx_ref = unsafe { LLVMGetModuleContext(m.as_mut_ptr()) };
 
         let triple = m.get_triple();
@@ -1245,7 +1395,7 @@ impl ModulePass for ResolveDeclarePass {
             pdebug!(
                 tag,
                 module,
-                "模块未声明目标三元组，按通用（ELF）语义继续解析。"
+                "模块未声明目标三元组，按未知目标继续解析（白名单查询 ELF / Mach-O / COFF 并集）。"
             );
         }
 
@@ -1264,6 +1414,8 @@ impl ModulePass for ResolveDeclarePass {
                         // 最终二进制的 .dynsym 导出表中。
                         for name in MEM_BUILTIN_SYMBOLS {
                             if let Some(func) = m.get_function(name) {
+                                // SAFETY: func 取自当前存活模块 m 的函数表，属于同一 Context；
+                                // 仅修改该函数可见性字段，不破坏常量池或 Use 链。
                                 unsafe {
                                     LLVMSetVisibility(
                                         func.as_value_ref(),
@@ -1305,6 +1457,8 @@ impl ModulePass for ResolveDeclarePass {
 
         // 先把 llvm.pow 等数学内建提升为普通声明，纳入统一解析流程。
         let (promoted_math, math_modified) = if cfg.resolve_math_intrinsics {
+            // SAFETY: m 是当前存活模块；promote_math_intrinsics 只遍历并改写
+            // 该模块内的声明与调用操作数。
             unsafe { promote_math_intrinsics(m.as_mut_ptr(), target) }
         } else {
             (0, false)
@@ -1323,10 +1477,14 @@ impl ModulePass for ResolveDeclarePass {
 
         for func in m.get_functions() {
             if func.get_first_basic_block().is_some()
+                // SAFETY: func 是当前 m 迭代得到的存活函数声明；LLVMGetFirstUse
+                // 只读查询其 Use 链表。
                 || unsafe { LLVMGetFirstUse(func.as_value_ref()) }.is_null()
             {
                 continue;
             }
+            // SAFETY: func 为当前模块中存活的函数声明；LLVMGetDLLStorageClass
+            // 只读查询 DLL 存储类。
             if !is_import_linkage(func.get_linkage(), unsafe {
                 LLVMGetDLLStorageClass(func.as_value_ref())
             }) {
@@ -1365,10 +1523,14 @@ impl ModulePass for ResolveDeclarePass {
 
         for global in m.get_globals() {
             if global.get_initializer().is_some()
+                // SAFETY: global 为当前 m 迭代得到的存活全局量；LLVMGetFirstUse
+                // 只读查询其 Use 链表。
                 || unsafe { LLVMGetFirstUse(global.as_value_ref()) }.is_null()
             {
                 continue;
             }
+            // SAFETY: global 是当前模块中存活的全局量；LLVMGetDLLStorageClass
+            // 只读查询其 DLL 存储类。
             if !is_import_linkage(global.get_linkage(), unsafe {
                 LLVMGetDLLStorageClass(global.as_value_ref())
             }) {
@@ -1527,8 +1689,12 @@ impl ModulePass for ResolveDeclarePass {
                 // 替换以保留“失败得到 null”的可观测语义。
                 if let DeclValue::Function(_) = *decl
                     && group.failure == ResolveFailure::PrintAndTrap
+                    // SAFETY: decl_ref 是当前模块中存活的函数声明引用，与 ctx_ref /
+                    // resolver_ref 同属一个 Context；can_convert_to_thunk 只读查询形态。
                     && unsafe { can_convert_to_thunk(decl_ref) }
                 {
+                    // SAFETY: decl_ref 满足原地转跳板前提且仍为存活声明，resolver_ref
+                    // 为同模块存活的解析函数；改写只操作该函数与当前 Context。
                     if unsafe { convert_decl_to_thunk(ctx_ref, decl_ref, resolver_ref) } {
                         thunk_count += 1;
                         pdebug!(
@@ -1544,6 +1710,8 @@ impl ModulePass for ResolveDeclarePass {
                 }
 
                 // 全局数据 / 变参函数 / 弱符号函数：指令级操作数替换兜底。
+                // SAFETY: ctx_ref、decl_ref、resolver_ref 与 module 同属当前存活模块；
+                // decl_ref 仍存活且为待处理声明，缓存中的引用保持有效。
                 let outcome = unsafe {
                     rewrite_decl_uses_instruction_level(
                         ctx_ref,
@@ -1559,6 +1727,8 @@ impl ModulePass for ResolveDeclarePass {
                 };
                 rewritten_uses += outcome.rewritten;
                 if outcome.removed {
+                    // SAFETY: outcome.removed 表明 decl 已无任何 Use/User 且声明仍在
+                    // 当前存活模块中；删除后不再访问该引用。
                     unsafe { (*decl).delete() };
                     removed_decls += 1;
                     pdebug!(

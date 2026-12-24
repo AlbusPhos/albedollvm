@@ -31,7 +31,7 @@ fn decompress(name: &str, bytes: &[u8]) -> Box<[u8]> {
             if !DECOMPRESS_FAILED_WARNED.swap(true, Ordering::Relaxed) {
                 pwarn!(
                     TAG,
-                    "{} 白名单 LZ4 解压失败，已降级为空白名单（当前目标分区为空，对应符号保持原导入）: {:?}",
+                    "{} 白名单 LZ4 解压失败，已降级为空白名单（当前目标分区为空；strict 或未被显式规则放行的 extra 模式下对应符号保持原导入，off 与显式放行的 extra 仍可解析）: {:?}",
                     name,
                     err
                 );
@@ -41,15 +41,15 @@ fn decompress(name: &str, bytes: &[u8]) -> Box<[u8]> {
     }
 }
 
-/// ELF 目标（Linux / Android）的系统库白名单。
+/// ELF 及类 ELF 目标（Linux / BSD / Android）的系统库白名单。
 pub(crate) static ELF_SYMBOLS: LazyLock<Box<[u8]>> =
     LazyLock::new(|| decompress("ELF", ELF_SYMBOLS_LZ4));
 
-/// Mach-O 目标（macOS）的系统库白名单。
+/// Mach-O 目标（macOS / iOS 等）的系统库白名单。
 pub(crate) static MACHO_SYMBOLS: LazyLock<Box<[u8]>> =
     LazyLock::new(|| decompress("Mach-O", MACHO_SYMBOLS_LZ4));
 
-/// COFF 目标（Windows MSVC / MinGW）的系统库白名单。
+/// COFF 目标（Windows MSVC / MinGW，另含 Cygwin、UEFI 等 PE 目标）的系统库白名单。
 pub(crate) static COFF_SYMBOLS: LazyLock<Box<[u8]>> =
     LazyLock::new(|| decompress("COFF", COFF_SYMBOLS_LZ4));
 

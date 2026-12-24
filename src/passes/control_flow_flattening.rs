@@ -26,6 +26,7 @@ use llvm_pass::inkwell::values::{
     AsValueRef, BasicValue, BasicValueEnum, CallSiteValue, FunctionValue, InstructionValue,
     IntValue, Operand, PointerValue,
 };
+// LLVM 21~23 的 llvm-sys 将 LLVMIsABranchInst 标记为 deprecated，跨版本兼容仍需调用。
 #[allow(deprecated)]
 use llvm_pass::llvm_sys::core::LLVMIsABranchInst;
 use llvm_pass::llvm_sys::core::{
@@ -96,28 +97,34 @@ fn decoy_case_count(blocks: usize, pct: u8) -> usize {
 
 /// 指令结果是否在 `bb` 外部或 PHI 节点中被使用。
 fn value_escapes(inst: InstructionValue<'_>, bb: BasicBlock<'_>) -> bool {
+    // SAFETY: inst 是当前函数基本块内迭代取得的存活指令；LLVMGetFirstUse 只读返回其 Use 链头（可能为空）。
     let mut use_ref = unsafe { LLVMGetFirstUse(inst.as_value_ref()) };
     while !use_ref.is_null() {
+        // SAFETY: use_ref 是 inst 的 Use 链上非空且有效的 Use；LLVMGetUser 只读返回其使用者 ValueRef。
         let user = unsafe { LLVMGetUser(use_ref) };
+        // SAFETY: user 是 Use 链上的有效 ValueRef；LLVMIsAInstruction 只读判定是否为指令（非指令返回空指针）。
         let inst_user = unsafe { LLVMIsAInstruction(user) };
         if inst_user.is_null() {
             return true;
         }
+        // SAFETY: inst_user 已在上一行判非空且确认为指令；LLVMGetInstructionParent 只读返回其所属基本块。
         let user_bb = unsafe { LLVMGetInstructionParent(inst_user) };
         if user_bb != bb.as_mut_ptr()
+            // SAFETY: inst_user 已判非空且是当前函数内存活指令；LLVMGetInstructionOpcode 只读返回 opcode。
             || unsafe { LLVMGetInstructionOpcode(inst_user) } == LLVMOpcode::LLVMPHI
         {
             return true;
         }
+        // SAFETY: use_ref 是上一轮取得的有效非空 Use；LLVMGetNextUse 只读返回同链下一 Use 或空指针。
         use_ref = unsafe { LLVMGetNextUse(use_ref) };
     }
     false
 }
 
-/// 将 entry 块内的静态 alloca 归位到入口块头部。
+/// 将入口块内的静态 alloca 归位到入口块头部。
 ///
-/// `isStaticAlloca()` 仅对 entry 块内的常量大小 alloca 为真；含其他块 alloca
-/// 的函数已由 `should_skip_shape` 整函数跳过，避免 `fix_stack` 破坏其结构约束。
+/// `fix_stack` 保留入口块 alloca 结果不进入降级池；非入口块 alloca 只有逃逸且被
+/// 结构约束 intrinsic 使用时才在 `should_skip_shape` 中整函数跳过。
 fn hoist_static_allocas(func: FunctionValue<'_>) {
     let Some(entry) = func.get_first_basic_block() else {
         return;
@@ -128,6 +135,7 @@ fn hoist_static_allocas(func: FunctionValue<'_>) {
     let mut allocas = Vec::new();
     for bb in func.get_basic_blocks() {
         for inst in bb.get_instructions() {
+            // SAFETY: inst 是当前函数基本块内迭代的存活指令；LLVMGetInstructionOpcode 只读返回 opcode。
             if unsafe { LLVMGetInstructionOpcode(inst.as_value_ref()) } == LLVMOpcode::LLVMAlloca
                 && inst.is_static_alloca()
             {
@@ -146,17 +154,22 @@ fn hoist_static_allocas(func: FunctionValue<'_>) {
 /// 将降级栈槽的全部 load/store 标记为 volatile，避免后续 SROA/mem2reg 把
 /// 栈槽重新提升为 SSA（会使分发器静态路径出现未初始化读 / `undef` PHI）。
 fn mark_slot_accesses_volatile(slot: PointerValue<'_>) {
+    // SAFETY: slot 是当前函数内存活的栈槽指针值（由 demote_*_to_stack 返回）；LLVMGetFirstUse 只读返回其 Use 链头。
     let mut use_ref = unsafe { LLVMGetFirstUse(slot.as_value_ref()) };
     while !use_ref.is_null() {
+        // SAFETY: use_ref 是 slot 的 Use 链上非空且有效的 Use；LLVMGetUser 只读返回其使用者 ValueRef。
         let user = unsafe { LLVMGetUser(use_ref) };
+        // SAFETY: user 是 Use 链上的有效 ValueRef；LLVMIsAInstruction 只读判定是否为指令。
         let inst = unsafe { LLVMIsAInstruction(user) };
         if !inst.is_null() {
+            // SAFETY: inst 已判非空且由 LLVMIsAInstruction 确认为指令；LLVMGetInstructionOpcode 只读返回 opcode。
             let opcode = unsafe { LLVMGetInstructionOpcode(inst) };
             if matches!(opcode, LLVMOpcode::LLVMLoad | LLVMOpcode::LLVMStore) {
-                // SAFETY: user 已确认为 load/store 指令。
+                // SAFETY: inst 已由 opcode 确认为当前函数内存活的 Load/Store 指令；LLVMSetVolatile 仅设置该指令的 volatile 标志，不改变操作数或 Use 链。
                 unsafe { LLVMSetVolatile(inst, 1) };
             }
         }
+        // SAFETY: use_ref 是 slot Use 链上的有效非空 Use；LLVMGetNextUse 只读返回下一 Use 或空指针。
         use_ref = unsafe { LLVMGetNextUse(use_ref) };
     }
 }
@@ -172,6 +185,7 @@ fn fix_stack(func: FunctionValue<'_>, max_iters: usize) -> bool {
         let mut regs = Vec::new();
         for bb in func.get_basic_blocks() {
             for inst in bb.get_instructions() {
+                // SAFETY: inst 是当前函数基本块内迭代的存活指令；LLVMGetInstructionOpcode 只读返回 opcode。
                 let opcode = unsafe { LLVMGetInstructionOpcode(inst.as_value_ref()) };
                 if opcode == LLVMOpcode::LLVMPHI {
                     phis.push(inst);
@@ -196,6 +210,7 @@ fn fix_stack(func: FunctionValue<'_>, max_iters: usize) -> bool {
             let mut alive = Vec::with_capacity(phis.len());
             let mut erased_any = false;
             for phi in phis {
+                // SAFETY: phi 是当前函数内存活的 PHI 指令；LLVMGetFirstUse 只读返回其 Use 链头以判断是否无使用者。
                 if unsafe { LLVMGetFirstUse(phi.as_value_ref()) }.is_null() {
                     phi.erase_from_basic_block();
                     erased_any = true;
@@ -208,6 +223,7 @@ fn fix_stack(func: FunctionValue<'_>, max_iters: usize) -> bool {
                 break;
             }
         }
+        // SAFETY: inst 是当前函数内存活的寄存器候选指令；LLVMGetFirstUse 只读返回其 Use 链头，保留尚有使用者的指令。
         regs.retain(|inst| !unsafe { LLVMGetFirstUse(inst.as_value_ref()) }.is_null());
 
         if regs.is_empty() && phis.is_empty() {
@@ -219,14 +235,15 @@ fn fix_stack(func: FunctionValue<'_>, max_iters: usize) -> bool {
         rounds += 1;
         let insert_pt = entry.first_insertion_pt();
         for inst in regs {
-            // SAFETY: inst 来自存活基本块的非终结指令且仍有使用者；
-            // insert_pt 属于入口块或为空。
+            // SAFETY: inst 是当前函数内存活的非终结指令且仍有使用者，结果类型已确认支持栈槽；
+            // insert_pt 属于入口块或为 None，demote_reg_to_stack 会在该函数内建槽并重写使用点。
             if let Some(slot) = unsafe { inst.demote_reg_to_stack(true, insert_pt) } {
                 mark_slot_accesses_volatile(slot);
             }
         }
         for phi in phis {
-            // SAFETY: phi 已由 opcode 确认是 PHINode 且仍有使用者。
+            // SAFETY: phi 已由 opcode 确认为当前函数内存活的 PHI 且仍有使用者，结果类型支持栈槽；
+            // insert_pt 属于入口块或为 None，demote_phi_to_stack 仅在该函数内建槽并替换使用。
             let slot = unsafe { phi.demote_phi_to_stack(insert_pt) };
             mark_slot_accesses_volatile(slot);
         }
@@ -248,11 +265,10 @@ fn llvm_type_supports_stack_slot(ty: LLVMTypeRef, depth: u32) -> bool {
     if ty.is_null() || depth > MAX_TYPE_DEPTH {
         return false;
     }
-    // SAFETY: ty 来自指令结果类型或递归取得的有效子类型。
+    // SAFETY: ty 已判非空且属于当前 LLVMContext（来自指令结果类型或递归元素类型）；LLVMGetTypeKind 只读返回类型种类。
     let kind = unsafe { LLVMGetTypeKind(ty) };
     match kind {
-        LLVMTypeKind::LLVMVoidTypeKind
-        | LLVMTypeKind::LLVMHalfTypeKind
+        LLVMTypeKind::LLVMHalfTypeKind
         | LLVMTypeKind::LLVMFloatTypeKind
         | LLVMTypeKind::LLVMDoubleTypeKind
         | LLVMTypeKind::LLVMX86_FP80TypeKind
@@ -264,18 +280,19 @@ fn llvm_type_supports_stack_slot(ty: LLVMTypeRef, depth: u32) -> bool {
         LLVMTypeKind::LLVMArrayTypeKind
         | LLVMTypeKind::LLVMVectorTypeKind
         | LLVMTypeKind::LLVMScalableVectorTypeKind => {
-            // SAFETY: 已按类型 kind 确认是数组/向量；读取元素类型只读。
+            // SAFETY: 已按 kind 确认 ty 是当前 LLVMContext 的数组/向量类型；LLVMGetElementType 只读返回其元素类型，递归继续受深度与判空保护。
             let elem = unsafe { LLVMGetElementType(ty) };
             llvm_type_supports_stack_slot(elem, depth + 1)
         }
         LLVMTypeKind::LLVMStructTypeKind => {
-            // SAFETY: 已确认是 struct 类型；opaque struct 不可作为值类型，保守拒绝。
+            // SAFETY: 已按 kind 确认 ty 是当前 LLVMContext 的非空 struct 类型；LLVMIsOpaqueStruct 只读判定是否 opaque（opaque struct 非值类型，保守拒绝）。
             if unsafe { LLVMIsOpaqueStruct(ty) } != 0 {
                 return false;
             }
+            // SAFETY: ty 已确认是当前 LLVMContext 的非 opaque struct 类型；LLVMCountStructElementTypes 只读返回元素类型数量。
             let count = unsafe { LLVMCountStructElementTypes(ty) };
             (0..count).all(|idx| {
-                // SAFETY: idx < count，类型有效。
+                // SAFETY: ty 是当前 LLVMContext 的有效 struct 类型且 idx < count；LLVMStructGetTypeAtIndex 只读按有效索引取得元素类型。
                 let elem = unsafe { LLVMStructGetTypeAtIndex(ty, idx) };
                 llvm_type_supports_stack_slot(elem, depth + 1)
             })
@@ -286,30 +303,30 @@ fn llvm_type_supports_stack_slot(ty: LLVMTypeRef, depth: u32) -> bool {
 
 /// 指令结果类型是否可安全降级为栈槽。
 fn instruction_result_type_supports_stack_slot(inst: InstructionValue<'_>) -> bool {
-    // SAFETY: inst 是存活指令，LLVMTypeOf 对无效/void 指令也返回有效类型。
+    // SAFETY: inst 是当前函数内存活的非空指令 ValueRef；LLVMTypeOf 只读返回其（含 void）结果类型，不转移所有权。
     let ty = unsafe { LLVMTypeOf(inst.as_value_ref()) };
     llvm_type_supports_stack_slot(ty, 0)
 }
 
 /// 解析调用目标；穿透 GlobalAlias 链，返回可确认的函数值。
 fn resolve_called_function<'ctx>(inst: InstructionValue<'ctx>) -> Option<FunctionValue<'ctx>> {
-    // SAFETY: 调用方仅在 Call 指令上调用；LLVMGetCalledValue 读取被调操作数。
+    // SAFETY: 调用方仅在当前函数内存活的 Call 指令上调用；LLVMGetCalledValue 只读取出被调操作数。
     let mut raw = unsafe { LLVMGetCalledValue(inst.as_value_ref()) };
     for _ in 0..64 {
         if raw.is_null() {
             return None;
         }
-        // SAFETY: raw 是有效 ValueRef；LLVMIsAFunction 只读类型判定。
+        // SAFETY: raw 已判非空且是当前 LLVMContext 内的有效 ValueRef；LLVMIsAFunction 只读判定是否为 Function。
         if !unsafe { LLVMIsAFunction(raw) }.is_null() {
-            // SAFETY: 已确认 raw 是 Function 值。
+            // SAFETY: raw 已由 LLVMIsAFunction 确认非空且是当前模块/LLVMContext 内有效的 Function；FunctionValue::new 仅包装句柄，调用期间对象存活。
             return unsafe { FunctionValue::new(raw) };
         }
-        // SAFETY: 只读判定 raw 是否为 GlobalAlias。
+        // SAFETY: raw 已判非空且是当前 LLVMContext 内的有效 ValueRef；LLVMIsAGlobalAlias 只读判定是否为 GlobalAlias。
         let alias = unsafe { LLVMIsAGlobalAlias(raw) };
         if alias.is_null() {
             return None;
         }
-        // SAFETY: alias 是有效 GlobalAlias；读取 aliasee 不改变 IR。
+        // SAFETY: alias 已由 LLVMIsAGlobalAlias 确认是当前模块内非空有效的 GlobalAlias；LLVMAliasGetAliasee 只读返回 aliasee，不修改 IR。
         raw = unsafe { LLVMAliasGetAliasee(alias) };
     }
     None
@@ -335,28 +352,36 @@ fn call_is_returns_twice(inst: InstructionValue<'_>) -> bool {
 
 /// deopt 返回值是否只被紧邻的 `ret` 使用（精确豁免条件：不逃逸、不跨块）。
 fn deopt_result_only_feeds_next_ret(inst: InstructionValue<'_>) -> bool {
+    // SAFETY: inst 是当前函数内存活的 Call 指令；LLVMGetNextInstruction 只读返回同块后继指令或空指针。
     let next = unsafe { LLVMGetNextInstruction(inst.as_value_ref()) };
+    // SAFETY: next 已判非空且来自同块指令链；LLVMGetInstructionOpcode 只读返回 opcode 以判断是否 Ret。
     if next.is_null() || unsafe { LLVMGetInstructionOpcode(next) } != LLVMOpcode::LLVMRet {
         return false;
     }
+    // SAFETY: inst 是当前函数内存活的 Call 指令；LLVMGetFirstUse 只读返回其 Use 链头。
     let mut use_ref = unsafe { LLVMGetFirstUse(inst.as_value_ref()) };
     while !use_ref.is_null() {
+        // SAFETY: use_ref 是 inst Use 链上的有效非空 Use；LLVMGetUser 只读返回使用者并与 next 比较。
         if unsafe { LLVMGetUser(use_ref) } != next {
             return false;
         }
+        // SAFETY: use_ref 是有效的非空 Use；LLVMGetNextUse 只读返回下一 Use 或空指针。
         use_ref = unsafe { LLVMGetNextUse(use_ref) };
     }
     true
 }
 
-/// musttail / 精确豁免的 deopt 调用之后必须仍然紧邻 ret（fix_stack 可能插入 reload）。
+/// `musttail` / deopt 调用之后必须仍然紧邻 `ret`（`fix_stack` 可能插入 reload）；
+/// 非精确豁免的 deopt 函数已由 `should_skip_shape` 在进入本流程前跳过。
 fn special_calls_keep_ret_adjacency(func: FunctionValue<'_>) -> bool {
     for bb in func.get_basic_blocks() {
         for inst in bb.get_instructions() {
+            // SAFETY: inst 是当前函数基本块内迭代的存活指令；LLVMGetInstructionOpcode 只读返回 opcode。
             let opcode = unsafe { LLVMGetInstructionOpcode(inst.as_value_ref()) };
             if opcode != LLVMOpcode::LLVMCall {
                 continue;
             }
+            // SAFETY: 前项已确认 inst 是当前函数内存活的 Call 指令；LLVMGetTailCallKind 只读返回尾调用种类。
             let is_musttail = unsafe { LLVMGetTailCallKind(inst.as_value_ref()) }
                 == LLVMTailCallKind::LLVMTailCallKindMustTail;
             let is_deopt = called_function_name(inst)
@@ -364,7 +389,9 @@ fn special_calls_keep_ret_adjacency(func: FunctionValue<'_>) -> bool {
             if !is_musttail && !is_deopt {
                 continue;
             }
+            // SAFETY: inst 是当前函数内存活的 Call 指令；LLVMGetNextInstruction 只读返回同块后继指令或空指针。
             let next = unsafe { LLVMGetNextInstruction(inst.as_value_ref()) };
+            // SAFETY: next 已判非空且来自同块指令链；LLVMGetInstructionOpcode 只读返回 opcode 以判断是否 Ret。
             if next.is_null() || unsafe { LLVMGetInstructionOpcode(next) } != LLVMOpcode::LLVMRet {
                 return false;
             }
@@ -374,7 +401,8 @@ fn special_calls_keep_ret_adjacency(func: FunctionValue<'_>) -> bool {
 }
 
 /// 校验模块内已存在的 CFF helper 是否与预期 ABI 一致：函数类型、C 调用约定，
-/// 且参数/返回值不带 `byval` / `sret` / `inalloca` 等 ABI 属性（普通优化属性不影响调用）。
+/// 且参数/返回值不带 `byval` / `sret` / `inalloca` / `signext` / `zeroext` 等 ABI 属性
+/// （普通优化属性不影响调用）。
 fn helper_abi_compatible(module: &Module<'_>, family: CffRngFamily) -> bool {
     /// 会改变调用 ABI 的参数/返回属性。
     const ABI_ATTRS: &[&str] = &[
@@ -389,6 +417,8 @@ fn helper_abi_compatible(module: &Module<'_>, family: CffRngFamily) -> bool {
         "swiftasync",
         "alignstack",
         "returned",
+        "signext",
+        "zeroext",
     ];
     let symbols = family.symbols();
     let ctx = module.get_context();
@@ -456,15 +486,20 @@ fn constant_tree_has_block_address(value: LLVMValueRef, target: LLVMValueRef, de
         return false;
     }
     // LLVM 23 的 BlockAddress 不再把 Function 作为操作数持有，只能遍历常量树识别。
+    // SAFETY: value 已判非空且来自当前模块的常量树；LLVMGetValueKind 只读返回其值种类。
     if unsafe { LLVMGetValueKind(value) } == LLVMValueKind::LLVMBlockAddressValueKind {
+        // SAFETY: 前项已确认 value 是有效 BlockAddress 值；LLVMGetBlockAddressFunction 只读返回其所属 Function 引用。
         return unsafe { LLVMGetBlockAddressFunction(value) } == target;
     }
+    // SAFETY: value 已判非空且是当前 LLVMContext 内的有效 ValueRef；LLVMIsAConstant 只读判定是否为常量。
     if unsafe { LLVMIsAConstant(value) }.is_null() {
         return false;
     }
+    // SAFETY: value 已由 LLVMIsAConstant 确认是当前 LLVMContext 的有效常量；LLVMGetNumOperands 只读返回其操作数个数。
     let count = unsafe { LLVMGetNumOperands(value) };
     (0..count).any(|idx| {
         constant_tree_has_block_address(
+            // SAFETY: value 是有效常量且 idx < count；LLVMGetOperand 只读按有效索引取得嵌套常量操作数。
             unsafe { LLVMGetOperand(value, idx as u32) },
             target,
             depth + 1,
@@ -485,9 +520,11 @@ fn block_address_taken(module: &Module<'_>, func: FunctionValue<'_>) -> bool {
     for function in module.get_functions() {
         for bb in function.get_basic_blocks() {
             for inst in bb.get_instructions() {
+                // SAFETY: inst 是当前模块某函数内迭代的存活指令；LLVMGetNumOperands 只读返回其操作数个数。
                 let count = unsafe { LLVMGetNumOperands(inst.as_value_ref()) };
                 for idx in 0..count {
                     if constant_tree_has_block_address(
+                        // SAFETY: inst 是当前模块内存活的指令且 idx < count；LLVMGetOperand 只读按有效索引取得其操作数。
                         unsafe { LLVMGetOperand(inst.as_value_ref(), idx as u32) },
                         target,
                         0,
@@ -508,14 +545,17 @@ fn drop_phi_incoming_from(
     dead: &FxHashSet<usize>,
 ) {
     let raw = phi.as_value_ref();
+    // SAFETY: phi 是当前函数可达块内存活的 PHI 指令；LLVMCountIncoming 只读返回入边数量。
     let count = unsafe { LLVMCountIncoming(raw) };
     let mut values = Vec::with_capacity(count as usize);
     let mut blocks = Vec::with_capacity(count as usize);
     for idx in 0..count {
+        // SAFETY: phi 是存活 PHI 且 idx < count；LLVMGetIncomingBlock 只读返回对应前驱基本块。
         let block = unsafe { LLVMGetIncomingBlock(phi.as_value_ref(), idx) };
         if dead.contains(&(block as usize)) {
             continue;
         }
+        // SAFETY: phi 是存活 PHI 且 idx < count；LLVMGetIncomingValue 只读返回对应入边值。
         values.push(unsafe { LLVMGetIncomingValue(raw, idx) });
         blocks.push(block);
     }
@@ -529,6 +569,8 @@ fn drop_phi_incoming_from(
     if values.is_empty() {
         return;
     }
+    // SAFETY: raw 是当前函数内存活的 PHI，ty 为其同 LLVMContext 结果类型；builder 定位在 phi 之前且属于同一函数，
+    // values/blocks 等长并含非空有效的前驱块与同型值；LLVMBuildPhi/LLVMAddIncoming 建新 PHI，随后同型 RAUW 再删除旧 PHI。
     unsafe {
         let ty = LLVMTypeOf(raw);
         builder.position_before(&phi);
@@ -544,7 +586,8 @@ fn drop_phi_incoming_from(
     phi.erase_from_basic_block();
 }
 
-/// 删除不可达基本块，返回删除数量；块地址被取用或死块含 EH 指令时返回 `None`。
+/// 删除不可达基本块并返回删除数量；没有不可达块时返回 `Some(0)`；存在不可达块
+/// 且函数内取用了 blockaddress 或死块含 EH 指令时返回 `None`。
 ///
 /// 先断开不可达块内部的值依赖（PHI 删除、其余结果 RAUW 为 poison、终结符改
 /// `unreachable`），再重建可达块 PHI，最后删除，避免删除顺序造成悬挂引用。
@@ -567,6 +610,7 @@ fn remove_unreachable_blocks(
     }
     for bb in &dead {
         for inst in bb.get_instructions() {
+            // SAFETY: inst 是当前函数死块内迭代的存活指令；LLVMGetInstructionOpcode 只读返回 opcode。
             let opcode = unsafe { LLVMGetInstructionOpcode(inst.as_value_ref()) };
             if matches!(
                 opcode,
@@ -588,22 +632,27 @@ fn remove_unreachable_blocks(
     for &bb in &dead {
         let mut phis = Vec::new();
         for inst in bb.get_instructions() {
+            // SAFETY: inst 是当前函数死块内迭代的存活指令；LLVMGetInstructionOpcode 只读返回 opcode。
             if unsafe { LLVMGetInstructionOpcode(inst.as_value_ref()) } == LLVMOpcode::LLVMPHI {
                 phis.push(inst);
                 continue;
             }
+            // SAFETY: inst 是当前函数内存活的非空指令；LLVMTypeOf 只读返回其有效结果类型（可能为 void）。
             let ty = unsafe { LLVMTypeOf(inst.as_value_ref()) };
+            // SAFETY: ty 来自上一行 LLVMTypeOf 且非空；LLVMGetTypeKind 只读查询类型种类以跳过 void 结果。
             if unsafe { LLVMGetTypeKind(ty) } == LLVMTypeKind::LLVMVoidTypeKind {
                 continue;
             }
-            // SAFETY: ty 是存活指令的结果类型；poison 是该类型的合法值。
+            // SAFETY: ty 是当前 LLVMContext 中该存活指令的非 void 结果类型，LLVMGetPoison 返回同型 poison 常量；
+            // inst 尚未删除，LLVMReplaceAllUsesWith 以同 Context 同类型值替换其全部使用者，断开死块值依赖。
             unsafe {
                 let poison = LLVMGetPoison(ty);
                 LLVMReplaceAllUsesWith(inst.as_value_ref(), poison);
             }
         }
         for phi in phis {
-            // SAFETY: phi 是存活 PHI；poison 是其结果类型的合法值。
+            // SAFETY: phi 是当前函数死块内存活的 PHI，其结果为当前 LLVMContext 中非 void 类型；LLVMGetPoison 生成同型 poison，
+            // LLVMReplaceAllUsesWith 在 erase_from_basic_block 之前安全替换其全部使用者。
             unsafe {
                 let poison = LLVMGetPoison(LLVMTypeOf(phi.as_value_ref()));
                 LLVMReplaceAllUsesWith(phi.as_value_ref(), poison);
@@ -625,6 +674,7 @@ fn remove_unreachable_blocks(
         let phis: Vec<InstructionValue<'_>> = bb
             .get_instructions()
             .take_while(|inst| {
+                // SAFETY: inst 是当前函数内存活块内迭代的指令；LLVMGetInstructionOpcode 只读返回 opcode 以筛选 PHI。
                 (unsafe { LLVMGetInstructionOpcode(inst.as_value_ref()) }) == LLVMOpcode::LLVMPHI
             })
             .collect();
@@ -634,7 +684,8 @@ fn remove_unreachable_blocks(
     }
     let count = dead.len();
     for bb in dead {
-        // SAFETY: 已断开全部值与块引用，bb 无使用者。
+        // SAFETY: bb 属于当前函数且已不可达；其终结符已移除、全部值使用已 RAUW，可达 PHI 已剔除坏前驱边且函数无 blockaddress 引用，
+        // LLVMDeleteBasicBlock 删除时不存在悬挂 Block/Value 引用。
         unsafe { LLVMDeleteBasicBlock(bb.as_mut_ptr()) };
     }
     Some(count)
@@ -642,13 +693,18 @@ fn remove_unreachable_blocks(
 
 /// alloca 指针是否被要求“操作数直接指向 alloca”的结构约束 intrinsic 使用。
 fn alloca_has_structural_users(inst: InstructionValue<'_>) -> bool {
+    // SAFETY: inst 是当前函数内存活的 alloca 指令；LLVMGetFirstUse 只读返回其 Use 链头。
     let mut use_ref = unsafe { LLVMGetFirstUse(inst.as_value_ref()) };
     while !use_ref.is_null() {
+        // SAFETY: use_ref 是 inst Use 链上的有效非空 Use；LLVMGetUser 只读返回使用者 ValueRef。
         let user = unsafe { LLVMGetUser(use_ref) };
+        // SAFETY: user 是 Use 链上的有效 ValueRef；LLVMIsAInstruction 只读判定是否为指令。
         let inst_user = unsafe { LLVMIsAInstruction(user) };
         if !inst_user.is_null()
+            // SAFETY: 前项已判 inst_user 非空且为指令；LLVMGetInstructionOpcode 只读返回 opcode 判定是否 Call。
             && unsafe { LLVMGetInstructionOpcode(inst_user) } == LLVMOpcode::LLVMCall
         {
+            // SAFETY: inst_user 已判非空且由 LLVMIsAInstruction 确认为当前函数内存活指令；InstructionValue::new 仅包装句柄。
             let user_inst = unsafe { InstructionValue::new(inst_user) };
             if let Some(name) = called_function_name(user_inst)
                 && (name.starts_with("llvm.lifetime.")
@@ -661,6 +717,7 @@ fn alloca_has_structural_users(inst: InstructionValue<'_>) -> bool {
                 return true;
             }
         }
+        // SAFETY: use_ref 是 inst Use 链上的有效非空 Use；LLVMGetNextUse 只读返回下一 Use 或空指针。
         use_ref = unsafe { LLVMGetNextUse(use_ref) };
     }
     false
@@ -668,13 +725,16 @@ fn alloca_has_structural_users(inst: InstructionValue<'_>) -> bool {
 
 /// C API 未暴露 `AllocaInst::isUsedWithInAlloca`，只能检查打印文本中的关键字。
 fn alloca_is_inalloca(inst: InstructionValue<'_>) -> bool {
+    // SAFETY: inst 是当前函数内存活的 alloca 指令；LLVMPrintValueToString 只读序列化并返回需 LLVMDisposeMessage 释放的 NUL 结尾堆字符串。
     let msg = unsafe { LLVMPrintValueToString(inst.as_value_ref()) };
     if msg.is_null() {
         return true;
     }
+    // SAFETY: msg 已判非空且为 LLVMPrintValueToString 返回的 NUL 结尾字符串，在 Dispose 前有效；CStr 只读借用并立即复制。
     let text = unsafe { std::ffi::CStr::from_ptr(msg) }
         .to_string_lossy()
         .into_owned();
+    // SAFETY: msg 来自 LLVMPrintValueToString 且已判非空，按 API 约定以 LLVMDisposeMessage 释放一次，之后不再访问。
     unsafe { LLVMDisposeMessage(msg) };
     text.contains("inalloca")
 }
@@ -688,7 +748,7 @@ fn is_analysis_pad(bb: BasicBlock<'_>, only_landingpad: bool) -> bool {
         return true;
     }
     bb.get_instructions().any(|inst| {
-        // SAFETY: inst 是当前块的存活指令，只读 opcode。
+        // SAFETY: inst 是当前函数块内迭代取得的存活非空指令；LLVMGetInstructionOpcode 只读返回 opcode。
         (unsafe { LLVMGetInstructionOpcode(inst.as_value_ref()) }) == LLVMOpcode::LLVMLandingPad
     })
 }
@@ -802,6 +862,7 @@ fn entry_split_point(entry: BasicBlock<'_>) -> Option<InstructionValue<'_>> {
     let mut seen_alloca = false;
     let mut after_last_alloca: Option<InstructionValue<'_>> = None;
     for inst in entry.get_instructions() {
+        // SAFETY: inst 是当前函数入口块内迭代的存活指令；LLVMGetInstructionOpcode 只读返回 opcode。
         if unsafe { LLVMGetInstructionOpcode(inst.as_value_ref()) } == LLVMOpcode::LLVMAlloca {
             seen_alloca = true;
             after_last_alloca = None;
@@ -897,8 +958,9 @@ fn should_skip_shape(
         );
         return (true, modified);
     }
-    // EH cleanup 区域必须闭环：一旦从 pad 支配的区域回到普通控制流，栈槽的
-    // 动态支配关系就不再可靠（实测会破坏 thread_rng 的 Rc 引用计数）。
+    // Itanium cleanup 区域（被 landingpad 支配的块）必须闭环：一旦从 pad 支配的
+    // 区域回到普通控制流，栈槽的动态支配关系就不再可靠（实测会破坏 thread_rng 的
+    // Rc 引用计数）。
     let cleanup_blocks = match pad_dominated_blocks(func, true) {
         None => {
             pdebug!(
@@ -962,6 +1024,7 @@ fn should_skip_shape(
     for bb in func.get_basic_blocks() {
         let is_entry = Some(bb) == entry_block;
         for inst in bb.get_instructions() {
+            // SAFETY: inst 是当前函数块内迭代的存活指令；LLVMGetInstructionOpcode 只读返回 opcode。
             let opcode = unsafe { LLVMGetInstructionOpcode(inst.as_value_ref()) };
             if opcode == LLVMOpcode::LLVMAlloca {
                 // 切分点保证全部 alloca 留在入口块；只有 inalloca 的栈布局约束
@@ -1048,6 +1111,7 @@ fn should_skip_shape(
             );
             return (true, modified);
         };
+        // SAFETY: term 是当前函数内存活的终结指令（来自 get_terminator）；LLVMIsASwitchInst 只读判定其是否为 SwitchInst。
         if !unsafe { LLVMIsASwitchInst(term.as_value_ref()) }.is_null() {
             let cases = term.switch_num_cases() as usize;
             total_switch_cases = total_switch_cases.saturating_add(cases);
@@ -1062,11 +1126,21 @@ fn should_skip_shape(
                 );
                 return (true, modified);
             }
-            if cfg.max_native_switch_cases == 0 || cases > cfg.max_native_switch_cases {
+            if cfg.max_native_switch_cases == 0 {
                 pdebug!(
                     tag,
                     module,
-                    "函数 {} 跳过: 原生 switch case 数 {} 超过上限 {}（0 表示禁止 switch）",
+                    "函数 {} 跳过: 配置禁止原生 switch（max_native_switch_cases = 0 表示禁止 switch；块内 switch case 数 {}）",
+                    name,
+                    total_switch_cases
+                );
+                return (true, modified);
+            }
+            if cases > cfg.max_native_switch_cases {
+                pdebug!(
+                    tag,
+                    module,
+                    "函数 {} 跳过: 原生 switch case 数 {} 超过上限 {}",
                     name,
                     cases,
                     cfg.max_native_switch_cases
@@ -1102,6 +1176,7 @@ fn should_skip_shape(
                 return (true, modified);
             }
         } else if term.num_successors() > 0 {
+            // SAFETY: term 是当前函数内存活的非空终结指令；LLVMGetInstructionOpcode 只读返回 opcode。
             let opcode = unsafe { LLVMGetInstructionOpcode(term.as_value_ref()) };
             let valid_invoke = opcode == LLVMOpcode::LLVMInvoke
                 && term.num_successors() == 2
@@ -1125,8 +1200,8 @@ fn should_skip_shape(
         }
     }
 
-    // 入口块不能有前驱；不可达块内的 SSA 使用不受常规支配约束，平坦化后会变成
-    // 可达并触发 verifier 错误（如非 PHI 自引用/前向引用），必须整函数跳过。
+    // 入口块不能有前驱：平坦化后分发器可能形成回边进入入口，必须整函数跳过。
+    // 不可达块已由 remove_unreachable_blocks 删除；无法安全删除时在更早处已跳过。
     let Some(entry_block) = entry_block else {
         pdebug!(tag, module, "函数 {} 跳过: 函数没有入口块", name);
         return (true, modified);
@@ -1168,6 +1243,7 @@ fn should_skip_shape(
 /// 跨 LLVM 21~23 判定分支指令：`LLVMIsABranchInst` 均可用，LLVM 23 仅产生 deprecated 警告。
 #[allow(deprecated)]
 fn is_branch_inst(term: InstructionValue<'_>) -> bool {
+    // SAFETY: term 是当前函数内存活的终结/分支指令 ValueRef；LLVMIsABranchInst 只读判定其是否为 BranchInst（跨 LLVM 21~23 兼容）。
     !unsafe { LLVMIsABranchInst(term.as_value_ref()) }.is_null()
 }
 
@@ -1232,7 +1308,7 @@ fn load_switch_state<'ctx>(
         .build_load(i32_ty, sw_ptr, name)
         .expect("build cff switch load")
         .into_int_value();
-    // SAFETY: loaded 是刚生成的存活 i32 load 指令。
+    // SAFETY: loaded 是当前函数内刚由 builder 构建的存活 i32 load 指令；LLVMSetVolatile 仅置位 volatile 标志，不改变操作数或 Use 链。
     unsafe {
         LLVMSetVolatile(loaded.as_value_ref(), 1);
     }
@@ -1259,8 +1335,9 @@ fn extract_condition(term: InstructionValue) -> Option<IntValue> {
 
 /// 指令结果是否为 token 类型（WinEH pad/catchswitch）。
 fn instruction_result_is_token(inst: InstructionValue<'_>) -> bool {
-    // SAFETY: inst 是存活指令，读取结果类型只读。
+    // SAFETY: inst 是当前函数内存活的非空指令 ValueRef；LLVMTypeOf 只读返回其有效结果类型。
     let ty = unsafe { LLVMTypeOf(inst.as_value_ref()) };
+    // SAFETY: ty 来自上一行且已判非空，属于当前 LLVMContext；LLVMGetTypeKind 只读返回类型种类以判断是否为 token。
     !ty.is_null() && unsafe { LLVMGetTypeKind(ty) } == LLVMTypeKind::LLVMTokenTypeKind
 }
 
@@ -1279,9 +1356,11 @@ fn is_eh_pad_opcode(opcode: LLVMOpcode) -> bool {
 fn is_eh_pad_block(bb: BasicBlock<'_>) -> bool {
     bb.get_instructions()
         .find(|inst| {
+            // SAFETY: inst 是当前函数基本块内迭代的存活指令；LLVMGetInstructionOpcode 只读返回 opcode 以筛选首条非 PHI 指令。
             (unsafe { LLVMGetInstructionOpcode(inst.as_value_ref()) }) != LLVMOpcode::LLVMPHI
         })
         .is_some_and(|inst| {
+            // SAFETY: inst 已由 find 确认为存活非 PHI 指令；LLVMGetInstructionOpcode 只读返回 opcode。
             is_eh_pad_opcode(unsafe { LLVMGetInstructionOpcode(inst.as_value_ref()) })
         })
 }
@@ -1293,6 +1372,7 @@ fn normalize_pad_block_order(func: FunctionValue<'_>) {
         let mut pre_pad = Vec::new();
         let mut pad: Option<InstructionValue<'_>> = None;
         for inst in bb.get_instructions() {
+            // SAFETY: inst 是当前函数基本块内迭代的存活指令；LLVMGetInstructionOpcode 只读返回 opcode。
             let opcode = unsafe { LLVMGetInstructionOpcode(inst.as_value_ref()) };
             if opcode == LLVMOpcode::LLVMPHI {
                 continue;
@@ -1309,10 +1389,12 @@ fn normalize_pad_block_order(func: FunctionValue<'_>) {
         let Some(pad) = pad else {
             continue;
         };
+        // SAFETY: pad 是前一步从指令迭代中取得的存活指令；LLVMGetNextInstruction 只读返回同块后继指令或空指针。
         let anchor_raw = unsafe { LLVMGetNextInstruction(pad.as_value_ref()) };
         if anchor_raw.is_null() {
             continue;
         }
+        // SAFETY: anchor_raw 已判非空且是 pad 同块的存活后继指令；InstructionValue::new 仅包装句柄，移动指令前后均保持有效。
         let anchor = unsafe { InstructionValue::new(anchor_raw) };
         for inst in pre_pad {
             inst.move_before(anchor);
@@ -1326,15 +1408,18 @@ fn pad_blocks_well_formed(func: FunctionValue<'_>) -> bool {
         let mut insts = bb.get_instructions();
         let has_pad = bb
             .get_instructions()
+            // SAFETY: inst 是当前函数基本块内迭代的存活指令；LLVMGetInstructionOpcode 只读返回 opcode 并传入 is_eh_pad_opcode。
             .any(|inst| is_eh_pad_opcode(unsafe { LLVMGetInstructionOpcode(inst.as_value_ref()) }));
         if !has_pad {
             return true;
         }
         insts
             .find(|inst| {
+                // SAFETY: inst 是当前函数基本块内迭代的存活指令；LLVMGetInstructionOpcode 只读返回 opcode 以筛选首条非 PHI 指令。
                 (unsafe { LLVMGetInstructionOpcode(inst.as_value_ref()) }) != LLVMOpcode::LLVMPHI
             })
             .is_some_and(|inst| {
+                // SAFETY: inst 已由 find 确认为存活非 PHI 指令；LLVMGetInstructionOpcode 只读返回 opcode。
                 is_eh_pad_opcode(unsafe { LLVMGetInstructionOpcode(inst.as_value_ref()) })
             })
     })
@@ -1357,30 +1442,35 @@ fn materialize_invoke_results<'ctx>(
         .into_iter()
         .flat_map(|bb| bb.get_instructions())
         .filter(|inst| {
+            // SAFETY: inst 是当前函数基本块内迭代的存活指令；LLVMGetInstructionOpcode 只读返回 opcode 以筛选 Invoke。
             (unsafe { LLVMGetInstructionOpcode(inst.as_value_ref()) }) == LLVMOpcode::LLVMInvoke
+                // SAFETY: 前项已确认 inst 是当前函数内存活的 Invoke 指令；LLVMTypeOf 返回其非空结果类型，LLVMGetTypeKind 只读判定是否为 void。
                 && (unsafe { LLVMGetTypeKind(LLVMTypeOf(inst.as_value_ref())) })
                     != LLVMTypeKind::LLVMVoidTypeKind
+                // SAFETY: inst 已确认是当前函数内存活的 Invoke 指令；LLVMGetFirstUse 只读返回其 Use 链头。
                 && !(unsafe { LLVMGetFirstUse(inst.as_value_ref()) }).is_null()
         })
         .collect();
     for inv in invokes {
         let raw = inv.as_value_ref();
-        // SAFETY: invoke 的结果类型非 void，raw 是存活值。
+        // SAFETY: raw 是当前函数内存活的 Invoke 结果值（非 void、非空，属于当前 LLVMContext）；BasicValueEnum::new 仅包装该值句柄，后续使用期间值保持存活。
         let result = unsafe { BasicValueEnum::new(raw) };
         let result_ty = result.get_type();
+        // SAFETY: raw 是当前函数内存活的 Invoke 指令；LLVMGetInstructionParent 只读返回其所属基本块。
         let invoke_bb = unsafe { LLVMGetInstructionParent(raw) };
+        // SAFETY: raw 是当前函数内存活的 Invoke 指令且有 unwind/正常两个后继，索引 0 有效；LLVMGetSuccessor 只读返回正常后继块（可能为空由后续判空）。
         let normal_raw = unsafe { LLVMGetSuccessor(raw, 0) };
         if normal_raw.is_null() {
             return None;
         }
-        // SAFETY: normal_raw 是 invoke 的正常后继块。
+        // SAFETY: normal_raw 已判非空且是当前函数内 Invoke 的正常后继基本块；BasicBlock::new 仅包装块句柄，改写期间该块保持存活。
         let normal = unsafe { BasicBlock::new(normal_raw)? };
 
         position_at_first_insertion(&builder, entry);
         let slot = builder.build_alloca(result_ty, "cff.invoke.slot").ok()?;
 
         let bridge = ctx.append_basic_block(func, "cff.invoke.bridge");
-        // SAFETY: raw 是存活 invoke；索引 0 为正常后继。
+        // SAFETY: raw 是当前函数内存活的 Invoke 指令，索引 0 为原正常后继；bridge 为同一函数内新建且无其他前驱的基本块，LLVMSetSuccessor 替换该边不改变 unwind 边。
         unsafe { LLVMSetSuccessor(raw, 0, bridge.as_mut_ptr()) };
         builder.position_at_end(bridge);
         let _ = builder.build_unconditional_branch(normal);
@@ -1396,17 +1486,21 @@ fn materialize_invoke_results<'ctx>(
         let mut phis: Vec<InstructionValue<'ctx>> = normal
             .get_instructions()
             .take_while(|inst| {
+                // SAFETY: inst 是 normal 块内迭代的存活指令；LLVMGetInstructionOpcode 只读返回 opcode 以筛选块首 PHI。
                 (unsafe { LLVMGetInstructionOpcode(inst.as_value_ref()) }) == LLVMOpcode::LLVMPHI
             })
             .collect();
         for phi in phis.drain(..) {
             let phi_raw = phi.as_value_ref();
+            // SAFETY: phi_raw 是 normal 块内存活的 PHI 指令；LLVMCountIncoming 只读返回入边数量。
             let count = unsafe { LLVMCountIncoming(phi_raw) };
             let mut values: Vec<LLVMValueRef> = Vec::with_capacity(count as usize);
             let mut blocks: Vec<LLVMBasicBlockRef> = Vec::with_capacity(count as usize);
             let mut changed = false;
             for idx in 0..count {
+                // SAFETY: phi_raw 是存活 PHI 且 idx < count；LLVMGetIncomingValue 只读返回对应入边值。
                 let mut value = unsafe { LLVMGetIncomingValue(phi_raw, idx) };
+                // SAFETY: phi_raw 是存活 PHI 且 idx < count；LLVMGetIncomingBlock 只读返回对应前驱基本块。
                 let mut block = unsafe { LLVMGetIncomingBlock(phi_raw, idx) };
                 if block == invoke_bb {
                     block = bridge.as_mut_ptr();
@@ -1425,7 +1519,8 @@ fn materialize_invoke_results<'ctx>(
             if !changed {
                 continue;
             }
-            // SAFETY: phi 是存活 PHI；新 PHI 使用同一类型与完整入边列表。
+            // SAFETY: phi 是当前函数内存活的 PHI，ty 为其同 LLVMContext 结果类型；builder 已定位在 phi 之前，
+            // values/blocks 等长且为完整有效入边列表；LLVMBuildPhi/LLVMAddIncoming 建同型新 PHI，随后同型 RAUW 再 erase 旧 PHI。
             unsafe {
                 let ty = LLVMTypeOf(phi_raw);
                 builder.position_before(&phi);
@@ -1444,19 +1539,26 @@ fn materialize_invoke_results<'ctx>(
         // 其余使用点：PHI 入边在前驱终结符前取槽值，其它用户在使用点之前取。
         let mut phi_uses: Vec<(LLVMValueRef, u32)> = Vec::new();
         let mut pending: Vec<(LLVMValueRef, u32)> = Vec::new();
+        // SAFETY: raw 是当前函数内存活的 Invoke 指令；LLVMGetFirstUse 只读返回其 Use 链头。
         let mut use_ref = unsafe { LLVMGetFirstUse(raw) };
         while !use_ref.is_null() {
+            // SAFETY: use_ref 是 raw Use 链上的有效非空 Use；LLVMGetUser 只读返回使用者 ValueRef。
             let user = unsafe { LLVMGetUser(use_ref) };
+            // SAFETY: use_ref 是有效的非空 Use；LLVMGetNextUse 只读返回下一 Use 或空指针（遍历期间尚未修改 IR）。
             use_ref = unsafe { LLVMGetNextUse(use_ref) };
             if user.is_null() || user == store_raw {
                 continue;
             }
+            // SAFETY: user 是 Use 链上的有效 ValueRef；LLVMIsAInstruction 只读判定是否为指令。
             if unsafe { LLVMIsAInstruction(user) }.is_null() {
                 continue;
             }
+            // SAFETY: 前项已判 user 非空且为指令；LLVMGetInstructionOpcode 只读返回 opcode。
             let opcode = unsafe { LLVMGetInstructionOpcode(user) };
+            // SAFETY: user 已判非空且由 LLVMIsAInstruction 确认为当前函数内存活指令；LLVMGetNumOperands 只读返回操作数个数。
             let count = unsafe { LLVMGetNumOperands(user) };
             for idx in 0..count {
+                // SAFETY: user 是当前函数内存活的非空指令且 idx < count；LLVMGetOperand 只读按有效索引取得操作数与 raw 比较。
                 if unsafe { LLVMGetOperand(user, idx as u32) } != raw {
                     continue;
                 }
@@ -1473,12 +1575,15 @@ fn materialize_invoke_results<'ctx>(
         // PHI 入边：load 放在前驱末尾，保证支配该边的使用；同一前驱复用。
         let mut pred_loads: FxHashMap<usize, LLVMValueRef> = FxHashMap::default();
         for (phi, idx) in phi_uses {
+            // SAFETY: phi 是当前函数内存活的 PHI（此前按 opcode 筛选），idx 为匹配 raw 的合法成对操作数索引，idx/2 < 入边数；LLVMGetIncomingBlock 只读返回对应前驱块。
             let pred = unsafe { LLVMGetIncomingBlock(phi, idx / 2) };
             if pred.is_null() {
                 continue;
             }
+            // SAFETY: pred 已判非空且来自 phi 的有效入边；LLVMGetBasicBlockTerminator 只读返回其终结指令或空指针。
             let term = unsafe { LLVMGetBasicBlockTerminator(pred) };
             if term.is_null()
+                // SAFETY: term 已判非空且来自 pred 的终结指令；LLVMGetInstructionOpcode 只读返回 opcode。
                 || unsafe { LLVMGetInstructionOpcode(term) } == LLVMOpcode::LLVMCatchSwitch
             {
                 continue;
@@ -1486,6 +1591,7 @@ fn materialize_invoke_results<'ctx>(
             let load = match pred_loads.get(&(pred as usize)).copied() {
                 Some(load) => load,
                 None => {
+                    // SAFETY: term 已判非空且非 catchswitch，是当前函数内存活的终结指令；InstructionValue::new 仅包装句柄，随后在其前插入 load。
                     let term_inst = unsafe { InstructionValue::new(term) };
                     builder.position_before(&term_inst);
                     let load = builder
@@ -1495,6 +1601,7 @@ fn materialize_invoke_results<'ctx>(
                     load.as_value_ref()
                 }
             };
+            // SAFETY: phi 是当前函数内存活的 PHI，idx 为匹配 raw 的合法值操作数索引；load 为从同型槽加载的同 LLVMContext 新值，LLVMSetOperand 仅更新对应 Use 链。
             unsafe { LLVMSetOperand(phi, idx, load) };
         }
         // 非 PHI 用户：逐用户插入一次 load 并替换全部同名操作数。
@@ -1503,6 +1610,7 @@ fn materialize_invoke_results<'ctx>(
             let load = match loads.get(&(user as usize)).copied() {
                 Some(load) => load,
                 None => {
+                    // SAFETY: user 已在收集阶段确认为当前函数内存活的非 PHI 非 pad 指令；InstructionValue::new 仅包装句柄，调用期间指令有效。
                     let user_inst = unsafe { InstructionValue::new(user) };
                     builder.position_before(&user_inst);
                     let load = builder
@@ -1512,6 +1620,7 @@ fn materialize_invoke_results<'ctx>(
                     load.as_value_ref()
                 }
             };
+            // SAFETY: user 是当前函数内存活的指令且 idx 为原指向 raw 的合法操作数索引；load 与 raw 同 LLVMContext 同类型，LLVMSetOperand 安全替换该 Use。
             unsafe { LLVMSetOperand(user, idx, load) };
         }
     }
@@ -1635,6 +1744,7 @@ fn flatten_function<'ctx>(
         .collect();
     for &bb in &orig_bb {
         if bb.get_terminator().is_some_and(|term| {
+            // SAFETY: term 是当前函数 orig_bb 中块终结指令（get_terminator 返回的存活值）；LLVMGetInstructionOpcode 只读返回 opcode。
             (unsafe { LLVMGetInstructionOpcode(term.as_value_ref()) }) == LLVMOpcode::LLVMInvoke
         }) {
             islands.insert(bb.as_mut_ptr() as usize);
@@ -1647,14 +1757,15 @@ fn flatten_function<'ctx>(
     let mut funclet_cache = FuncletCache::default();
     let mut funclet_blocks: FxHashSet<usize> = FxHashSet::default();
     for bb in func.get_basic_blocks() {
-        // SAFETY: bb 属于当前函数，funclet 映射按函数缓存。
+        // SAFETY: func 是当前模块内存活的函数，bb 是当前从其基本块列表取得的存活块；FuncletCache 此前刚创建，
+        // 映射与当前 CFG 一致，contains_block 只读查询缓存且不把借用带出调用。
         if unsafe { funclet_cache.contains_block(func.as_value_ref(), bb.as_mut_ptr()) } {
             funclet_blocks.insert(bb.as_mut_ptr() as usize);
         }
     }
     islands.extend(funclet_blocks.iter().copied());
-    // Itanium cleanup 区域（被 landingpad 支配的块）同样保持原 CFG 与终结符。
-    // None 不是空集：算不出来就必须停，且此时还没有 cff.loopEntry。
+    // 任意 EH pad（landingpad / catchpad / cleanuppad）支配的区域同样保持原 CFG
+    // 与终结符；None 不是空集：算不出来就必须停，且此时还没有 cff.loopEntry。
     let cleanup_blocks = match pad_dominated_blocks(func, false) {
         None => {
             pdebug!(
@@ -1706,6 +1817,7 @@ fn flatten_function<'ctx>(
             continue;
         };
         let is_dispatchable =
+            // SAFETY: term 是当前函数 orig_bb 中块终结指令（get_terminator 返回的存活值）；LLVMIsASwitchInst 只读判定是否为 SwitchInst。
             is_branch_inst(term) || !unsafe { LLVMIsASwitchInst(term.as_value_ref()) }.is_null();
         if !is_dispatchable {
             continue;
@@ -1719,6 +1831,7 @@ fn flatten_function<'ctx>(
         }
     }
     let mut island_lookup: FxHashMap<usize, IntValue<'ctx>> = FxHashMap::default();
+    let mut island_tramps: Vec<(IntValue<'ctx>, BasicBlock<'ctx>)> = Vec::new();
     for &bb in &orig_bb {
         let key = bb.as_mut_ptr() as usize;
         if !island_targets.contains(&key) {
@@ -1740,6 +1853,7 @@ fn flatten_function<'ctx>(
         let _ = builder.build_unconditional_branch(bb);
         let value = next_case_value(i32_ty, &mut used_cases);
         island_lookup.insert(key, value);
+        island_tramps.push((value, tramp));
     }
     let case_for_block = |bb: BasicBlock<'ctx>| {
         let key = bb.as_mut_ptr() as usize;
@@ -1763,14 +1877,16 @@ fn flatten_function<'ctx>(
     let state_ptr = builder
         .build_alloca(state_ty, &format!("cff.rng{suffix}"))
         .expect("build cff state alloca");
-    // SAFETY: state_ptr 是刚生成的存活 alloca 指令。
+    // SAFETY: state_ptr 是当前函数入口块内刚由 builder 构建的存活 alloca（i8 数组）指令；
+    // LLVMSetAlignment 仅设置其对齐为 STATE_SLOT_ALIGN，不改变操作数或 Use 链。
     unsafe {
         LLVMSetAlignment(state_ptr.as_value_ref(), STATE_SLOT_ALIGN);
     }
     let sw_ptr = builder
         .build_alloca(i32_ty, &format!("cff.swVar{suffix}"))
         .expect("build cff switch alloca");
-    // SAFETY: sw_ptr 是刚生成的存活 alloca 指令。
+    // SAFETY: sw_ptr 是当前函数入口块内刚由 builder 构建的存活 i32 alloca 指令；
+    // LLVMSetAlignment 仅设置其对齐为 4，不改变操作数或 Use 链。
     unsafe {
         LLVMSetAlignment(sw_ptr.as_value_ref(), 4);
     }
@@ -1800,12 +1916,7 @@ fn flatten_function<'ctx>(
         }
     }
     // trampoline 块：case -> 无条件跳入对应岛。
-    for bb in func.get_basic_blocks() {
-        let key = bb.as_mut_ptr() as usize;
-        if let Some(case_val) = island_lookup.get(&key) {
-            orig_cases.push((*case_val, bb));
-        }
-    }
+    orig_cases.extend(island_tramps);
     let switch_inst = builder
         .build_switch(switch_cond, loop_end, &orig_cases)
         .expect("build cff dispatch switch");
@@ -1856,6 +1967,7 @@ fn flatten_function<'ctx>(
             );
             return (true, false);
         };
+        // SAFETY: term 是当前函数 orig_bb 中块终结指令（get_terminator 返回的存活值）；LLVMIsASwitchInst 只读判定是否为 SwitchInst。
         let is_switch = !unsafe { LLVMIsASwitchInst(term.as_value_ref()) }.is_null();
         let is_branch = is_branch_inst(term);
         let next_case: IntValue<'ctx> = if is_switch {
@@ -2228,12 +2340,14 @@ impl ModulePass for ControlFlowFlatteningPass {
         let mut any_modified = linked_any || any_modified_pre;
         for planned_fn in &planned {
             let Some(func) = inkwell_module.get_function(&planned_fn.func_name) else {
+                skipped += 1;
                 continue;
             };
             let Some((_, helpers)) = helper_map
                 .iter()
                 .find(|(family, _)| *family == planned_fn.family)
             else {
+                skipped += 1;
                 continue;
             };
             let (modified, flattened_ok) = flatten_function(

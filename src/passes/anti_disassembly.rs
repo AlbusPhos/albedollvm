@@ -10,7 +10,7 @@
 
 //! 反反汇编 Pass：编译 `anti_disassembly!` 模板函数并插入调用，
 //! 由后续原生 `AlwaysInlinerPass` 内联到目标函数，再由 `GlobalDCEPass`
-//! 清理已无引用的模板函数。
+//! 清理已无引用的模板函数；配置见 `[anti_disassembly]` 与 `docs/passes/anti_disassembly.md`。
 
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::c_char;
@@ -156,6 +156,7 @@ fn check_block_for_injection(
         if opcode == LLVMOpcode::LLVMLandingPad && kind == InjectionSiteKind::Entry {
             return Err(BlockRejectReason::EntryLandingPad);
         }
+        // SAFETY: raw 是当前块内存活指令；只读查询其类型类别，不修改 IR。
         if unsafe { LLVMGetTypeKind(LLVMTypeOf(raw)) } == LLVMTypeKind::LLVMTokenTypeKind
             || instruction_has_token(inst)
         {
@@ -169,10 +170,14 @@ fn check_block_for_injection(
     // SAFETY: terminator 是当前基本块的存活终结符。
     let opcode = unsafe { LLVMGetInstructionOpcode(terminator.as_value_ref()) };
     match opcode {
-        LLVMOpcode::LLVMIndirectBr | LLVMOpcode::LLVMCallBr if kind == InjectionSiteKind::Entry => {
-            Err(BlockRejectReason::UnsupportedTerminator(
-                unsupported_terminator_name(opcode).unwrap_or("unsupported terminator"),
-            ))
+        LLVMOpcode::LLVMIndirectBr | LLVMOpcode::LLVMCallBr => {
+            if kind == InjectionSiteKind::Entry {
+                Err(BlockRejectReason::UnsupportedTerminator(
+                    unsupported_terminator_name(opcode).unwrap_or("unsupported terminator"),
+                ))
+            } else {
+                Ok(())
+            }
         }
         _ => match unsupported_terminator_name(opcode) {
             Some(name) => Err(BlockRejectReason::UnsupportedTerminator(name)),
@@ -187,6 +192,7 @@ fn middle_insert_before(bb: BasicBlock<'_>) -> Option<InstructionValue<'_>> {
         let raw = inst.as_value_ref();
         // SAFETY: inst 是当前基本块内的存活指令。
         if unsafe { LLVMGetInstructionOpcode(raw) } == LLVMOpcode::LLVMCall
+            // SAFETY: 同一存活调用候选指令；只读查询尾调用类别。
             && unsafe { LLVMGetTailCallKind(raw) } == LLVMTailCallKind::LLVMTailCallKindMustTail
         {
             return Some(inst);
@@ -223,6 +229,7 @@ fn resolve_marker_function<'ctx>(module: &Module<'ctx>, name: &str) -> Option<Fu
     }
     // SAFETY: alias_ref 是模块中存活的 GlobalAlias，读取其 aliasee 只读。
     let aliasee = unsafe { LLVMAliasGetAliasee(alias_ref) };
+    // SAFETY: aliasee 非空时来自存活 alias 的指向值；只读判定其是否为函数。
     if aliasee.is_null() || unsafe { LLVMIsAFunction(aliasee) }.is_null() {
         return None;
     }
@@ -555,6 +562,8 @@ impl ModulePass for AntiDisassemblyPass {
             // SAFETY: m 是当前存活的宿主模块；只读获取其上下文指针。
             let ctx_ref = unsafe { LLVMGetModuleContext(m.as_mut_ptr()) };
             let mut funclet_cache = FuncletCache::default();
+            let mut inserted_site_count = 0usize;
+            let mut inserted_func_refs: HashSet<usize> = HashSet::new();
             for (site, &template_index) in sites.iter().zip(site_template_indices.iter()) {
                 // SAFETY: func_ref 来自本模块规划期存活函数，模板链接不会销毁既有 Function。
                 let Some(func) = (unsafe { FunctionValue::new(site.func_ref) }) else {
@@ -593,6 +602,7 @@ impl ModulePass for AntiDisassemblyPass {
                 let insert_before = if site.is_entry {
                     // 入口注入到入口块开头（跳过 PHI 与前导静态 alloca）。
                     block.get_instructions().find(|inst| {
+                        // SAFETY: inst 是当前目标函数块内存活指令；只读查询 opcode。
                         let opcode = unsafe { LLVMGetInstructionOpcode(inst.as_value_ref()) };
                         !matches!(opcode, LLVMOpcode::LLVMPHI | LLVMOpcode::LLVMAlloca)
                     })
@@ -632,28 +642,27 @@ impl ModulePass for AntiDisassemblyPass {
                 // SAFETY: call_ref 是刚插入的存活调用指令。
                 let call_site = unsafe { CallSiteValue::new(call_ref) };
                 call_site.add_attribute(AttributeLoc::Function, call_nounwind);
+                inserted_site_count += 1;
+                inserted_func_refs.insert(site.func_ref as usize);
             }
+
+            let func_count = inserted_func_refs.len();
+            pdebug!(
+                tag,
+                module,
+                "已向 {} 个函数注入 {} 处 anti-disassembly 模板。",
+                func_count,
+                inserted_site_count
+            );
+            pinfo!(
+                tag,
+                module,
+                "反反汇编注入完成：{} 个函数，{} 处模板。",
+                func_count,
+                inserted_site_count
+            );
         }
 
-        let mut seen_funcs: HashSet<usize> = HashSet::new();
-        let func_count = sites
-            .iter()
-            .filter(|site| seen_funcs.insert(site.func_ref as usize))
-            .count();
-        pdebug!(
-            tag,
-            module,
-            "已向 {} 个函数注入 {} 处 anti-disassembly 模板。",
-            func_count,
-            sites.len()
-        );
-        pinfo!(
-            tag,
-            module,
-            "反反汇编注入完成：{} 个函数，{} 处模板。",
-            func_count,
-            sites.len()
-        );
         PreservedAnalyses::None
     }
 }

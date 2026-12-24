@@ -74,9 +74,9 @@ skip_total_blocks = 4096
 - `target_func` 命中 `exclude = true` 规则，或命中仅指定给其他 Pass 的规则；
 - 未命中 `target_func` 规则且未通过 `other_pct` 抽样。
 
-其余函数按块计算“可切区间”，不再整块拒绝：
+其余函数按块计算“可切区间”：
 
-- 入口块：静态 `alloca`、`llvm.localescape`、`llvm.stackprotector`、`llvm.coro.*` 等必须留在入口块的指令被钉住，合法切点严格位于最后一条钉住指令之后；
+- 入口块：`alloca`（含动态大小）、`llvm.localescape`、`llvm.stackprotector`、`llvm.coro.*` 等必须留在入口块的指令被钉住，合法切点严格位于最后一条钉住指令之后；
 - EH pad 块（`landingpad` / `catchpad` / `cleanuppad`）：pad 指令钉在块首，只切 pad 之后的后缀；
 - `catchswitch` 块整体不切分；
 - `invoke` / `callbr` / `indirectbr` / `resume` / `catchret` / `cleanupret` 终结的块可切分：终结符始终留在尾块，`unwind` 边与间接跳转目标不受影响；

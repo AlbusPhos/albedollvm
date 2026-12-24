@@ -76,11 +76,12 @@ impl ObfElement for u128 {
     }
 }
 
-/// 生成多态数组解密函数。
+/// 为 `items` 生成多态数组解密函数源码，返回 `(源码, 函数名, lazy)`。
 ///
-/// `level == 0` 使用 `obfstr::obfbytes!`，`1..=3` 使用 `obfstr2` 宽元素宏。
-/// `lazy == true` 返回 `fn() -> *const T`（`obfstr2::lazy::OnceLock` 堆驻留）；
-/// `lazy == false` 返回 `fn(out_buf: *mut T, buf_len: usize) -> i32`。
+/// `level` 须在 `0..=3`（由配置 `finalize()` 保证）：`level == 0` 使用 `obfstr::obfbytes!`，
+/// `1..=3` 使用 `obfstr2` 对应宽元素宏；`lazy == true` 生成 `extern "C" fn() -> *const T`
+/// （`obfstr2::lazy::OnceLock` 堆驻留），`false` 生成 `extern "C" fn(out_buf: *mut T, buf_len: usize) -> i32`
+/// （`buf_len` 为元素个数，返回 `0`/`-1` 表示成功/失败）。
 pub(crate) fn slice2fn<T: ObfElement>(
     items: &[T],
     level: u8,

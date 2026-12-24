@@ -37,7 +37,7 @@ dispatch = "xoshiro"
 - 含 EH pad（`landingpad` / `catchpad` / `cleanuppad` / `catchswitch`）且基本块数超过 512 的函数。512 是 cleanup 支配分析上限，不是 `skip_total_blocks`：超过后无法区分“没有 cleanup”与“算不出来”，因此在任何平坦化改写之前整函数跳过。不含 EH pad 的大函数不受该上限影响；
 - 存在指向入口块后继的函数；
 - 含 `naked` / `returns_twice` / `presplitcoroutine` 属性的函数、`rust_eh_personality` 与 `_llvm_cff_*` PRNG helper 函数；
-- 入口块含 `inalloca` 的函数（栈布局约束要求其保持在入口块且不被后续改写打乱）；入口块的动态大小 alloca 不再跳过：切分点取在最后一个 alloca 之后，保证全部 alloca 留在入口块；
+- 入口块含 `inalloca` 的函数（栈布局约束要求其保持在入口块且不被后续改写打乱）；入口块动态大小 alloca 也保留在入口块内，切分点取在最后一个 alloca 之后以保证全部 alloca 留在入口块；
 - 非 entry 块 alloca 的指针逃出该块、且被 `llvm.lifetime.*` / `llvm.gcroot` / `llvm.stackprotector` / `llvm.localescape` / `llvm.localrecover` / `llvm.invariant.*` 等结构约束 intrinsic 使用的函数；不逃出块或只有普通使用者的 alloca 允许被 `fixStack` 降级；
 - 含 target extension / `x86_amx` 等不支持栈槽降级结果类型（含嵌套在聚合类型中）且该值会被降级（PHI 或逃出块）的函数；
 - 含 `returns_twice` 调用点（如 `setjmp` / `llvm.eh.sjlj.*`；经 `GlobalAlias` 链调用同样识别）或 `llvm.localescape` / `llvm.localrecover` / `llvm.coro.*` / `llvm.experimental.deoptimize` 等入口块/协程/去优化敏感 intrinsic 的函数；`llvm.experimental.deoptimize` 仅在其返回值只被紧邻 `ret` 使用时豁免；
@@ -94,7 +94,7 @@ dispatch = "splitmix64"
 
 ## 状态机与 PRNG helper
 
-- 先把 PHI（含无使用者 PHI 的清理）与跨块 SSA 值降级为入口块栈槽（`fixStack`），并将 entry 内的静态 alloca 归位到入口块头部；含非 entry 块 alloca 的函数已在门控阶段跳过，因此 `fixStack` 不会降级这类 alloca 指针；跨块使用的 PHI 结果经 `DemotePHIToStack` 会产生需二次降级的 reload（迭代下限见上表）；降级栈槽的访问均使用 volatile，避免后续 SROA/mem2reg 将其重新提升为 SSA；
+- 先把 PHI（含无使用者 PHI 的清理）与跨块 SSA 值降级为入口块栈槽（`fixStack`），并将入口块内的静态 alloca 归位到入口块头部；非 entry 块 alloca 仅在其逃逸且被结构约束 intrinsic 使用时整函数跳过，其余由 `fixStack` 按普通值处理；跨块使用的 PHI 结果经 `DemotePHIToStack` 会产生需二次降级的 reload（迭代下限见上表）；降级栈槽的访问均使用 volatile，避免后续 SROA/mem2reg 将其重新提升为 SSA；
 - 在入口块分配不透明 PRNG 状态槽（`256 B`、`align 16`）与 switch 密文槽，初始化时生成初始状态与首轮密文；
 - 原基本块随机排序并分配非 0 且互异的 case 值，switch 默认目标为 `cff.loopEnd`；
 - 每个原基本块末尾将下一 case 值编码写回密文槽并跳回循环（`ret` / `unreachable` 等无后继终结块保持原终结符不变）；原生 switch 改写为 `icmp/select` 链；
@@ -110,9 +110,9 @@ dispatch = "splitmix64"
 - 本 Pass 依赖 `rs2ir` 编译 helper 桩，需要与当前工具链匹配的 Rust 工具链（触发 `-Z build-std` 回退时还需 `rust-src`）；测试配置中需提供 `[rust_toolchain] toolchain = "__TEST_TOOLCHAIN__"`；
 - 每次函数调用都会执行一次 helper init（`from_seed` 开销随生成器族不同），热路径极高频调用的小函数应结合 `target_func` 排除或选择轻量生成器；
 - 每个被平坦化函数固定增加上述 PRNG 状态槽以及若干 SSA 降级栈槽；深递归、中断/受限栈环境需评估栈帧膨胀风险；
-- `musttail` 调用不阻止平坦化：入口新增栈槽后 `llc -O2` 仍在尾 `jmp` 前释放整个栈帧（`addq` 栈大小 + `popq`），`musttail` 与 `ret` 的相邻关系由 `fixStack` 后校验保持（被破坏时跳过该函数）；
+- `musttail` 调用不阻止平坦化：`fixStack` 后校验其与 `ret` 的相邻关系并在被破坏时跳过该函数；
 - 函数平坦化会显著增加基本块数量与编译时间，建议通过 `skip_total_blocks`、`decoy_cases_pct` 与 `other_pct` 控制规模；原生 switch 会按 case 数线性展开为 `icmp/select` 链，请关注 `max_native_switch_cases` 与函数级总量 `max_total_switch_cases` 对指令数的影响；
-- 完整且 ABI 兼容（函数类型、C 调用约定、无 `byval` / `sret` / `inalloca` 等 ABI 参数属性）的 `_llvm_cff_*` helper 定义会被复用；定义不完整或 ABI 不匹配时，只让该生成器族失效：以唯一 `_llvm_cff_*_<随机后缀>` internal 名字重新链接一份 helper 副本并告警，不影响其它族与整模块平坦化；仅有声明时会重新链接 helper 定义覆盖声明；
+- 完整且 ABI 兼容（函数类型、C 调用约定、无 `byval` / `sret` / `inalloca` / `signext` / `zeroext` 等 ABI 参数属性）的 `_llvm_cff_*` helper 定义会被复用；定义不完整或 ABI 不匹配时，只让该生成器族失效：以唯一 `_llvm_cff_*_<随机后缀>` internal 名字重新链接一份 helper 副本并告警，不影响其它族与整模块平坦化；仅有声明时会重新链接 helper 定义覆盖声明；
 - 改写涉及函数控制流图时必须返回 `PreservedAnalyses::None`；
-- WinEH 的运行期行为只在 Windows 目标上可验证；非 Windows 宿主仅通过 `opt -passes=cff,verify` 与 `llc -mtriple=x86_64-pc-windows-msvc` 做静态校验；
+- WinEH 的运行期行为只在 Windows 目标上可验证；非 Windows 宿主由 `opt -passes=cff,verify` 做自动化静态校验，Windows 目标需手工运行期验证；
 - Itanium cleanup 区域未闭环（如异常路径汇入普通合并块）的函数仍整函数跳过，EH 覆盖范围受该保守门控限制。含 EH pad 且基本块数超过 512 的函数同样整函数跳过，因为 cleanup 支配关系无法在该上限内计算。

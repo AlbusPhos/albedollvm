@@ -8,6 +8,9 @@
 
 // src/utils/conf.rs
 
+//! 配置加载与校验核心：解析 `OLLVM_CONFIG` / 工作目录 `ollvm.toml`（或内置默认值），
+//! 提供宽容数值反序列化，并依次调用各配置段 `finalize()` 校验与归一。
+
 pub mod affine_encoding;
 pub mod anti_disassembly;
 pub mod basic_block_split;
@@ -32,7 +35,8 @@ use serde::Deserialize;
 
 /// 宽容数值反序列化：以有符号整数读取，负值告警后按字段语义归一：
 /// `u8` 饱和到 `0..=255`；`usize` 负值告警后按 `0` 处理；
-/// `Option<usize>` 负值回退为 `None`（继承全局默认）；`usize` 超出当前平台范围时返回反序列化错误。
+/// `Option<u8>` 负值告警后按 `0` 处理；`Option<usize>` 负值回退为 `None`（继承全局默认）；
+/// `usize` 超出当前平台范围时返回反序列化错误。
 pub(crate) mod clamped_de {
     use serde::de::Error as _;
     use serde::{Deserialize, Deserializer};
@@ -46,7 +50,7 @@ pub(crate) mod clamped_de {
         format!("配置数值 {value} 为负数，已{fallback}。")
     }
 
-    /// 负值不再静默截断：统一告警并说明归一结果，具体语义由字段在 `finalize()` 中解释。
+    /// 负值统一告警并说明归一结果，具体语义由字段在 `finalize()` 中解释。
     fn warn_negative(value: i64, fallback: &str) {
         pwarn!(TAG, "{}", negative_numeric_warning(value, fallback));
     }
@@ -131,7 +135,7 @@ fn regex_error_reason(err: &regex::Error) -> String {
     }
 }
 
-/// 将 TOML 解析错误定位到首个错误行（含行号、列号与该行内容，超长行截断）。
+/// 将 TOML 解析错误定位到首个错误行（含行号、行内字节列偏移 + 1 与该行内容，超长行截断）。
 ///
 /// `toml::de::Error` 不保证错误信息带位置，缺失 span 时返回空字符串。
 fn toml_error_context(content: &str, err: &toml::de::Error) -> String {

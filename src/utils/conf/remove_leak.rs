@@ -8,6 +8,9 @@
 
 // src/utils/conf/remove_leak.rs
 
+//! `[remove_leak]` 配置段：字符串常量擦除规则（内置与自定义规则合并、预筛收紧、
+//! 规则级覆盖）；Pass 行为见 `src/passes/remove_leak.rs` 与 `docs/passes/remove_leak.md`。
+
 use std::env;
 
 use memchr::memmem::Finder;
@@ -20,10 +23,11 @@ use crate::pwarn;
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RemoveLeakConfig {
+    /// 是否启用该 Pass（关闭时输出跳过日志并返回）。
     pub enabled: bool,
     /// 是否启用内置规则（HomeDir / RustcLibrary / SrcPath / RustPanicAndBacktrace / TokioRuntimeFingerprint）。
     pub enable_builtins: bool,
-    /// 默认启用内置规则时，finalize 后为内置规则与自定义规则的合并结果。
+    /// 默认启用内置规则时，finalize 后为内置规则与自定义规则的合并结果（别名 `rule`）。
     #[serde(alias = "rule")]
     pub rules: Vec<LeakRuleConfig>,
 
@@ -59,7 +63,7 @@ impl RemoveLeakConfig {
             let mut custom_slots: Vec<Option<LeakRuleConfig>> =
                 custom_rules.into_iter().map(Some).collect();
 
-            // 同名有效自定义规则在原内置槽位覆盖，保持规则顺序语义不变。
+            // 同名有效自定义规则在原内置槽位覆盖，保持内置规则槽位顺序不变。
             for mut builtin in builtins {
                 if !builtin.finalize_rule() {
                     continue;
@@ -102,7 +106,7 @@ impl RemoveLeakConfig {
     /// 收集内置 `HomeDir` 规则使用的主目录候选：`HOME` / `USERPROFILE` /
     /// `HOMEDRIVE` + `HOMEPATH`，并为每个路径生成正反斜杠两种变体。
     ///
-    /// Windows 产物常同时出现 `C:\\Users\\name` 与 `C:/Users/name`，只匹配原始写法会漏擦。
+    /// Windows 产物常同时出现 `C:\Users\name` 与 `C:/Users/name`，只匹配原始写法会漏擦。
     fn home_dir_variants() -> Vec<String> {
         let mut raw: Vec<String> = Vec::new();
         for var in ["HOME", "USERPROFILE"] {
@@ -140,7 +144,7 @@ impl RemoveLeakConfig {
         variants
     }
 
-    /// 内置默认规则集
+    /// 内置默认规则集（按 HomeDir、RustcLibrary、SrcPath、RustPanicAndBacktrace、TokioRuntimeFingerprint 顺序）。
     pub fn builtin_rules() -> Vec<LeakRuleConfig> {
         const BUILTIN_LEAK_MAX_LEN: usize = 1024;
 
@@ -228,13 +232,15 @@ impl RemoveLeakConfig {
 pub struct LeakRuleConfig {
     /// 规则名（与内置规则同名可覆盖内置规则）。
     pub name: String,
+    /// 匹配跨度的最小字节长度；`0` 告警并修正为 `1`。
     #[serde(deserialize_with = "crate::utils::conf::clamped_de::usize")]
     pub min_len: usize,
-    /// 不填则无上限。
+    /// 匹配跨度的最大字节长度；不填则无上限。
     #[serde(deserialize_with = "crate::utils::conf::clamped_de::opt_usize")]
     pub max_len: Option<usize>,
     /// 非空时需至少包含其中一个子串才进入正则匹配。
     pub substrings: Vec<String>,
+    /// 原始字节正则；为空或编译失败时规则告警并被跳过。
     pub regex: String,
 
     #[serde(skip)]
@@ -265,6 +271,7 @@ impl Default for LeakRuleConfig {
 }
 
 impl LeakRuleConfig {
+    /// 构造一条自定义规则（尚未调用 `finalize_rule()` 校验与编译）。
     pub fn new(
         name: impl Into<String>,
         min_len: usize,
@@ -286,6 +293,11 @@ impl LeakRuleConfig {
 
     fn finalize_rule(&mut self) -> bool {
         if self.min_len == 0 {
+            pwarn!(
+                TAG,
+                "[[remove_leak.rules]] 规则 '{}' 的 min_len = 0 无效，已修正为 1。",
+                self.name
+            );
             self.min_len = 1;
         }
         if let Some(max_len) = self.max_len
@@ -443,6 +455,24 @@ mod tests {
             &sample[m.start()..m.end()],
             b"builder@corp.internal:/work/repo"
         );
+    }
+
+    #[test]
+    fn test_zero_min_len_is_fixed_to_one() {
+        let toml_str = r#"
+            enabled = true
+            enable_builtins = false
+
+            [[rules]]
+            name = "ZeroMin"
+            min_len = 0
+            regex = 'secret'
+        "#;
+
+        let mut cfg: RemoveLeakConfig = toml::from_str(toml_str).unwrap();
+        cfg.finalize();
+        assert_eq!(cfg.rules.len(), 1);
+        assert_eq!(cfg.rules[0].min_len, 1);
     }
 
     #[test]

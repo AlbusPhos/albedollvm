@@ -12,7 +12,8 @@
 //! 正常后继改写为不透明谓词守卫的边，假边指向同函数真实块或克隆假块子图；
 //! 无条件边命中 `twin_pct` 时改写为运行期可变、两侧均通向真实后继的语义
 //! 双胞胎分支（无需谓词桩）。基础设施位于 [`crate::utils::ir_utils::entangle`]；
-//! 与 `basic_block_split` 组合时按 `-C passes=bbs,cfe` 顺序运行。
+//! 与 `basic_block_split` 组合时按 `-C passes=bbs,cfe` 顺序运行；配置见
+//! `[control_flow_entanglement]` 与 `docs/passes/control_flow_entanglement.md`。
 
 use std::cell::{Cell, RefCell};
 
@@ -201,7 +202,7 @@ enum EdgeSite<'ctx> {
     },
 }
 
-/// 站点最坏情况新增块数（用于站点前预留预算）。
+/// 站点前的最低预留块数（单目标最坏情况；`switch` 目标数另按剩余预算截断）。
 fn site_reserve(site: &EdgeSite<'_>) -> usize {
     match site {
         EdgeSite::Uncond { .. } => BOGUS_MAX_BLOCKS,
@@ -471,7 +472,7 @@ impl ModulePass for ControlFlowEntanglementPass {
             let budget = planned_cfg.max_added_blocks;
 
             for (site_idx, site) in planned.sites.iter().enumerate() {
-                // 站点前按最坏情况预留：放不下就跳过该站点，避免半成品改写。
+                // 站点前按最低预留检查：放不下就跳过该站点，避免半成品改写。
                 let remaining = budget.saturating_sub(added_blocks);
                 let reserve = site_reserve(site);
                 if reserve > remaining {
@@ -696,7 +697,8 @@ impl ModulePass for ControlFlowEntanglementPass {
             }
         }
 
-        // 已改写函数或已链接谓词桩，不能声明 All（纯 twin 无需谓词桩）。
+        // 候选非空时已创建 state/scratch 全局量，此外可能改写函数或链接谓词桩，
+        // 不能声明 All（纯 twin 无需谓词桩）。
         PreservedAnalyses::None
     }
 }

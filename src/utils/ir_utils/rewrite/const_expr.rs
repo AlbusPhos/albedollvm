@@ -28,7 +28,7 @@ use crate::pdebug;
 
 const TAG: &str = "CONST_EXPR";
 
-/// 单次搜索或单次物化允许访问的最大节点数。
+/// 单次 probe / 主物化递归允许消耗的节点预算上限；每个非目标操作数另有独立 probe 预算。
 ///
 /// 常量表达式被 LLVM 唯一化后是 DAG，用节点预算而非递归深度限制，既能阻止
 /// 共享子树被指数级重复展开，也允许合法的深层线性链（如嵌套 GEP 数组下标）。
@@ -69,6 +69,11 @@ enum TargetProbe {
 /// 常量表达式是否直接或间接引用目标。
 ///
 /// 预算耗尽返回 `Exhausted`，不得返回 `Misses`。
+///
+/// # Safety
+///
+/// `expr` 与 `target` 须为同一存活 `LLVMContext` 中的有效值（`expr` 可为空）；
+/// 非空 `ConstantExpr` 的操作数链在调用期间保持存活，`budget` 由调用方独占持有。
 unsafe fn probe_const_expr_target(
     expr: LLVMValueRef,
     target: LLVMValueRef,
@@ -83,6 +88,9 @@ unsafe fn probe_const_expr_target(
     if expr == target {
         return TargetProbe::Uses;
     }
+    // SAFETY: expr 已确认非空且与 target 同属存活上下文；LLVMIsAConstantExpr /
+    // LLVMGetNumOperands / LLVMGetOperand 只读查询，i 在 0..num_ops 范围内，
+    // 递归受 budget 限制且操作数链在调用期间存活。
     unsafe {
         if LLVMIsAConstantExpr(expr).is_null() {
             return TargetProbe::Misses;
@@ -106,6 +114,11 @@ unsafe fn probe_const_expr_target(
 /// 逆序删除本次物化已插入、但最终不能提交的指令。
 ///
 /// 后插入的父指令使用先插入的子指令；LLVM 不允许删除仍有使用者的指令。
+///
+/// # Safety
+///
+/// `inserted` 中每个值都必须是本次物化在当前存活基本块内新建、尚未删除的指令，
+/// 且按插入顺序排列：逆序删除时已无仍留在列表中的使用者，列表不含叶子运行期值。
 unsafe fn erase_inserted(inserted: &[LLVMValueRef]) {
     for &inst in inserted.iter().rev() {
         // SAFETY: inst 是本次物化在当前 builder 插入点创建的指令，仍挂在基本块上；
@@ -114,18 +127,34 @@ unsafe fn erase_inserted(inserted: &[LLVMValueRef]) {
     }
 }
 
+/// 记录本次物化新建的指令，供失败回滚时删除。
+///
+/// # Safety
+///
+/// `value` 须为同一存活 `LLVMContext` 中的有效 `LLVMValueRef` 或空指针；
+/// 调用只做类型查询，不改变值或 `inserted` 中已有元素的存活状态。
 unsafe fn record_inserted(inserted: &mut Vec<LLVMValueRef>, value: LLVMValueRef) {
+    // SAFETY: value 已判空且属于调用方存活的上下文，LLVMIsAInstruction 只读判断其是否为指令。
     if !value.is_null() && unsafe { !LLVMIsAInstruction(value).is_null() } {
         inserted.push(value);
     }
 }
 
 /// 按 ConstantExpr 的操作码在当前 builder 位置构建对应普通指令。
+///
+/// # Safety
+///
+/// `raw_builder` 须为属于某存活 `LLVMContext` 且已定位在合法插入点的有效 builder；
+/// `expr` 须为同一上下文中存活的 `ConstantExpr`，`materialized_ops` 中每个值须与该
+/// 上下文及对应操作数类型匹配并在构建期间保持存活。
 unsafe fn build_const_expr_inst(
     raw_builder: LLVMBuilderRef,
     expr: LLVMValueRef,
     materialized_ops: Vec<LLVMValueRef>,
 ) -> Option<LLVMValueRef> {
+    // SAFETY: raw_builder 已定位在存活基本块插入点，expr 为同上下文 ConstantExpr；
+    // LLVMTypeOf / LLVMGetConstOpcode / LLVMGetGEPSourceElementType / LLVMIsInBounds
+    // 为只读查询，materialized_ops 为同上下文存活值且 GEP 索引指针/长度配对有效。
     unsafe {
         let dest_ty = LLVMTypeOf(expr);
         let empty_name = c"".as_ptr();
@@ -199,6 +228,12 @@ unsafe fn build_const_expr_inst(
 ///
 /// 搜索使用独立预算。搜索或物化任一阶段耗尽都返回 `None`，且不构建父指令；
 /// 已插入的子指令由调用方在失败时删除，避免 add/sub 只替换一侧。
+///
+/// # Safety
+///
+/// `raw_builder`、`expr`、`target` 与可选 `leaf` 须属于同一存活 `LLVMContext` 并在
+/// 调用期间存活；`expr` 可为空，`leaf` 非空时需能替换目标叶子所在操作数位置；
+/// `budget` 与 `inserted` 由调用方独占持有，`inserted` 按插入顺序累积本次新建指令。
 unsafe fn materialize_const_expr_impl(
     raw_builder: LLVMBuilderRef,
     expr: LLVMValueRef,
@@ -215,6 +250,9 @@ unsafe fn materialize_const_expr_impl(
     {
         return Some(leaf);
     }
+    // SAFETY: expr 非空且与 target/leaf 同属存活上下文；LLVMIsAConstantExpr /
+    // LLVMGetNumOperands / LLVMGetOperand 只读查询，i 在操作数范围内，递归受 budget 限制；
+    // 构建出的指令记录到 inserted 并由调用方在失败时逆序删除。
     unsafe {
         if LLVMIsAConstantExpr(expr).is_null() {
             return Some(expr);
@@ -263,6 +301,12 @@ unsafe fn materialize_const_expr_impl(
 ///
 /// `consumed` 为调用方已知消耗的节点数（通常传 0），用于限制本次物化预算。
 /// 失败时删除本函数已插入的指令并返回 `None`；调用方不得据此 `LLVMSetOperand`。
+///
+/// # Safety
+///
+/// `raw_builder`、`expr`、`target` 与 `leaf` 必须属于同一存活 `LLVMContext`；
+/// `raw_builder` 需已定位在存活基本块的合法插入点，`expr` 需为有效可空引用，
+/// `leaf` 的类型需与目标叶子被替换处兼容；调用期间这些值不得被删除。
 pub(crate) unsafe fn materialize_const_expr_with_leaf(
     raw_builder: LLVMBuilderRef,
     expr: LLVMValueRef,
@@ -272,6 +316,8 @@ pub(crate) unsafe fn materialize_const_expr_with_leaf(
 ) -> Option<LLVMValueRef> {
     let mut budget = NodeBudget::new(consumed);
     let mut inserted = Vec::new();
+    // SAFETY: raw_builder / expr / target / leaf 由调用方保证同属存活上下文；
+    // budget 与 inserted 为本函数栈上独占对象，impl 仅经 builder 在合法插入点建指令。
     let result = unsafe {
         materialize_const_expr_impl(
             raw_builder,
@@ -283,13 +329,24 @@ pub(crate) unsafe fn materialize_const_expr_with_leaf(
         )
     };
     if result.is_none() {
+        // SAFETY: inserted 仅含本次调用经 record_inserted 记录的指令，逆序删除时
+        // 父指令先于子指令移除，且失败路径未把结果交给调用方或外部使用者。
         unsafe { erase_inserted(&inserted) };
     }
     result
 }
 
-/// 收集直接或间接引用目标的全部 ConstantExpr（按发现顺序去重）。
+/// 收集直接或间接引用目标的 `ConstantExpr`（按发现顺序去重，最多收集预算内结果）。
+///
+/// 节点预算耗尽时停止遍历并返回已收集的部分列表，调用方不得将其视为完整集合。
+///
+/// # Safety
+///
+/// `target_ref` 须为存活 `LLVMContext` 中的有效 `LLVMValueRef`；遍历期间其 Use 链表
+/// 与引用到的 `ConstantExpr` 不得被删除或并发修改。
 pub(crate) unsafe fn collect_const_expr_users(target_ref: LLVMValueRef) -> Vec<LLVMValueRef> {
+    // SAFETY: target_ref 为存活值，for_each_user 先快照 User 再回调；回调只做
+    // LLVMIsAConstantExpr 只读判断并写入局部集合，预算限制遍历规模，结果引用保持有效。
     unsafe {
         let mut const_exprs = Vec::new();
         let mut seen_exprs: FxHashSet<usize> = FxHashSet::default();

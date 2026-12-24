@@ -8,6 +8,8 @@
 
 // src/lib.rs
 
+//! Albedollvm LLVM 插件入口：初始化日志并注册各 Pass 管线解析回调（长名与短名）。
+
 #![allow(unused)]
 
 mod passes;

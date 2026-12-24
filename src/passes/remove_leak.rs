@@ -9,8 +9,9 @@
 // src/passes/remove_leak.rs
 
 //! 字符串常量擦除：递归遍历全局初始化器与指令内联常量树，按规则擦除 i8
-//! 字节串、含 0 码元且 ASCII 可映射的宽字符（UTF-16/32）序列中的敏感内容。
-//! 元数据（`source_filename`、`MDString`、debug info）不在本 Pass 的改写范围。
+//! 字节串、含 0 码元且 ASCII 可映射的 16/32/64 位宽字符序列中的敏感内容。
+//! 配置见 `[remove_leak]` 与 `docs/passes/remove_leak.md`；元数据（`source_filename`、
+//! `MDString`、debug info）不在本 Pass 的改写范围。
 
 use lib_unknown::rand::core::fill_bytes;
 use llvm_pass::inkwell::values::AsValueRef;
@@ -149,8 +150,13 @@ fn scrub_bytes<'a>(
 }
 
 /// 聚合常量（数组 / 结构体 / 向量）的元素个数；非聚合返回 0。
+///
+/// # Safety
+/// `ty` 必须是当前存活 `LLVMContext` 中有效的类型引用，且 `ty_kind` 与 `ty` 的
+/// 实际类型类别一致；函数只读查询元素数量，不修改 LLVM 状态或常量池。
 #[inline]
 unsafe fn aggregate_len(ty: LLVMTypeRef, ty_kind: LLVMTypeKind) -> usize {
+    // SAFETY: 调用方保证 ty 属于当前存活上下文且类别与 ty_kind 匹配；按类别只读查询长度。
     unsafe {
         match ty_kind {
             LLVMTypeKind::LLVMArrayTypeKind => LLVMGetArrayLength2(ty) as usize,
@@ -164,12 +170,19 @@ unsafe fn aggregate_len(ty: LLVMTypeRef, ty_kind: LLVMTypeKind) -> usize {
 }
 
 /// 用给定元素重建同类型聚合常量。
+///
+/// # Safety
+/// `ctx_ref` 必须是存活上下文，`ty` 必须是同一上下文中的有效聚合类型且 `ty_kind`
+/// 与之一致；`elems` 中各值必须属于同一上下文并与 `ty` 的元素类型匹配，指针与长度
+/// 一致。返回的新常量归该上下文所有，调用方不得修改或释放旧常量。
 unsafe fn rebuild_aggregate(
     ctx_ref: LLVMContextRef,
     ty: LLVMTypeRef,
     ty_kind: LLVMTypeKind,
     mut elems: Vec<LLVMValueRef>,
 ) -> LLVMValueRef {
+    // SAFETY: ctx_ref/ty 属于同一存活上下文，elems 元素数与指针匹配且类型一致；
+    // 仅通过常量池构造新常量，不改写原常量或唯一化表。
     unsafe {
         match ty_kind {
             LLVMTypeKind::LLVMArrayTypeKind => LLVMConstArray2(
@@ -217,6 +230,11 @@ fn replacement_type_matches(new_ref: LLVMValueRef, old_ref: LLVMValueRef) -> boo
 /// - 16/32/64 位整数聚合仅当序列含 0 码元且所有元素高字节为 0 时按低字节擦除；
 ///   没有 NUL 整段跳过，不按“全体 <= 255”擦除；非 ASCII 元素也不按宽字符串擦除；
 /// - 结构体 / 嵌套数组 / 向量逐元素递归，仅在子元素变化时重建。具名结构体保持原类型。
+///
+/// # Safety
+/// `ctx_ref` 必须是存活上下文，`value` 必须是同一上下文中仍存活的常量值；
+/// `scratch_buf`/`module` 在递归期间保持存活，返回的新常量与原值属于同一上下文，
+/// 函数只读原常量树并通过常量池构造替代常量，不修改旧常量。
 unsafe fn scrub_constant(
     ctx_ref: LLVMContextRef,
     value: LLVMValueRef,
@@ -225,6 +243,8 @@ unsafe fn scrub_constant(
     tag: &str,
     module: &ModuleRef<'_>,
 ) -> Option<LLVMValueRef> {
+    // SAFETY: 调用方保证 ctx_ref 与 value 同属存活上下文且 value 为有效常量；
+    // 递归只读原子树并新建常量，不改写原常量或唯一化表。
     unsafe {
         let ty = LLVMTypeOf(value);
         if ty.is_null() {

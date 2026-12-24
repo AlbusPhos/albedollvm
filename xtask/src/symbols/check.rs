@@ -8,6 +8,8 @@
 
 // xtask/src/symbols/check.rs
 
+//! 离线校验 `assets/symbols/*.symbols`、deny 清单与最低条数约束。
+
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;

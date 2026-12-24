@@ -51,16 +51,22 @@ pub enum CffDispatch {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ControlFlowFlatteningRuleConfig {
+    /// 规则覆盖的函数基本块数跳过阈值（删除不可达块后）；`0` 表示无上限。
     #[serde(deserialize_with = "crate::utils::conf::clamped_de::opt_usize")]
     pub skip_total_blocks: Option<usize>,
+    /// 规则覆盖的单函数原生 switch case 数上限；`0` 表示禁止含 switch 的函数。
     #[serde(deserialize_with = "crate::utils::conf::clamped_de::opt_usize")]
     pub max_native_switch_cases: Option<usize>,
+    /// 规则覆盖的函数内原生 switch case 总数上限；`0` 表示无上限。
     #[serde(deserialize_with = "crate::utils::conf::clamped_de::opt_usize")]
     pub max_total_switch_cases: Option<usize>,
+    /// 规则覆盖的 SSA 栈降级最大迭代次数；有效下限为 2。
     #[serde(deserialize_with = "crate::utils::conf::clamped_de::opt_usize")]
     pub max_fix_stack_iters: Option<usize>,
+    /// 规则覆盖的诱饵 case 数量占基本块数百分比（0..=100）。
     #[serde(deserialize_with = "crate::utils::conf::clamped_de::opt_u8")]
     pub decoy_cases_pct: Option<u8>,
+    /// 规则覆盖的 PRNG 调度器族。
     pub dispatch: Option<CffDispatch>,
 }
 
@@ -117,14 +123,16 @@ impl ControlFlowFlatteningRuleConfig {
     }
 }
 
+/// `[control_flow_flattening]` 顶层配置。
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ControlFlowFlatteningConfig {
+    /// 是否启用该 Pass（关闭时输出跳过日志并返回）。
     pub enabled: bool,
     /// 未命中 target_func 规则的函数参与平坦化的概率 (0..=100)。
     #[serde(deserialize_with = "crate::utils::conf::clamped_de::u8")]
     pub other_pct: u8,
-    /// 函数原始基本块数超过该值时整函数跳过（安全阀）；0 表示无上限。
+    /// 函数删除不可达块后的原始基本块数超过该值时整函数跳过（安全阀）；0 表示无上限。
     #[serde(deserialize_with = "de_limit")]
     pub skip_total_blocks: usize,
     /// 原生 switch 的 case 数超过该值时整函数跳过；0 表示不允许含 switch 的函数。
@@ -136,7 +144,7 @@ pub struct ControlFlowFlatteningConfig {
     /// fixStack 降级 SSA 的最大迭代次数；有效下限为 2（0/1 归一为 2）。
     #[serde(deserialize_with = "crate::utils::conf::clamped_de::usize")]
     pub max_fix_stack_iters: usize,
-    /// 诱饵 case 数量占函数原始基本块数的百分比 (0..=100)；0 表示不生成诱饵。
+    /// 诱饵 case 数量占删除不可达块后的基本块数的百分比 (0..=100)；0 表示不生成诱饵。
     #[serde(deserialize_with = "crate::utils::conf::clamped_de::u8")]
     pub decoy_cases_pct: u8,
     /// 直接指定使用的 PRNG 调度器。

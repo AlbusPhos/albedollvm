@@ -8,7 +8,8 @@
 
 // build.rs
 
-// 将 assets/symbols/*.symbols 校验并压缩到 OUT_DIR，供 include_bytes! 嵌入。
+//! 校验并压缩 `assets/symbols/*.symbols` 到 `OUT_DIR` 供运行期嵌入，同时输出
+//! LLVM 前缀 / rpath 与 WSL2 cfg 的构建期配置。
 
 use std::env;
 use std::fs;
@@ -101,6 +102,8 @@ fn main() {
 }
 
 /// 按启用的 `llvm*` Cargo 特性选择对应的 `LLVM_SYS_*_PREFIX` 环境变量。
+///
+/// 未启用任何 `llvm*` 特性时返回 `None`；同时启用指向不同 LLVM 主版本的特性时 panic。
 fn selected_llvm_prefix_env() -> Option<&'static str> {
     let mut selected: Option<&'static str> = None;
     for &(feature_env, prefix_env) in LLVM_PREFIX_ENVS {
@@ -108,7 +111,7 @@ fn selected_llvm_prefix_env() -> Option<&'static str> {
             match selected {
                 Some(previous) if previous != prefix_env => {
                     panic!(
-                        "必须且只能启用一个 llvm* Cargo 特性（同时启用了 {previous} 与 {prefix_env} 对应特性）"
+                        "不能同时启用指向不同 LLVM 主版本的 llvm* Cargo 特性（同时启用了 {previous} 与 {prefix_env} 对应特性）"
                     );
                 }
                 _ => selected = Some(prefix_env),

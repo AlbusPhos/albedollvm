@@ -229,6 +229,14 @@ name = "rust_remove_panic_ir_indirect_redirect"
 path = "tests/passes/rust_remove_panic/test_ir_indirect_redirect.rs"
 
 [[test]]
+name = "rust_remove_panic_ir_indirect_noop"
+path = "tests/passes/rust_remove_panic/test_ir_indirect_noop.rs"
+
+[[test]]
+name = "rust_remove_panic_ir_slice_fail"
+path = "tests/passes/rust_remove_panic/test_ir_slice_fail.rs"
+
+[[test]]
 name = "rust_remove_panic_ir_same_block_calls"
 path = "tests/passes/rust_remove_panic/test_ir_same_block_calls.rs"
 
@@ -579,6 +587,10 @@ path = "tests/passes/anti_disassembly/test_ir_funclet.rs"
 [[test]]
 name = "anti_disassembly_ir_entry_optional"
 path = "tests/passes/anti_disassembly/test_ir_entry_optional.rs"
+
+[[test]]
+name = "anti_disassembly_ir_middle_terminators"
+path = "tests/passes/anti_disassembly/test_ir_middle_terminators.rs"
 [[test]]
 name = "anti_disassembly_ir_non_utf8_name"
 path = "tests/passes/anti_disassembly/test_ir_non_utf8_name.rs"

@@ -117,8 +117,10 @@ pub(crate) fn block_is_blocked(bb: BasicBlock<'_>) -> bool {
         if instruction_has_token(inst) {
             return true;
         }
-        // SAFETY: 同上；musttail 要求调用后紧跟 ret，改写块内指令可能破坏该相邻关系。
+        // musttail 要求调用后紧跟 ret，改写块内指令可能破坏该相邻关系。
+        // SAFETY: inst_ref 是块内存活指令；只读查询 opcode。
         if unsafe { LLVMGetInstructionOpcode(inst_ref) } == LLVMOpcode::LLVMCall
+            // SAFETY: 同一存活调用候选指令；只读查询尾调用类别。
             && unsafe { LLVMGetTailCallKind(inst_ref) }
                 == LLVMTailCallKind::LLVMTailCallKindMustTail
         {

@@ -8,6 +8,10 @@
 
 // tests/common/mod.rs
 
+//! 测试公共 harness：插件构建、`opt` IR 用例运行、Cargo e2e / 压测 / 交叉产物执行、
+//! 符号解析与工具链探测；测试用例通过 `#[path = "../../common/mod.rs"]` 复用。
+
+// 各单测试 crate 只使用本 harness 的子集，未用项不应产生告警。
 #![allow(dead_code)]
 
 use llvm_pass::LLVM_VERSION_MAJOR;
@@ -144,7 +148,7 @@ pub fn default_target() -> &'static str {
     HOST.as_deref().unwrap_or_else(fallback_target)
 }
 
-/// `rustc` 不可用时按编译期 `cfg!` 推导宿主三元组。
+/// `rustc` 不可用时按编译期 `cfg!` 推导宿主三元组（仅作兜底）。
 fn fallback_target() -> &'static str {
     if cfg!(target_os = "windows") {
         // Windows 宿主默认使用 rustup MSVC 工具链；GNU 交叉目标由 WINDOWS_GNU_TARGET 显式指定。
@@ -226,12 +230,13 @@ pub fn get_plugin_dylib() -> &'static Path {
 ///
 /// Windows 无未解析符号机制，插件必须静态链接 LLVM；静态副本与宿主 rustc / opt 的
 /// LLVM 构成双实例，加载后会堆损坏。原生 Windows 只支持 `cargo test --lib`，
-/// 加载型测试须在 Linux / macOS（交叉或 Wine）或 WSL2（`OLLVM_TEST_WSL2=1`）中运行。
+/// 加载型测试须在 Linux / macOS（交叉或 Wine）或 WSL2（设置 `OLLVM_TEST_WSL2`，
+/// 通常为 `1`）中运行。
 fn assert_loading_supported() {
     if cfg!(windows) && !cfg!(albedollvm_wsl2) {
         panic!(
             "原生 Windows 不支持加载 LLVM 插件的测试（静态链接的 LLVM 与宿主 rustc/opt 双实例会堆损坏）；\
-             请运行 `cargo test --lib`，或在 WSL2 中设置 OLLVM_TEST_WSL2=1 后运行，\
+             请运行 `cargo test --lib`，或在 WSL2 中设置 OLLVM_TEST_WSL2（通常为 1）后运行，\
              或改用 Linux / macOS 的交叉编译测试。"
         );
     }
@@ -608,9 +613,11 @@ pub fn build_demo_with(opts: CargoBuildOptions<'_>) -> PathBuf {
 
 /// 使用匹配的工具链编译任意测试工程，返回产物二进制路径。
 ///
-/// 仅当目标标准库未安装（或设置了 `OLLVM_TEST_FORCE_BUILD_STD`）时才追加
-/// `-Z build-std`，避免为已安装的 std 重复编译标准库。插件或构建配置变化会使对应
-/// target 目录整体重建。
+/// `-Z build-std` 在目标标准库未安装、`force_build_std` 选项或
+/// `OLLVM_TEST_FORCE_BUILD_STD` 强制时启用。插件 mtime、`CACHEDIR.TAG` 缺失或
+/// `.config_stamp`（构建参数 / 配置内容）变化时会重建整个 target 目录。
+/// `target` 未设置时回退 `OLLVM_TEST_TARGET`（原样传给 Cargo `--target`，需为合法三元组）
+/// 或 `default_target()`。
 pub fn build_cargo_project(opts: CargoBuildOptions<'_>) -> PathBuf {
     let CargoBuildOptions {
         project_dir,
@@ -689,6 +696,7 @@ pub fn build_cargo_project(opts: CargoBuildOptions<'_>) -> PathBuf {
 
     let features_joined = cargo_features.join(",");
     let no_default_features_flag: &[u8] = if no_default_features { b"1" } else { b"0" };
+    let force_build_std_flag: &[u8] = if force_build_std { b"1" } else { b"0" };
     let config_stamp = config_stamp_hash(&[
         ("profile", profile.as_bytes()),
         ("passes", passes.as_bytes()),
@@ -696,6 +704,7 @@ pub fn build_cargo_project(opts: CargoBuildOptions<'_>) -> PathBuf {
         ("rustflags", encoded_rustflags.as_bytes()),
         ("cargo_features", features_joined.as_bytes()),
         ("no_default_features", no_default_features_flag),
+        ("force_build_std", force_build_std_flag),
         ("config_kind", config_kind.as_bytes()),
         ("config", config_bytes.as_slice()),
     ]);
@@ -817,7 +826,7 @@ fn is_windows_exe(path: &Path) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
 }
 
-/// 非 Windows 宿主运行 PE 产物所需的 Wine 程序（`wine` 或 `wine64`）。
+/// 非 Windows 宿主运行 PE 产物所需的 Wine 程序（`wine`、`wine64` 或 `wine64-stable`）。
 fn wine_program() -> &'static str {
     static WINE: LazyLock<&'static str> = LazyLock::new(|| {
         for program in ["wine", "wine64", "wine64-stable"] {

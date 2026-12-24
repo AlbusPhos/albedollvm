@@ -8,6 +8,10 @@
 
 // src/utils/conf/slice_obfuscation.rs
 
+//! `[slice_obfuscation]` 配置段：常量数组规则匹配、宽度与等级校验、栈预算与
+//! 抽样概率归一；Pass 行为见 `src/passes/slice_obfuscation.rs` 与
+//! `docs/passes/slice_obfuscation.md`。
+
 use super::TAG;
 use crate::{pdebug, pwarn};
 use base64::Engine as _;
@@ -64,6 +68,7 @@ impl ObfDataElement for u128 {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SliceObfuscationConfig {
+    /// 是否启用该 Pass（关闭时输出跳过日志并返回）。
     pub enabled: bool,
     /// 单函数栈解密最大字节预算（0 表示全部使用 Lazy 静态堆模式）。
     #[serde(deserialize_with = "crate::utils::conf::clamped_de::usize")]
@@ -71,17 +76,19 @@ pub struct SliceObfuscationConfig {
     /// 未命中规则的 8-bit 字节串抽样概率 (0..=100)。
     #[serde(deserialize_with = "crate::utils::conf::clamped_de::u8")]
     pub other_pct: u8,
-    /// 未命中规则时 16/32/64/128-bit 元素的抽样概率 (0..=100)；默认 0 保持
-    /// 仅对 8-bit 字节串抽样。
+    /// 未命中规则时 16/32/64/128-bit 元素的抽样概率 (0..=100)；默认 0 仅对 8-bit
+    /// 字节串抽样（跳过宽元素抽样）。
     #[serde(deserialize_with = "crate::utils::conf::clamped_de::u8")]
     pub other_pct_wide: u8,
     /// 单个常量参与混淆的最大字节数（0 表示不限制）；规则可用 `max_bytes` 覆盖。
     /// 默认值较小以避免对超大只读数据段做无意义的解密展开。
     #[serde(deserialize_with = "crate::utils::conf::clamped_de::usize")]
     pub max_bytes: usize,
-    /// `other_pct` 命中时使用的等级。
+    /// `other_pct` / `other_pct_wide` 抽样命中时使用的混淆等级（0..=3，越界截断；
+    /// `0` = `obfstr`，`1..=3` = `obfstr2`）。
     #[serde(deserialize_with = "crate::utils::conf::clamped_de::u8")]
     pub other_level: u8,
+    /// 规则列表（别名 `rule`）。
     #[serde(alias = "rule")]
     pub rules: Vec<SliceRuleConfig>,
 }
@@ -104,14 +111,18 @@ impl Default for SliceObfuscationConfig {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SliceRuleConfig {
+    /// 规则名；留空时在 `finalize()` 中生成 `unnamed_N`。
     pub name: String,
+    /// 元素位宽，仅支持 `8` / `16` / `32` / `64` / `128`。
     #[serde(deserialize_with = "crate::utils::conf::clamped_de::u8")]
     pub width: u8,
     /// 精确字节长度；与 `min_len` / `max_len` 互斥。
     #[serde(deserialize_with = "crate::utils::conf::clamped_de::opt_usize")]
     pub len: Option<usize>,
+    /// 匹配的最小字节长度；`0` 告警并归一为 `1`。
     #[serde(deserialize_with = "crate::utils::conf::clamped_de::opt_usize")]
     pub min_len: Option<usize>,
+    /// 匹配的最大字节长度；未设置则无上限。
     #[serde(deserialize_with = "crate::utils::conf::clamped_de::opt_usize")]
     pub max_len: Option<usize>,
     /// 匹配的 LLVM 模块名子串。
@@ -123,10 +134,13 @@ pub struct SliceRuleConfig {
     /// 元素数组形式（整数或 `"0x..."`），按 `width` 展开。
     #[serde(deserialize_with = "deserialize_u128_vec")]
     pub subarr: Vec<u128>,
+    /// 按原始字节匹配的正则；为空或编译失败时规则被跳过。
     pub regex: Option<String>,
     /// 要求以元素级 NUL 结尾。
     pub with_nul: bool,
+    /// 排除规则；命中后跳过该常量。
     pub exclude: bool,
+    /// 混淆等级：`0` = `obfstr`，`1..=3` = `obfstr2`，越界截断。
     #[serde(deserialize_with = "crate::utils::conf::clamped_de::u8")]
     pub level: u8,
     /// 覆盖全局 `max_bytes`；`0` 表示该规则不限制长度。
@@ -283,7 +297,7 @@ impl SliceObfuscationConfig {
         }
 
         // 未命中显式规则时按元素位宽选择抽样概率（8-bit 用 other_pct，
-        // 其余宽度用 other_pct_wide，默认 0 保持旧行为）。
+        // 其余宽度用 other_pct_wide，默认 0 表示仅对 8-bit 字节串抽样）。
         let sampling_pct = if bit_width == DEFAULT_BIT_WIDTH {
             self.other_pct
         } else {
@@ -345,6 +359,14 @@ impl SliceRuleConfig {
             self.effective_min_len = exact_len;
             self.effective_max_len = Some(exact_len);
         } else {
+            if self.min_len == Some(0) {
+                pwarn!(
+                    TAG,
+                    "[[slice_obfuscation.rules]] 规则 '{}' 的 min_len = 0 无效，已按 1 处理。",
+                    self.name
+                );
+                self.min_len = Some(1);
+            }
             let eff_min = self.min_len.unwrap_or(1).max(1);
             if let Some(max_len) = self.max_len
                 && max_len < eff_min
@@ -893,6 +915,22 @@ mod tests {
             Some(3),
             "规则级 max_bytes = 0 应覆盖全局上限"
         );
+    }
+
+    #[test]
+    fn test_zero_min_len_is_normalized_to_one() {
+        let toml_str = r#"
+            [[rules]]
+            name = "ZeroMin"
+            min_len = 0
+            substr = ["a"]
+        "#;
+        let mut cfg: SliceObfuscationConfig = toml::from_str(toml_str).unwrap();
+        cfg.finalize();
+        assert_eq!(cfg.rules.len(), 1);
+        assert_eq!(cfg.rules[0].name, "ZeroMin");
+        assert_eq!(cfg.rules[0].min_len, Some(1));
+        assert_eq!(cfg.rules[0].effective_min_len, 1);
     }
 
     #[test]

@@ -125,24 +125,17 @@ mod tests {
 
     #[test]
     fn decompressed_whitelists_are_sorted_deduped_and_non_empty() {
-        for (label, blob, allow_empty) in [
-            ("ELF", &**ELF_SYMBOLS, false),
-            ("Mach-O", &**MACHO_SYMBOLS, true),
-            ("COFF", &**COFF_SYMBOLS, false),
+        for (label, blob, min_count) in [
+            ("ELF", &**ELF_SYMBOLS, 5_000usize),
+            ("Mach-O", &**MACHO_SYMBOLS, 5_000),
+            ("COFF", &**COFF_SYMBOLS, 10_000),
         ] {
             let text = std::str::from_utf8(blob)
                 .unwrap_or_else(|err| panic!("{label} 白名单必须是 ASCII: {err}"));
             let lines: Vec<&str> = text.lines().collect();
-            if lines.is_empty() {
-                assert!(
-                    allow_empty,
-                    "{label} 白名单规模异常，请重新运行 cargo xtask symbols fetch"
-                );
-                continue;
-            }
             assert!(
-                lines.len() >= 1_000 || allow_empty,
-                "{label} 白名单规模异常（{} 条），请重新运行 cargo xtask symbols fetch",
+                lines.len() >= min_count,
+                "{label} 白名单规模异常（{} 条，至少 {min_count} 条），请重新运行 cargo xtask symbols fetch",
                 lines.len()
             );
             for line in &lines {

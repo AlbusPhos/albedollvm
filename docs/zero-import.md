@@ -9,7 +9,7 @@
 LLVM 后端会把 `llvm.memcpy` / `llvm.memset` / `llvm.memmove` 和 `core` 的 `bcmp` / `strlen` 展开成 libc 调用。有两种处理方式：
 
 - 启用 compiler-builtins 的 `mem` 特性：`-Z build-std-features=compiler-builtins-mem`；
-- 或打开 `[resolve_declare] stub_mem_builtins = true`：Pass 会把当前工具链 `rust-src` 中的**原生** `compiler_builtins::mem` 源码编译成 LLVM IR，作为 hidden weak 定义注入每个 CGU。效果与启用 `compiler-builtins-mem` 相同（解析桩相关的 `bcmp` / `strlen` / `memcpy` / `memmove` / `memset` 全部本地化），但要求 nightly 工具链并安装 `rust-src`。
+- 或打开 `[resolve_declare] stub_mem_builtins = true`：Pass 会把当前工具链 `rust-src` 中的**原生** `compiler_builtins::mem` 源码编译成 LLVM IR，作为 hidden weak 定义注入每个 CGU。效果与启用 `compiler-builtins-mem` 相同（解析桩相关的 `bcmp` / `strlen` / `memcpy` / `memmove` / `memset` 全部本地化），需要匹配 LLVM 主版本并安装 `rust-src` 的工具链（stable 工具链亦可；插件加载的 `-Z llvm-plugins` 仍需 nightly）。
 
 ## 2. libm 数学内建
 

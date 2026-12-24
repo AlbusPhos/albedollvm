@@ -8,7 +8,9 @@
 
 // xtask/src/ci.rs
 
-//! CI 定向测试计划：从提交信息中的 `[TEST_PASSES ...]` 生成 `cargo test` 目标参数。
+//! CI 定向测试计划：从提交信息中的 `[TEST_PASSES ...]` 生成 `cargo test` 目标参数，
+//! 全量计划路径同时校验 `tests/passes/*` 与 `Cargo.toml` 的 `[[test]]` 注册一致性，
+//! 并拆分 WSL2 目标参数与 `GITHUB_OUTPUT` 字段（`scoped` / `passes` / `test_args` 等）。
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
@@ -96,10 +98,8 @@ struct TestPlan {
     test_args: String,
     wsl2_targets: Vec<String>,
     wsl2_test_args: String,
-    /// `wsl2_test_args` 是否由本次计划显式枚举（定向模式）。
-    ///
-    /// 为 `true` 且参数为空时表示「没有 WSL2 目标」，下游必须跳过而不是把空参数
-    /// 解释为「运行全部 WSL2 测试」。
+    /// 本次计划是否为定向筛选模式；为 `true` 且 `wsl2_test_args` 为空时表示没有
+    /// WSL2 目标，下游应跳过而不是把空参数解释为「运行全部 WSL2 测试」。
     wsl2_scoped: bool,
 }
 

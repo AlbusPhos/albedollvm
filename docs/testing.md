@@ -15,7 +15,7 @@ Cargo 目标名统一为 `<pass>_<layer>_<scenario>`；场景配置就近内联�
 - harness 的构建、`opt` 与产物进程均带超时保护：`opt` 运行 300 秒，插件构建 / 端到端 Cargo 构建 1800 秒，`cargo clean` 300 秒，demo 运行 120 秒，压测运行 600 秒。超时会强制终止子进程并在错误中包含已捕获 stdout / stderr 的尾部；管道由独立线程持续排空，避免输出写满阻塞子进程。
 - 端到端构建目录为 `target/test-<package>-llvm<LLVM_VERSION_MAJOR>-<suite_tag>`。插件 mtime、`CACHEDIR.TAG` 或 `.config_stamp` 任一变化（含 `profile` / `passes` / `target` / 编码后的 rustflags / Cargo features / `no_default_features` / 配置文件内容的 FNV-1a 哈希；未传内联 TOML 时读取根 `ollvm.toml` 内容参与哈希）会删除并重建整个 target 目录；未变化时仅执行 `cargo clean -p <package> --profile ... --target ...` 清理待测 crate，保留依赖缓存。
 - Cargo 效果 / 压测 / 交叉编译测试必须通过 `Some(toml)` 传入最小内联 TOML（含 `[rust_toolchain] toolchain = "__TEST_TOOLCHAIN__"`，交叉用例另写与构建 target 一致的 `target = "x86_64-pc-windows-gnu"`），不要依赖仓库根 `ollvm.toml`；内联配置需显式保留测试期望的 Pass 行为与规则。
-- 目标三元组默认取 `rustc -vV` 的 `host:`（musl 发行版、自定义 rustc 等环境无法用编译期 `cfg!` 穷举），rustc 不可用时才按宿主平台映射回退；可用 `OLLVM_TEST_TARGET` 覆盖，Windows GNU 交叉测试显式传入 `x86_64-pc-windows-gnu`。
+- 目标三元组默认取 `rustc -vV` 的 `host:`（musl 发行版、自定义 rustc 等环境无法用编译期 `cfg!` 穷举），rustc 不可用时才按宿主平台映射回退；可用 `OLLVM_TEST_TARGET` 覆盖，Windows GNU 交叉测试显式传入 `x86_64-pc-windows-gnu`。harness 将 `OLLVM_TEST_TARGET` 原样作为 Cargo `--target` 传入，必须为合法目标三元组（非法值由插件内部忽略的保证仅适用于插件侧）。
 - IR 用例在内联 TOML 中显式声明 `[rust_toolchain].target` 时，`run_opt` 会移除子进程继承的 `OLLVM_TEST_TARGET`，避免 CI / 宿主全局变量覆盖用例目标；未声明目标的 IR 用例以及 Cargo e2e / 交叉构建仍按宿主默认或 harness 注入的 `OLLVM_TEST_TARGET` 执行。
 
 ## 测试分层
@@ -29,7 +29,7 @@ Cargo 目标名统一为 `<pass>_<layer>_<scenario>`；场景配置就近内联�
 | 语义压测 | `tests/samples/stress_cargo` + `test_cargo_stress.rs` | 验证**不破坏程序语义**：控制流与 PHI、并发与 TLS、原子操作、FFI 与 C++ 桥接、内联汇编、SIMD、unwind、正则与压缩、本地 HTTP 服务、内嵌字节码 VM/解释器 | 每次改动 Pass 本体或共享 `ir_utils` |
 
 - `demo_cargo` 是各 Pass 独立的最小 Cargo 工程，使用与所选 LLVM 版本匹配的 Rust 工具链（自动探测，可用 `OLLVM_TEST_TOOLCHAIN` 覆盖）编译。
-- `-Z build-std` 仅在目标标准库未安装时启用（按 `(toolchain, target)` 探测 `<target-libdir>` 并进程内缓存），因此宿主目标用例通常无需 `rust-src`；交叉目标缺少标准库时仍会回退到 `-Z build-std`。设置 `OLLVM_TEST_FORCE_BUILD_STD=1` 可强制启用，CI 的 Linux LLVM 21 任务据此保留全量 build-std 覆盖；`resolve_declare` 的零导入 / 动态符号差分 / `stub_mem_builtins` 用例自身也会强制 `-Z build-std`，因为插件只能改写被编译进 run 的标准库 CGU，预编译 std 中的 libc 引用不会经过插件。
+- `-Z build-std` 仅在目标标准库未安装时启用（按 `(toolchain, target)` 探测 `<target-libdir>` 并进程内缓存），因此宿主目标用例通常无需 `rust-src`；交叉目标缺少标准库时仍会回退到 `-Z build-std`。设置 `OLLVM_TEST_FORCE_BUILD_STD=1` 可强制启用，CI 的 Linux LLVM 21 任务据此保留全量 build-std 覆盖；`resolve_declare` 的零导入 / 动态符号差分 / `stub_mem_builtins` 用例自身也会强制 `-Z build-std`，因为插件只能改写被编译进 run 的标准库 CGU，预编译 std 中的 libc 引用不会经过插件。`rs2ir` 为 `stub_mem_builtins` 等内部编译路径注入 `RUSTC_BOOTSTRAP=1`，因此 stable 工具链配合 `rust-src` 也可生成 mem IR。
 - `stress_cargo` 是独立于所有 Pass 的真实负载工程，使用 `gate` profile：`opt-level = 3` + fat LTO + 单 CGU + `panic = "unwind"`。
 - `stress_cargo` 默认开启 `panic-probes` feature（含依赖 `catch_unwind` 的探测项）；会剥离 panic 机制的 Pass（如 `rust_remove_panic`）压测时需用 `--no-default-features` 关闭。
 
@@ -49,7 +49,7 @@ Cargo 目标名统一为 `<pass>_<layer>_<scenario>`；场景配置就近内联�
 每个 Pass 目录提供 Linux 与 macOS 两个目标为 `x86_64-pc-windows-gnu` 的 Wine 交叉编译用例（WSL2 专用用例见下节）：
 - `test_cargo_cross_linux_x86_64-pc-windows-gnu.rs`（Cargo 目标名 `<pass>_cargo_cross_linux_x86_64_pc_windows_gnu`）：`#![cfg(target_os = "linux")]` 门控；构建 PE 后由 harness 自动通过 `wine` / `wine64` 运行，验证效果与运行期正确性。
 - `test_cargo_cross_macos_x86_64-pc-windows-gnu.rs`（Cargo 目标名 `<pass>_cargo_cross_macos_x86_64_pc_windows_gnu`）：`#![cfg(target_os = "macos")]` 门控；构建 PE 后同样由 harness 调用 Wine 运行，部分用例另保留 PE 静态效果断言。
-- harness 为非 Windows 宿主上的 `.exe` 自动选择 Wine；跨目标构建由 harness 注入 `OLLVM_TEST_TARGET` 保证 rs2ir 目标一致（使用自有 TOML 的用例也应保持 `[rust_toolchain] target` 与构建 target 一致）。
+- harness 为非 Windows 宿主上的 `.exe` 自动选择 Wine（`wine` / `wine64` / `wine64-stable`）；跨目标构建由 harness 注入 `OLLVM_TEST_TARGET` 保证 rs2ir 目标一致（使用自有 TOML 的用例也应保持 `[rust_toolchain] target` 与构建 target 一致）。
 - 各 Pass 验证内容与对应 `test_cargo_e2e.rs` 对齐：`remove_leak` / `slice_obfuscation` 检查 PE 中明文擦除与运行期解密，`rust_remove_panic` 检查 Wine 下的异常终止与无 panic 文本，`resolve_declare` 检查 PE 导入表差分与运行期 ABI 自检，`basic_block_split` 检查纯切分语义自检，`control_flow_entanglement` 检查谓词桩链接与完整语义自检，`anti_disassembly` 检查 x86_64 交叉构建下的运行期语义（AArch64 模板编译与 IR 注入由 `test_ir_aarch64` 覆盖），`control_flow_flattening` 检查平坦化后的递归 / 循环 / 多线程语义自检与 PRNG helper 的 Windows 链接，`mixed_boolean_arithmetic` 检查纯 MBA 标量/向量替换后的完整语义自检，`affine_encoding` 检查仿射编码与边界解码后的完整语义自检。
 - 跨目标运行时，测试 harness 会向 `rs2ir` 注入与本次构建一致的 `OLLVM_TEST_TARGET`；若目标工具链未安装对应目标标准库，`rs2ir` 会自动回退到 `-Z build-std`（`allocator = "std"` 时含 `std`），仅需 `rust-src`。
 - 本机依赖：

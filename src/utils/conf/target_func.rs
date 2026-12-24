@@ -8,7 +8,10 @@
 
 // src/utils/conf/target_func.rs
 
-// 函数名匹配与 Pass 目标选择决策。
+//! `target_func` 规则引擎：函数名匹配与 Pass 目标选择决策；规则键为 snake_case
+//! Pass 名，`[[target_func.rules]]` 支持 `func` / `path` / `passes` / `exclude` /
+//! `scope`，未命中规则返回 `Abstain`，由各 Pass 自身概率参数决定。
+//! 配置说明见 `docs/configuration.md`，匹配细节见 `src/utils/conf/target_func.rs`。
 
 use std::cell::OnceCell;
 use std::collections::HashMap;
@@ -48,7 +51,8 @@ const SUPPORTED_PASS_NAMES: &[&str] = &[
     "rust_remove_panic",
 ];
 
-/// 规则键（snake_case）到日志展示名（PascalCase）的映射。
+/// Pass 名（snake_case）到日志展示名（PascalCase）的映射，覆盖全部 Pass 展示名
+/// （含当前未接入 `target_func` 规则表的 `remove_leak` / `slice_obfuscation`）。
 #[inline]
 fn pass_display_name(pass_name: &str) -> &str {
     match pass_name {
@@ -377,7 +381,8 @@ impl<'a> ImportSymbol<'a> {
         let mut s = raw.strip_prefix('\x01').unwrap_or(raw);
         let mut form = ImportForm::Plain;
 
-        // `_imp_` / `__imp_` 仅属于 COFF（DLL 导入槽）；延迟加载槽必须先于普通
+        // `_imp_` / `__imp_` 前缀来自 COFF（DLL 导入槽），仅在调用方启用
+        // `strip_import_prefix` 的匹配/清洗路径处理；延迟加载槽必须先于普通
         // `__imp_` 判断，避免把 `__imp_load_foo` 误剥成 `load_foo`。
         if strip_import_prefix {
             if let Some(rest) = s
@@ -481,12 +486,20 @@ impl<'a> ImportSymbol<'a> {
 }
 
 /// `[target_func]` 顶层配置。
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct TargetFuncConfig {
     #[serde(default)]
     #[serde(alias = "rule")]
     pub rules: Vec<TargetFuncRule>,
+}
+
+// 项目配置规范要求显式写出 Default，避免 derive 隐式变化。
+#[allow(clippy::derivable_impls)]
+impl Default for TargetFuncConfig {
+    fn default() -> Self {
+        Self { rules: Vec::new() }
+    }
 }
 
 /// `target_func` 规则中的 Pass 专有配置。
@@ -940,7 +953,7 @@ impl TargetFuncConfig {
 }
 
 /// 函数匹配规则：`[[target_func.rules]]`。
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct TargetFuncRule {
     /// 目标函数名；不填则匹配 `path` 下所有函数。
@@ -951,9 +964,25 @@ pub struct TargetFuncRule {
     /// 生效 Pass 及其专有配置；为空表示全部 Pass 通配。
     #[serde(default, alias = "pass", deserialize_with = "deserialize_pass_rules")]
     pub passes: HashMap<String, PassRule>,
+    /// 是否作为排除规则（`true` 时优先于启用规则匹配）。
     pub exclude: bool,
+    /// 规则匹配的符号上下文（`any` / `import` / `definition` / `unspecified`）。
     #[serde(default)]
     pub scope: DeclScope,
+}
+
+// 项目配置规范要求显式写出 Default，避免 derive 隐式变化。
+#[allow(clippy::derivable_impls)]
+impl Default for TargetFuncRule {
+    fn default() -> Self {
+        Self {
+            func: None,
+            path: Vec::new(),
+            passes: HashMap::new(),
+            exclude: false,
+            scope: DeclScope::default(),
+        }
+    }
 }
 
 impl TargetFuncRule {
@@ -1054,7 +1083,8 @@ impl TargetFuncRule {
         true
     }
 
-    /// 在 `raw_name[cursor..]` 中寻找满足边界条件的标识符并推进游标。
+    /// 按 ABI 做未解修饰名预筛：常规分支在 `raw_name[cursor..]` 匹配并推进游标；
+    /// 闭包标记、Itanium 标准库替换名、Swift 名称与回溯兜底可只确认命中而不推进游标。
     #[inline]
     fn advance_raw_token<'a>(
         raw_name: &str,
@@ -2149,7 +2179,7 @@ mod tests {
             }
         ));
 
-        // 旧数组语法、已移除的顶层 level、未知 Pass 键和专有表未知字段均拒绝。
+        // 拒绝非 map 的 passes、未知顶层字段、未知 Pass 键与专有配置未知字段。
         for raw in [
             r#"
             [[rules]]

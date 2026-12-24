@@ -39,11 +39,11 @@ entry_required = true
 |---|---|---:|---|
 | `enabled` | `bool` | `true` | 关闭时输出跳过日志并返回 |
 | `other_pct` | `u8` | `55` | 未命中 `target_func` 规则的函数参与注入的概率（`0..=100`，越界截断） |
-| `insert_count_max` | `usize` | `5` | 入口之外的额外中间注入点上限（不含入口注入）；`0` 表示仅入口注入，允许范围 `0..=128`，越界截断 |
+| `insert_count_max` | `usize` | `5` | 入口之外的额外中间注入点上限（不含入口注入）；`0` 表示不追加中间注入点，允许范围 `0..=128`，越界截断 |
 | `insert_pct` | `u8` | `50` | 已选中的函数追加中间注入点的概率（`0..=100`，越界截断）；仅 `insert_count_max > 0` 时生效 |
 | `asm_count` | `u8` | `2` | 传给 `anti_disassembly!(count = ...)` 的每个注入点 gadget 数量，允许范围 `1..=8` |
 | `asm_garbage` | `u8` | `12` | 传给 `anti_disassembly!(garbage = ...)` 的垃圾字节基准大小，允许范围 `1..=64` |
-| `entry_required` | `bool` | `true` | 入口块不满足注入条件时是否跳过整函数；`false` 时记录“无入口保护”并继续尝试中间注入点 |
+| `entry_required` | `bool` | `true` | 入口块不满足注入条件时是否跳过整函数；`false` 时记录“无入口保护”并继续尝试中间注入点；仅属于全局配置，不能在规则内覆盖 |
 
 `red-zone-safety` 是临时模板工程的固定编译特性，不能通过配置关闭（在 `x86_64` 目标上保护 red zone，对其他架构无影响）。
 
@@ -51,10 +51,10 @@ entry_required = true
 ## 与 `target_func` 的配合
 
 - 规则键：`anti_disassembly`
-- 显式包含：强制为匹配函数启用注入，**入口一定注入**；
+- 显式包含：强制为匹配函数启用注入；入口块满足安全条件时执行入口注入，否则按 `entry_required` 跳过或仅尝试中间注入；
 - `exclude = true`：跳过匹配函数；
-- 未命中规则（`Abstain`）：按 `other_pct` 抽样；命中抽样后入口同样必然注入；
-- 规则内可覆盖 `insert_count_max`、`insert_pct`、`asm_count`、`asm_garbage`；`enabled` 与 `other_pct` 只能放在全局 `[anti_disassembly]`。
+- 未命中规则（`Abstain`）：按 `other_pct` 抽样；命中抽样后同样按入口安全条件与 `entry_required` 处理；
+- 规则内可覆盖 `insert_count_max`、`insert_pct`、`asm_count`、`asm_garbage`；`enabled`、`other_pct` 与 `entry_required` 只能放在全局 `[anti_disassembly]`。
 
 内联表示例：
 

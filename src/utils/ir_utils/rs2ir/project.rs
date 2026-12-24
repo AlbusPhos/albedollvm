@@ -150,13 +150,11 @@ impl IrProject {
         Ok(project)
     }
 
-    /// 写入 `Cargo.toml`。
     pub(super) fn write_manifest(&self, content: &str) -> Result<(), String> {
         fs::write(&self.manifest_path, content)
             .map_err(|err| format!("写入 Cargo.toml 失败: {err}"))
     }
 
-    /// 写入 `src/lib.rs`。
     pub(super) fn write_lib_rs(&self, content: &str) -> Result<(), String> {
         fs::write(self.src_dir.join("lib.rs"), content)
             .map_err(|err| format!("写入 src/lib.rs 失败: {err}"))

@@ -21,7 +21,7 @@ resolve_delay_load = false
 | `enabled` | `bool` | `true` | 关闭时输出跳过日志并返回 |
 | `other_level` | `u8` | `1` | 未命中 `target_func` 规则时的默认混淆等级：`0` = `obfstr`，`1..=3` = `obfstr2`，越界截断 |
 | `other_pct` | `u8` | `100` | 未命中 `target_func` 规则时的默认抽样概率，越界截断至 `100` |
-| `stub_mem_builtins` | `bool` | `false` | 将工具链 `rust-src` 中的 `compiler_builtins::mem` 编译为 LLVM IR，作为 hidden weak 定义注入每个 CGU（Windows 目标不启用；若模块已定义 `memcpy` / `memmove` / `memset` / `memcmp` / `bcmp` / `strlen` 任一符号则跳过注入）；需要 nightly + `rust-src` |
+| `stub_mem_builtins` | `bool` | `false` | 将工具链 `rust-src` 中的 `compiler_builtins::mem` 编译为 LLVM IR，作为 hidden weak 定义注入每个 CGU（Windows 目标不启用；若模块已定义 `memcpy` / `memmove` / `memset` / `memcmp` / `bcmp` / `strlen` 任一符号则跳过注入）；需要匹配 LLVM 主版本并安装 `rust-src` 的工具链（stable 工具链亦可） |
 | `resolve_math_intrinsics` | `bool` | `false` | 将 `llvm.pow` 等数学内建提升为普通 `libm` 动态解析导入（仅当对应 libm 导出名位于目标平台白名单时才提升） |
 | `whitelist` | `"strict"` / `"extra"` / `"off"` | `"strict"` | 系统库白名单强制程度：`strict` 必须命中白名单；`extra` 允许显式列出 `resolve_declare` 的 `target_func` 规则放行；`off` 关闭白名单闸门（仍拦截 Mangled 声明）。`deny-exact.txt` / `deny-prefixes.txt` 的精确名与前缀硬拒绝，优先于 `off`、`extra` 显式规则与白名单命中 |
 | `resolve_dso_local` | `bool` | `false` | 是否解析 `dso_local` 外部声明；默认跳过（预期由当前链接单元静态解析） |
@@ -56,7 +56,7 @@ resolve_delay_load = false
 |---|---|---|
 | ELF（Linux / BSD / Android） | 普通函数 / 全局数据 | 支持；白名单为 `elf.symbols` |
 | Mach-O（macOS / iOS） | 普通函数 / 全局数据，符号名即 `dlsym` 逻辑名 | 支持；白名单为 `macho.symbols` |
-| COFF（Windows，x86_64 / aarch64） | 普通函数、`__imp_*` 导入指针槽 | 支持；白名单为 `coff.symbols` |
+| COFF（Windows，x86_64 / aarch64；另含 Cygwin / UEFI 等 PE 目标） | 普通函数、`__imp_*` 导入指针槽 | 支持；白名单为 `coff.symbols` |
 | COFF（Windows，x86） | 额外支持 `_foo` / `_foo@12` 修饰名回退 | 支持；`alt_name()` 参与白名单 |
 | WebAssembly | - | 入口早退：没有 `dlsym` / `GetProcAddress` 语义，模块保持原样 |
 | 未声明三元组 | - | 按未知目标继续（白名单查询取 ELF / Mach-O / COFF 并集），日志提示 |
@@ -83,7 +83,7 @@ resolve_delay_load = false
 
 ## 系统库白名单与零导入
 
-- 白名单按平台保存在 `assets/symbols/elf.symbols` / `macho.symbols` / `coff.symbols`，由 `build.rs` 在构建期用 LZ4 压缩嵌入，首次查询懒解压，检索使用零分配字节行二分查找。解压失败时不会 panic：输出一次告警并降级为空白名单（所有待解析符号保持原导入）。
+- 白名单按平台保存在 `assets/symbols/elf.symbols` / `macho.symbols` / `coff.symbols`，由 `build.rs` 在构建期用 LZ4 压缩嵌入，首次查询懒解压，检索使用零分配字节行二分查找。解压失败时不会 panic：输出一次告警并降级为空白名单（`strict` 或未被显式规则放行的 `extra` 模式下对应符号保持原导入；`off` 与显式放行的 `extra` 规则仍可继续解析）。
 - 白名单机制与资产维护（禁止手改、`cargo xtask symbols check/fetch`）见 [assets/symbols/README.md](../../assets/symbols/README.md)。
 - 构建期配合（`mem*` 本地化、libm 解析、CRT 启动符号与自定义 `_start`）见 [zero-import.md](../zero-import.md)。
 - 该 Pass 只能改写 Rust CGU 的 LLVM IR；链接进来的 C / C++ 目标文件中的外部调用不在处理范围内。

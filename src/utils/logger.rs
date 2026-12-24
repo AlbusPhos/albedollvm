@@ -8,6 +8,9 @@
 
 // src/utils/logger.rs
 
+//! 插件日志后端：解析 `OLLVM_LOG_LEVEL` / `OLLVM_LOG_COLOR` 与 `NO_COLOR`，
+//! 向 stderr 输出带级别前缀的日志；宿主已安装 logger 时保留宿主后端与级别。
+
 use core::fmt;
 use log::{Level, LevelFilter, Log, Metadata, Record};
 use std::env;
@@ -36,13 +39,13 @@ impl Log for Logger {
         let use_color = COLOR_STDERR.load(Ordering::Relaxed);
 
         let prefix = match (record.level(), use_color) {
-            (Level::Error, true) => "\x1b[1;31m[x]\x1b[0m", // RED + BOLD
+            (Level::Error, true) => "\x1b[1;31m[x]\x1b[0m", // 红色 + 粗体
             (Level::Error, false) => "[x]",
-            (Level::Warn, true) => "\x1b[1;33m[!]\x1b[0m", // YELLOW + BOLD
+            (Level::Warn, true) => "\x1b[1;33m[!]\x1b[0m", // 黄色 + 粗体
             (Level::Warn, false) => "[!]",
-            (Level::Info, true) => "\x1b[1;32m[*]\x1b[0m", // GREEN + BOLD
+            (Level::Info, true) => "\x1b[1;32m[*]\x1b[0m", // 绿色 + 粗体
             (Level::Info, false) => "[*]",
-            (Level::Debug | Level::Trace, true) => "\x1b[1;90m[-]\x1b[0m", // GRAY + BOLD
+            (Level::Debug | Level::Trace, true) => "\x1b[1;90m[-]\x1b[0m", // 灰色 + 粗体
             (Level::Debug | Level::Trace, false) => "[-]",
         };
 
@@ -105,6 +108,9 @@ fn resolve_color_setting() -> bool {
     io::stderr().is_terminal()
 }
 
+/// 初始化插件日志后端；仅在首次调用时解析日志级别与颜色设置。
+///
+/// 若宿主进程已安装其它 logger，不改写宿主全局级别并提示继续使用宿主后端。
 pub fn init_logger() {
     INIT.call_once(|| {
         COLOR_STDERR.store(resolve_color_setting(), Ordering::Relaxed);
@@ -119,11 +125,13 @@ pub fn init_logger() {
     });
 }
 
+/// 判断指定日志级别在当前构建与运行时是否启用。
 #[inline(always)]
 pub fn is_log_enabled(level: Level) -> bool {
     level <= log::STATIC_MAX_LEVEL && level <= log::max_level()
 }
 
+/// 日志前缀标签：去除包裹方括号后按固定 24 字符宽度右填充。
 pub struct Bracket<'a>(pub &'a str);
 
 impl fmt::Display for Bracket<'_> {
@@ -141,6 +149,7 @@ impl fmt::Display for Bracket<'_> {
     }
 }
 
+/// 日志短文件名：取路径末段，超过 40 字符时保留头 24 字符与尾 14 字符（中间以 `..` 省略）。
 pub struct Short<'a>(pub &'a str);
 
 impl fmt::Display for Short<'_> {

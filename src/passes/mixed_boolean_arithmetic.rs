@@ -146,6 +146,7 @@ macro_rules! impl_mba_int_value {
                 if frozen.is_null() {
                     None
                 } else {
+                    // SAFETY: frozen 是刚创建的非空 LLVMBuildFreeze 结果，类型与 Self 匹配。
                     Some(unsafe { <$value<'ctx>>::new(frozen) })
                 }
             }
@@ -797,7 +798,7 @@ impl ModulePass for MixedBooleanArithmeticPass {
                 pinfo!(
                     tag,
                     module,
-                    "函数 {} 完成 MBA 指令替换: {} 条二元/比较运算",
+                    "函数 {} 完成 MBA 指令替换: {} 条二元/比较/select 运算",
                     planned.name,
                     bin_replaced
                 );
@@ -810,7 +811,7 @@ impl ModulePass for MixedBooleanArithmeticPass {
             pinfo!(
                 tag,
                 module,
-                "MBA 指令替换完成: {} 个函数, {} 条二元/比较运算",
+                "MBA 指令替换完成: {} 个函数, {} 条二元/比较/select 运算",
                 modified_functions,
                 total_binops
             );

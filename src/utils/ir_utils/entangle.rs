@@ -64,7 +64,7 @@ const SCRATCH_ALIGN: u32 = 64;
 const MAX_REAL_TARGET_TRIES: usize = 8;
 /// 单函数真实块/假边 SSA 支配模拟的累计次数上限。
 const MAX_EDGE_SIMULATIONS_PER_FUNC: usize = 4096;
-/// 函数块数超过该值时禁用真实块/假回边模拟，直接回退到克隆垃圾块。
+/// 函数原始真实块数（排除 CFE 自生成假块）超过该值时禁用真实块/假回边模拟，直接回退到克隆垃圾块。
 const MAX_SIMULATED_BLOCKS: usize = 512;
 /// CFE 生成的假块名前缀；再次运行 CFE 时据此跳过自生成块。
 pub(crate) const BOGUS_BLOCK_PREFIX: &str = "__llvm_cfe_blk";
@@ -172,7 +172,7 @@ fn call_has_unsafe_clone_attrs(call: CallSiteValue<'_>, callee: FunctionValue<'_
     // SAFETY: attr 名称在调用期间有效；kind 查询不修改 LLVM 状态。
     let align_kind = unsafe { LLVMGetEnumAttributeKindForName(b"align".as_ptr() as *const _, 5) };
     for name in UNSAFE_CLONE_PARAM_ATTRS {
-        // SAFETY: 同上。
+        // SAFETY: name 字节切片在调用期间有效；只读查询属性 kind，不修改 LLVM 状态。
         let kind =
             unsafe { LLVMGetEnumAttributeKindForName(name.as_ptr() as *const _, name.len()) };
         if kind == 0 {
@@ -193,7 +193,8 @@ fn call_has_unsafe_clone_attrs(call: CallSiteValue<'_>, callee: FunctionValue<'_
     if align_kind != 0 {
         for idx in 1..=param_count {
             let attr_idx = idx as LLVMAttributeIndex;
-            // SAFETY: 同上；超出 scratch 对齐的 align 属性会被 scratch 实参违反。
+            // SAFETY: call/callee 是同上下文存活值且 attr_idx 在参数属性索引范围内；
+            // 只读查询 align 属性值，超出 scratch 对齐的 align 会被 scratch 实参违反。
             unsafe {
                 let callsite_attr = LLVMGetCallSiteEnumAttribute(raw_call, attr_idx, align_kind);
                 let callee_attr = LLVMGetEnumAttributeAtIndex(raw_callee, attr_idx, align_kind);
@@ -217,8 +218,8 @@ fn call_has_unsafe_clone_attrs(call: CallSiteValue<'_>, callee: FunctionValue<'_
 }
 
 /// 判断调用是否可安全克隆到垃圾块：仅直接调用、非 intrinsic、无 operand bundle、
-/// 非内联汇编，要求 C 调用约定且不含 ABI 敏感参数属性，并跳过 naked /
-/// returns_twice / noreturn 目标。
+/// 非内联汇编，要求 C 调用约定且被调函数非变参、不含 ABI 敏感参数属性，并跳过
+/// 调用点或被调函数带 `naked` / `returns_twice` / `noreturn` 属性的调用。
 fn is_cloneable_call(inst: InstructionValue<'_>) -> bool {
     // SAFETY: inst 是存活调用指令。
     if unsafe { LLVMGetNumOperandBundles(inst.as_value_ref()) } != 0 {
@@ -246,8 +247,9 @@ fn is_cloneable_call(inst: InstructionValue<'_>) -> bool {
     if callee.get_type().is_var_arg() {
         return false;
     }
-    // SAFETY: inst/callee 均为存活值。
+    // SAFETY: inst/callee 均为同一上下文中的存活值；只读查询调用约定。
     let inst_conv = unsafe { LLVMGetInstructionCallConv(inst.as_value_ref()) };
+    // SAFETY: callee 是存活函数值；只读查询函数调用约定。
     let callee_conv = unsafe { LLVMGetFunctionCallConv(callee.as_value_ref()) };
     if inst_conv != 0 || callee_conv != 0 {
         return false;
@@ -623,6 +625,7 @@ fn ssa_dominance_valid_with_new_edge(
                 for incoming_idx in 0..count {
                     // SAFETY: incoming_idx 在 PHI incoming 数量范围内。
                     let value = unsafe { LLVMGetIncomingValue(raw, incoming_idx) };
+                    // SAFETY: 同一存活 PHI 与合法索引；只读取得对应 incoming 前驱块。
                     let pred_bb = unsafe { LLVMGetIncomingBlock(raw, incoming_idx) };
                     if value.is_null() || pred_bb.is_null() {
                         continue;
@@ -936,7 +939,7 @@ pub(crate) fn pool_needs_scratch(pool: &[InstructionValue<'_>]) -> bool {
         let raw = inst.as_value_ref();
         // SAFETY: inst 是存活指令。
         let opcode = unsafe { LLVMGetInstructionOpcode(raw) };
-        // SAFETY: 同上。
+        // SAFETY: raw 是同一存活指令；只读查询操作数数量。
         let num_ops = unsafe { LLVMGetNumOperands(raw) } as u32;
         (0..num_ops).any(|idx| {
             if opcode == LLVMOpcode::LLVMCall && inst.is_callee_operand(idx) {
@@ -987,6 +990,7 @@ fn basic_value_from_raw<'ctx>(raw: LLVMValueRef) -> Option<BasicValueEnum<'ctx>>
     if !is_basic_clone_type(kind) {
         return None;
     }
+    // SAFETY: raw 非空且类型已通过基本类型白名单校验，可安全构造 BasicValueEnum 视图。
     Some(unsafe { BasicValueEnum::new(raw) })
 }
 
@@ -1182,6 +1186,7 @@ fn clone_bogus_instruction<'ctx>(
     let raw = orig.as_value_ref();
     // SAFETY: orig 是存活指令。
     let opcode = unsafe { LLVMGetInstructionOpcode(raw) };
+    // SAFETY: raw 是同一存活指令；只读查询操作数数量。
     let num_ops = unsafe { LLVMGetNumOperands(raw) } as u32;
     let mut replacements: Vec<(u32, BasicValueEnum<'ctx>)> = Vec::with_capacity(num_ops as usize);
     for idx in 0..num_ops {
@@ -1298,7 +1303,7 @@ fn pick_predicate_fn<'ctx>(
         PredLevel::Fast => OpaquePredicateTier::Fast,
         PredLevel::Medium => OpaquePredicateTier::Medium,
         PredLevel::Heavy => OpaquePredicateTier::Heavy,
-        // 与 lib-unknown-opaque 宏 opaque_true! 默认权重一致（4:2:1）
+        // pred_level = mixed 按 fast:medium:heavy = 4:2:1 加权随机选择（与 4/2/1 抽签一致）
         PredLevel::Mixed => match random_range(0..7u32) {
             0..=3 => OpaquePredicateTier::Fast,
             4..=5 => OpaquePredicateTier::Medium,
@@ -1400,7 +1405,7 @@ pub(crate) struct GuardContext<'a, 'ctx> {
     pub(crate) real_edge_hits: Cell<usize>,
     /// 统计：未命中真实块、回退克隆垃圾块的次数。
     pub(crate) fallback_clones: Cell<usize>,
-    /// 统计：块数超过 `MAX_SIMULATED_BLOCKS` 而放弃模拟的次数。
+    /// 统计：原始真实块数超过 `MAX_SIMULATED_BLOCKS` 而放弃模拟的次数。
     pub(crate) block_gate_skips: Cell<usize>,
     /// 统计：SSA 支配模拟预算是否曾耗尽。
     pub(crate) budget_exhausted: Cell<bool>,
@@ -1610,6 +1615,7 @@ pub(crate) fn insert_opaque_guarded_edge<'ctx>(
                 };
                 // SAFETY: cloned 是刚克隆并完成操作数替换的存活指令。
                 let cloned_ty = unsafe { LLVMTypeOf(cloned.as_value_ref()) };
+                // SAFETY: cloned_ty 来自刚克隆的存活指令；只读查询类型类别。
                 let result_kind = unsafe { LLVMGetTypeKind(cloned_ty) };
                 let name = format!("cfe.gbg.{i}_{j}");
                 if result_kind == LLVMTypeKind::LLVMVoidTypeKind {
@@ -1820,6 +1826,7 @@ pub(crate) fn replace_phi_predecessor<'ctx>(
         for i in 0..count {
             // SAFETY: i 在 incoming 范围内。
             let value = unsafe { LLVMGetIncomingValue(raw, i) };
+            // SAFETY: 同一存活 PHI 与合法索引；只读取得对应 incoming 前驱块。
             let block = unsafe { LLVMGetIncomingBlock(raw, i) };
             values.push(value);
             if block == old_pred.as_mut_ptr() {
@@ -1859,6 +1866,7 @@ pub(crate) fn duplicate_phi_incoming_for_new_predecessor<'ctx>(
         for i in 0..count {
             // SAFETY: i 在 incoming 范围内。
             let value = unsafe { LLVMGetIncomingValue(raw, i) };
+            // SAFETY: 同一存活 PHI 与合法索引；只读取得对应 incoming 前驱块。
             let block = unsafe { LLVMGetIncomingBlock(raw, i) };
             values.push(value);
             blocks.push(block);
@@ -1952,6 +1960,7 @@ pub(crate) fn insert_runtime_twin_edge<'ctx>(
             };
             // SAFETY: cloned 是刚克隆并完成操作数替换的存活指令。
             let cloned_ty = unsafe { LLVMTypeOf(cloned.as_value_ref()) };
+            // SAFETY: cloned_ty 来自刚克隆的存活指令；只读查询类型类别。
             let result_kind = unsafe { LLVMGetTypeKind(cloned_ty) };
             let name = format!("cfe.twop.{j}");
             if result_kind == LLVMTypeKind::LLVMVoidTypeKind {

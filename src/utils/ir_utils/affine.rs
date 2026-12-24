@@ -59,7 +59,7 @@ pub(crate) fn mod_inverse_odd(a: u128, width: u32) -> u128 {
     x & width_mask(width)
 }
 
-/// 拼出 128 位随机数（`lib-unknown-rand` 只保证 64 位标量接口）。
+/// 拼出 128 位随机数（显式组合两个 `u64`，保持与调用方既有随机流语义一致）。
 fn random_u128() -> u128 {
     ((random::<u64>() as u128) << 64) | random::<u64>() as u128
 }

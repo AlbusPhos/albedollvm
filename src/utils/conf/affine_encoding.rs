@@ -23,14 +23,19 @@ use crate::pwarn;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AffineEncodingRuleConfig {
+    /// 规则覆盖的函数原始指令数跳过阈值；`0` 表示跳过所有非空函数。
     #[serde(deserialize_with = "crate::utils::conf::clamped_de::opt_usize")]
     pub skip_total_insts: Option<usize>,
+    /// 规则覆盖的单函数最多替换（进入编码域）原始指令数；`0` 修正为 `1`。
     #[serde(deserialize_with = "crate::utils::conf::clamped_de::opt_usize")]
     pub max_replaced_insts: Option<usize>,
+    /// 规则覆盖的候选指令进入编码域概率（0..=100）。
     #[serde(deserialize_with = "crate::utils::conf::clamped_de::opt_u8")]
     pub encode_pct: Option<u8>,
+    /// 规则覆盖的生成新密钥概率（0..=100）。
     #[serde(deserialize_with = "crate::utils::conf::clamped_de::opt_u8")]
     pub rekey_pct: Option<u8>,
+    /// 规则覆盖的 poison refinement 开关（同全局字段语义）。
     pub poison_refinement_enabled: Option<bool>,
 }
 
@@ -81,6 +86,7 @@ impl AffineEncodingRuleConfig {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AffineEncodingConfig {
+    /// 是否启用该 Pass（关闭时输出跳过日志并返回）。
     pub enabled: bool,
     /// 未命中 target_func 规则的函数参与编码的概率 (0..=100)。
     #[serde(deserialize_with = "crate::utils::conf::clamped_de::u8")]
@@ -88,7 +94,8 @@ pub struct AffineEncodingConfig {
     /// 函数原始指令总数超过该值时整函数跳过（安全阀）；`0` 表示跳过所有非空函数。
     #[serde(deserialize_with = "crate::utils::conf::clamped_de::usize")]
     pub skip_total_insts: usize,
-    /// 单函数最多替换（进入编码域）的原始指令数（非 `icmp eq/ne`）。
+    /// 单函数最多替换（进入编码域）的原始指令数（非 `icmp eq/ne`）；`0` 在 `finalize()` 中
+    /// 修正为 `1`，达到上限后其余指令按边界解码处理（`icmp eq/ne` 仍可改写）。
     #[serde(deserialize_with = "crate::utils::conf::clamped_de::usize")]
     pub max_replaced_insts: usize,
     /// 候选指令进入编码域的概率 (0..=100)。

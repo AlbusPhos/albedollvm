@@ -8,6 +8,8 @@
 
 // src/passes/mod.rs
 
+//! Pass 实现注册：各 `ModulePass` 实现与公共接口的模块声明。
+
 pub mod affine_encoding;
 pub mod anti_disassembly;
 pub mod basic_block_split;

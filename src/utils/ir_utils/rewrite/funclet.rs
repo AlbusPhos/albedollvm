@@ -38,7 +38,14 @@ pub(crate) fn is_non_insertable_eh_opcode(opcode: LLVMOpcode) -> bool {
 }
 
 /// 获取基本块首条非 PHI 的 WinEH pad 指令（catchpad / cleanuppad）。
+///
+/// # Safety
+///
+/// `bb` 须为存活 `LLVMContext` 中某函数的有效基本块；调用期间该块及其指令链表
+/// 不得被删除或修改，返回的 pad 指令随所属基本块存活。
 unsafe fn get_block_eh_pad(bb: LLVMBasicBlockRef) -> Option<LLVMValueRef> {
+    // SAFETY: bb 为存活基本块，LLVMGetFirstInstruction / LLVMGetNextInstruction 只读
+    // 遍历指令链，LLVMGetInstructionOpcode 查询当前非空指令，返回的 pad 属于该块。
     unsafe {
         let mut first = LLVMGetFirstInstruction(bb);
         while !first.is_null() && LLVMGetInstructionOpcode(first) == LLVMOpcode::LLVMPHI {
@@ -61,7 +68,15 @@ unsafe fn get_block_eh_pad(bb: LLVMBasicBlockRef) -> Option<LLVMValueRef> {
 ///
 /// catchret 取 catchswitch 的 parent，cleanupret 取 cleanuppad 的 parent。
 /// parent 为 `token none` 时返回 `None`（无色），与真正的根块相同；不得一律截断。
+///
+/// # Safety
+///
+/// `terminator` 须为存活 `LLVMContext` 中某函数的有效终结指令；catchret/cleanupret
+/// 的操作数以及对应 catchswitch/cleanuppad 须为同一函数内结构完整且存活的 EH pad。
 unsafe fn successor_pad_after_ret(terminator: LLVMValueRef) -> Option<LLVMValueRef> {
+    // SAFETY: terminator 为存活指令，LLVMGetInstructionOpcode / LLVMGetOperand /
+    // LLVMGetNumOperands 只读查询且索引均在对应指令操作数范围内；catchswitch 与
+    // cleanuppad 属同一存活函数，parent 返回值在调用期间有效。
     unsafe {
         let parent = match LLVMGetInstructionOpcode(terminator) {
             LLVMOpcode::LLVMCatchRet => {
@@ -99,6 +114,11 @@ unsafe fn successor_pad_after_ret(terminator: LLVMValueRef) -> Option<LLVMValueR
 }
 
 /// 构建基本块到所属 WinEH funclet pad 的映射表。
+///
+/// # Safety
+///
+/// `function` 须为存活 `LLVMContext` 中的有效函数值或空指针；调用期间函数内的
+/// 基本块、终结指令与 EH pad 不得被删除或改写，返回映射中的裸引用随函数存活。
 unsafe fn build_funclet_pad_map(
     function: LLVMValueRef,
 ) -> FxHashMap<LLVMBasicBlockRef, LLVMValueRef> {
@@ -106,6 +126,8 @@ unsafe fn build_funclet_pad_map(
     if function.is_null() {
         return block_to_pad;
     }
+    // SAFETY: function 已判空且为存活函数，基本块迭代与终结指令/后继查询只读 CFG；
+    // worklist 仅在本调用内借用同函数存活的块与 pad 指令，映射键值在函数存活期间有效。
     unsafe {
         let mut worklist: Vec<(LLVMBasicBlockRef, LLVMValueRef)> = Vec::new();
         let mut bb = LLVMGetFirstBasicBlock(function);
@@ -163,30 +185,51 @@ pub(crate) struct FuncletCache {
 
 impl FuncletCache {
     /// 获取或构建指定函数的块到 funclet pad 的映射。
+    ///
+    /// # Safety
+    ///
+    /// `function` 须为存活 `LLVMContext` 中的有效函数值或空指针；调用期间函数及其
+    /// 基本块/指令不得被删除或改写，CFG 变更后须先 `invalidate` 再调用。
     unsafe fn funclet_map(
         &mut self,
         function: LLVMValueRef,
     ) -> &FxHashMap<LLVMBasicBlockRef, LLVMValueRef> {
+        // SAFETY: function 为调用方保证存活的函数值（可为空），缓存映射的块/pad 引用
+        // 随该函数存活；缓存缺失时 build_funclet_pad_map 只读构建，CFG 变更须先 invalidate。
         self.maps
             .entry(function)
             .or_insert_with(|| unsafe { build_funclet_pad_map(function) })
     }
 
     /// 返回基本块所属的 funclet pad；不在 funclet 中返回 `None`。
+    ///
+    /// # Safety
+    ///
+    /// `function` 须为存活函数值，`block` 须为属于该函数或同上下文存活的基本块；
+    /// 调用期间函数与基本块不得被删除，CFG 变更后须先 `invalidate` 缓存。
     pub(crate) unsafe fn funclet_pad(
         &mut self,
         function: LLVMValueRef,
         block: LLVMBasicBlockRef,
     ) -> Option<LLVMValueRef> {
+        // SAFETY: function 与 block 由调用方保证存活，funclet_map 返回本函数独占缓存的
+        // 只读引用且仅在本次查询期间使用，键为同上下文存活基本块。
         unsafe { self.funclet_map(function).get(&block).copied() }
     }
 
     /// 判断基本块是否位于 WinEH funclet 区域。
+    ///
+    /// # Safety
+    ///
+    /// `function` 须为存活函数值，`block` 须为属于该函数或同上下文存活的基本块；
+    /// 调用期间函数与基本块不得被删除，CFG 变更后须先 `invalidate` 缓存。
     pub(crate) unsafe fn contains_block(
         &mut self,
         function: LLVMValueRef,
         block: LLVMBasicBlockRef,
     ) -> bool {
+        // SAFETY: function 与 block 由调用方保证存活，funclet_map 返回本函数缓存的
+        // 只读映射，仅做键查询且不将引用带出本调用。
         unsafe { self.funclet_map(function).contains_key(&block) }
     }
 
@@ -197,11 +240,14 @@ impl FuncletCache {
 
     /// 在指定指令前构建调用（可带实参）；funclet 内自动附带 `"funclet"` bundle。
     ///
+    /// 输入无效（如缺少 `RawBuilder` 或 operand bundle 构造失败）时返回 `None`。
+    ///
     /// # Safety
     ///
     /// `ctx_ref`、`callee_fn_ref`、`insert_before_inst` 与 `insert_bb` 必须属于同一
     /// 存活 `LLVMContext`，且 `insert_before_inst` 位于 `insert_bb` 内；`args` 中的值
     /// 需与调用处于同一上下文并在调用构建期间存活；`call_name` 需在调用期间有效。
+    /// `self` 的缓存须与函数当前 CFG 同步（CFG 变更后先 `invalidate`）。
     pub(crate) unsafe fn build_call(
         &mut self,
         ctx_ref: LLVMContextRef,
@@ -211,6 +257,9 @@ impl FuncletCache {
         insert_bb: LLVMBasicBlockRef,
         call_name: &CStr,
     ) -> Option<LLVMValueRef> {
+        // SAFETY: ctx_ref / callee_fn_ref / insert_before_inst / insert_bb 属同一存活
+        // 上下文，insert_bb 的父函数与 insert_before_inst 均在存活函数内；args 为同上下文
+        // 存活值，RawBuilder 在栈上借用 builder 并在调用后释放，funclet bundle 的 pad 值存活。
         unsafe {
             let parent_fn = LLVMGetBasicBlockParent(insert_bb);
             let pad_opt = if !parent_fn.is_null() {
@@ -262,11 +311,14 @@ impl FuncletCache {
 
 /// 在指定指令前构建无参调用；funclet 内自动附带 `"funclet"` operand bundle。
 ///
+/// 输入无效或构造失败时返回 `None`。
+///
 /// # Safety
 ///
 /// `ctx_ref`、`callee_fn_ref`、`insert_before_inst` 与 `insert_bb` 必须属于同一
 /// 存活 `LLVMContext`，且 `insert_before_inst` 位于 `insert_bb` 内；`call_name`
-/// 需在调用期间有效。
+/// 需在调用期间有效。`funclet_cache` 须与目标函数当前 CFG 同步且存活至调用返回，
+/// CFG 变更后须先 `invalidate`。
 pub(crate) unsafe fn build_funclet_call(
     ctx_ref: LLVMContextRef,
     callee_fn_ref: LLVMValueRef,
@@ -275,6 +327,9 @@ pub(crate) unsafe fn build_funclet_call(
     funclet_cache: &mut FuncletCache,
     call_name: &CStr,
 ) -> Option<LLVMValueRef> {
+    // SAFETY: ctx_ref / callee_fn_ref / insert_before_inst / insert_bb 属同一存活上下文
+    // 且 insert_before_inst 在 insert_bb 内；funclet_cache 存活并在 CFG 变更后已失效重建，
+    // 空实参切片与有效 call_name 满足 build_call 的前置条件。
     unsafe {
         funclet_cache.build_call(
             ctx_ref,

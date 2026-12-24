@@ -8,9 +8,10 @@
 
 // tests/common/toolchain.rs
 
-//! 测试工具链自动探测：[`LLVM_RUST_RULES`] 负责过滤与排序，
+//! 测试工具链自动探测：[`LLVM_RUST_RULES`] 为候选提供优先级分层，
 //! 运行时通过 `rustup` 枚举、`rustc -vV` 实测 LLVM 主版本、`rustc --print sysroot`
-//! 检查 `rust-src` 作为最终裁决。
+//! 优先选择带 `rust-src` 的候选；`-Z build-std` 场景由 [`test_toolchain_for_build_std`]
+//! 强制断言 `rust-src`。
 
 use llvm_pass::LLVM_VERSION_MAJOR;
 use std::collections::{HashMap, HashSet};
@@ -28,6 +29,7 @@ pub struct NightlyDate {
 }
 
 impl NightlyDate {
+    /// 构造 `YYYY-MM-DD` 形式的 Nightly 日期。
     pub const fn new(year: u16, month: u8, day: u8) -> Self {
         Self { year, month, day }
     }
@@ -54,6 +56,7 @@ pub struct RustVersion {
 }
 
 impl RustVersion {
+    /// 构造 Rust 发布版本号。
     pub const fn new(major: u32, minor: u32, patch: u32) -> Self {
         Self {
             major,
@@ -93,6 +96,7 @@ pub struct RangeSpec<T> {
 }
 
 impl<T: Ord> RangeSpec<T> {
+    /// 构造半开区间 `[start, end)`。
     pub const fn half_open(start: T, end: T) -> Self {
         Self {
             start,
@@ -100,10 +104,12 @@ impl<T: Ord> RangeSpec<T> {
         }
     }
 
+    /// 构造下界区间 `[start, +∞)`。
     pub const fn from(start: T) -> Self {
         Self { start, end: None }
     }
 
+    /// 判断值是否落在区间内。
     pub fn contains(&self, value: &T) -> bool {
         value >= &self.start && self.end.as_ref().is_none_or(|end| value < end)
     }
@@ -129,6 +135,7 @@ pub struct InstalledToolchain {
 }
 
 impl InstalledToolchain {
+    /// 解析一行 `rustup toolchain list` 输出（去掉 `(default)` 等状态标记）。
     pub fn parse_line(line: &str) -> Option<Self> {
         let raw = line.split_whitespace().next()?.trim();
         if raw.is_empty() {
@@ -186,7 +193,8 @@ use RustVersion as V;
 
 /// LLVM 21 ~ 23 的 Rust 工具链规则表。
 ///
-/// 区间是初筛用的经验值；最终以 `rustc -vV` 实测结果为准。
+/// 区间只影响候选的优先级分层，区间外候选仍可兜底命中；最终是否匹配
+/// 以 `rustc -vV` 实测的 LLVM 主版本为准。
 pub const LLVM_RUST_RULES: &[LlvmToolchainRule] = &[
     LlvmToolchainRule {
         llvm_major: 21,
@@ -295,16 +303,22 @@ pub fn select_toolchain_from(
     fallback
 }
 
-/// 返回与当前插件 LLVM 主版本匹配的 Rust 工具链，用于 `rs2ir` 的 IR 生成。
+/// 返回与当前插件 LLVM 主版本匹配的 Rust 工具链，用于测试 Cargo 构建与 `rs2ir` IR 生成。
 ///
 /// 优先使用 `OLLVM_TEST_TOOLCHAIN` 环境变量（会校验 LLVM 主版本）；否则通过
 /// `rustup toolchain list` 枚举并按规则表排序探测。返回值已去掉 host triple，
 /// 可直接写入 `[rust_toolchain] toolchain`。
+///
+/// # Panics
+/// 不支持的 LLVM 主版本、无法找到匹配工具链，或 `OLLVM_TEST_TOOLCHAIN` 主版本不匹配 / 无法执行时 panic。
 pub fn test_toolchain() -> &'static str {
     select().name.as_str()
 }
 
 /// 返回用于 `-Z build-std` 的工具链；缺少 `rust-src` 时给出明确安装提示。
+///
+/// # Panics
+/// 同 [`test_toolchain`]，且选中的工具链未检测到 `rust-src` 时 panic。
 pub fn test_toolchain_for_build_std() -> &'static str {
     let selection = select();
     assert!(

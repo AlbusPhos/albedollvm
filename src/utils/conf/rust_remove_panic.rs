@@ -20,14 +20,14 @@ use super::TAG;
 use super::target_func::{PassRule, TargetDecision, TargetFuncConfig};
 use crate::pwarn;
 
-/// C `exit` 退出码的有效范围（POSIX 只保留低 8 位）。
+/// C `exit` 退出码的有效范围；`finalize()` 将越界值告警并截断到该范围（POSIX 只保留低 8 位）。
 const MAX_EXIT_CODE: i32 = 255;
 
 /// Panic 替换模式
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PanicMode {
-    /// 调用 C 标准库 `void @exit(i32)`
+    /// 调用 C 标准库 `void @exit(i32)`（声明类型不兼容时改用专有 internal trap 定义）
     #[default]
     Exit,
     /// 调用 LLVM 内建函数 `void @llvm.trap()`（x86 下为 `ud2`，ARM64 下为 `brk`）
@@ -40,7 +40,7 @@ pub enum PanicMode {
 pub struct RustRemovePanicRuleConfig {
     /// 覆盖全局 `rust_remove_panic.mode`。
     pub mode: Option<PanicMode>,
-    /// 覆盖全局 `rust_remove_panic.exit_code`。
+    /// 覆盖全局 `rust_remove_panic.exit_code`；越界告警并截断到 `0..=255`。
     pub exit_code: Option<i32>,
 }
 
@@ -49,13 +49,16 @@ impl RustRemovePanicRuleConfig {
         if let Some(code) = self.exit_code
             && !(0..=MAX_EXIT_CODE).contains(&code)
         {
+            let clamped = code.clamp(0, MAX_EXIT_CODE);
             pwarn!(
                 TAG,
-                "[[target_func.rules]] #{} passes.rust_remove_panic.exit_code = {} 超出 0..={} 范围，POSIX 只保留低 8 位。",
+                "[[target_func.rules]] #{} passes.rust_remove_panic.exit_code = {} 超出 0..={} 范围，已截断为 {}。",
                 rule_index,
                 code,
-                MAX_EXIT_CODE
+                MAX_EXIT_CODE,
+                clamped
             );
+            self.exit_code = Some(clamped);
         }
     }
 }
@@ -70,11 +73,14 @@ pub struct PanicAction {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RustRemovePanicConfig {
+    /// 是否启用该 Pass（关闭时输出跳过日志并返回）。
     pub enabled: bool,
+    /// panic 终止模式（`exit` / `trap`）。
     pub mode: PanicMode,
+    /// `exit` 模式退出码；`finalize()` 将越界值告警并截断到 `0..=255`。
     pub exit_code: i32,
-    /// 把 panic 函数的间接引用（函数指针表、全局初始化器、GlobalAlias）
-    /// 重定向到内部终止桩（默认 false）。
+    /// 把 panic 外部声明的非直接调用指令引用与初始化器就是该符号的
+    /// 全局变量重定向到内部终止桩；聚合常量与 `GlobalAlias` 保持原样（默认 false）。
     pub redirect_indirect: bool,
 }
 
@@ -95,16 +101,19 @@ impl RustRemovePanicConfig {
             return;
         }
         if !(0..=MAX_EXIT_CODE).contains(&self.exit_code) {
+            let clamped = self.exit_code.clamp(0, MAX_EXIT_CODE);
             pwarn!(
                 TAG,
-                "[rust_remove_panic] exit_code = {} 超出 0..={} 范围，POSIX 只保留低 8 位。",
+                "[rust_remove_panic] exit_code = {} 超出 0..={} 范围，已截断为 {}。",
                 self.exit_code,
-                MAX_EXIT_CODE
+                MAX_EXIT_CODE,
+                clamped
             );
+            self.exit_code = clamped;
         }
     }
 
-    /// `exit_code` 的 i32 位模式（负值按补码传递，不做截断）。
+    /// `exit_code` 的 i32 位模式；经 `finalize()` 后始终非负且不超过 255。
     #[inline]
     #[must_use]
     pub const fn exit_code_bits(&self) -> u32 {
@@ -113,8 +122,8 @@ impl RustRemovePanicConfig {
 
     /// 按 `target_func` 规则决定单个 panic 符号的处理参数。
     ///
-    /// 排除规则命中时返回 `None`；规则中的 `rust_remove_panic` 专有配置可覆盖
-    /// `mode` / `exit_code`，未覆盖字段与未命中规则时继承全局配置。
+    /// `enabled = false` 或排除规则命中时返回 `None`；规则中的 `rust_remove_panic`
+    /// 专有配置可覆盖 `mode` / `exit_code`，未覆盖字段与未命中规则时继承全局配置。
     #[must_use]
     pub fn decide(&self, raw_name: &str, target_func: &TargetFuncConfig) -> Option<PanicAction> {
         if !self.enabled {
@@ -148,13 +157,20 @@ mod tests {
     use crate::utils::conf::target_func::TargetFuncRule;
 
     #[test]
-    fn test_rule_config_finalize_keeps_out_of_range_exit_code() {
+    fn test_finalize_clamps_out_of_range_exit_code() {
         let mut rule = RustRemovePanicRuleConfig {
             mode: Some(PanicMode::Trap),
             exit_code: Some(300),
         };
         rule.finalize(0);
-        assert_eq!(rule.exit_code, Some(300));
+        assert_eq!(rule.exit_code, Some(255));
+
+        let mut negative_rule = RustRemovePanicRuleConfig {
+            mode: None,
+            exit_code: Some(-1),
+        };
+        negative_rule.finalize(0);
+        assert_eq!(negative_rule.exit_code, Some(0));
 
         let mut ok = RustRemovePanicRuleConfig {
             mode: None,
@@ -163,6 +179,20 @@ mod tests {
         ok.finalize(0);
         assert_eq!(ok.exit_code, Some(101));
         assert_eq!(ok.mode, None);
+
+        let mut global_high = RustRemovePanicConfig {
+            exit_code: 300,
+            ..RustRemovePanicConfig::default()
+        };
+        global_high.finalize();
+        assert_eq!(global_high.exit_code, 255);
+
+        let mut global_low = RustRemovePanicConfig {
+            exit_code: -1,
+            ..RustRemovePanicConfig::default()
+        };
+        global_low.finalize();
+        assert_eq!(global_low.exit_code, 0);
     }
 
     #[test]
@@ -247,7 +277,7 @@ mod tests {
     }
 
     #[test]
-    fn test_exit_code_bits_preserves_negative_values() {
+    fn test_exit_code_bits_uses_twos_complement_for_direct_construction() {
         let cfg = RustRemovePanicConfig {
             exit_code: -1,
             ..RustRemovePanicConfig::default()

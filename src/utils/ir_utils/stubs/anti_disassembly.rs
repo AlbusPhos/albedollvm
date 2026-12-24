@@ -17,10 +17,10 @@ use std::fmt::Write as _;
 const ANTI_DISASSEMBLY_DEP: &str =
     r#"anti-disassembly = { version = "0.1.2", features = ["red-zone-safety"] }"#;
 
-/// 为每个注入点编译一个独立的随机模板函数，返回 IR 与对应函数符号名。
+/// 为 `specs` 中每个 `(count, garbage)` 规格生成随机模板函数，并在单个临时工程中批量编译为 IR。
 ///
-/// `specs` 中每项为 `(count, garbage)`；模板函数按 `specs` 顺序生成，
-/// 返回的符号名与 `specs` 下标一一对应。
+/// 返回 IR 文本与按 `specs` 下标一一对应的符号名；调用方 Pass 会按规格池化复用模板，
+/// 不是为每个注入点独立编译。
 pub(crate) fn anti_disassembly_markers_ir(
     arch: &str,
     specs: &[(u8, u8)],

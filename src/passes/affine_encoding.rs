@@ -8,11 +8,11 @@
 
 // src/passes/affine_encoding.rs
 
-//! 模 `2^n` 仿射编码运算替换：为选中的标量整数值分配随机奇数乘数与偏移
-//! `E_K(x) = a*x + b (mod 2^n)`，在编码域内完成加减、乘、取反、移位与
-//! `icmp eq/ne` 等封闭运算；不支持的操作在边界处解码。可编码的 PHI 统一密钥，
-//! 入边在前驱一侧重编码；其余 PHI 保持明文并由入边解码。配置见
-//! `[affine_encoding]`，规则键 `affine_encoding`。
+//! 模 `2^n` 仿射编码运算替换：为选中的标量整数或定长整数向量分配随机奇数乘数
+//! 与偏移 `E_K(x) = a*x + b (mod 2^n)`，在编码域内完成加减、乘、取反、常量 `shl`
+//! （`c < width`）、`trunc`、`select` 与 `icmp eq/ne` 等封闭运算；不支持的操作在边界处
+//! 解码。可编码的 PHI 统一密钥，入边在前驱一侧重编码；其余 PHI 保持明文并由入边解码。
+//! 配置见 `[affine_encoding]`，规则键 `affine_encoding`。
 
 use std::ffi::c_uint;
 
@@ -85,14 +85,17 @@ fn bind_replacement_key(
 }
 
 fn is_instruction(raw: LLVMValueRef) -> bool {
+    // SAFETY: raw 是当前函数/模块内取得的有效 ValueRef（调用方保证非空）；LLVMIsAInstruction 仅只读判定值类别。
     !unsafe { LLVMIsAInstruction(raw) }.is_null()
 }
 
 fn is_argument(raw: LLVMValueRef) -> bool {
+    // SAFETY: raw 是当前函数/模块内取得的有效 ValueRef（调用方保证非空）；LLVMIsAArgument 仅只读判定是否为函数参数。
     !unsafe { LLVMIsAArgument(raw) }.is_null()
 }
 
 fn is_constant(raw: LLVMValueRef) -> bool {
+    // SAFETY: raw 是当前函数/模块内取得的有效 ValueRef（调用方保证非空）；LLVMIsAConstant 仅只读判定是否为常量。
     !unsafe { LLVMIsAConstant(raw) }.is_null()
 }
 
@@ -108,7 +111,7 @@ fn type_int_shape<'ctx>(ty: LLVMTypeRef) -> Option<IntShape<'ctx>> {
     if ty.is_null() {
         return None;
     }
-    // SAFETY: ty 来自值的有效类型；只读查询 kind / 元素类型 / lane 数。
+    // SAFETY: ty 非空且是当前 LLVMContext 的类型对象（由值类型或递归元素类型取得）；仅只读查询 kind、元素类型与 lane 数。
     unsafe {
         match LLVMGetTypeKind(ty) {
             LLVMTypeKind::LLVMIntegerTypeKind => Some(IntShape {
@@ -137,6 +140,7 @@ fn type_int_shape<'ctx>(ty: LLVMTypeRef) -> Option<IntShape<'ctx>> {
 }
 
 fn int_shape<'ctx>(raw: LLVMValueRef) -> Option<IntShape<'ctx>> {
+    // SAFETY: raw 是当前函数内存活值的非空 ValueRef；LLVMTypeOf 只读返回其所属类型（同一 LLVMContext，调用期间有效）。
     type_int_shape(unsafe { LLVMTypeOf(raw) })
 }
 
@@ -147,20 +151,25 @@ fn is_eligible_width(width: u32) -> bool {
 /// 读取整数标量常量；宽于 64 位的常量从 IR 文本按有符号十进制解析为 `u128`，
 /// 避免 [`LLVMConstIntGetZExtValue`] 在活跃位超过 64 时断言。
 fn scalar_constant_value(raw: LLVMValueRef, width: u32) -> Option<u128> {
+    // SAFETY: raw 是当前 LLVMContext 内有效 ValueRef；LLVMIsAConstantInt 只读判定是否为整数常量。
     if unsafe { LLVMIsAConstantInt(raw) }.is_null() {
         return None;
     }
     if width <= 64 {
+        // SAFETY: 前项已确认 raw 为有效 ConstantInt 且调用点限定 width <= 64；LLVMConstIntGetZExtValue 读取其零扩展值不会触发活跃位断言。
         return Some((unsafe { LLVMConstIntGetZExtValue(raw) } as u128) & width_mask(width));
     }
     // LLVM 把 i128 常量打印为有符号十进制（如 `i128 -1`），i128 解析覆盖全部位型。
+    // SAFETY: raw 是当前 LLVMContext 中存活的整数常量；LLVMPrintValueToString 只读序列化并返回需 LLVMDisposeMessage 释放的 NUL 结尾堆字符串。
     let msg = unsafe { LLVMPrintValueToString(raw) };
     if msg.is_null() {
         return None;
     }
+    // SAFETY: msg 已判非空且为 LLVMPrintValueToString 返回的 NUL 结尾字符串，在 Dispose 前有效；CStr 仅只读借用并立即复制。
     let text = unsafe { std::ffi::CStr::from_ptr(msg) }
         .to_string_lossy()
         .into_owned();
+    // SAFETY: msg 来自 LLVMPrintValueToString 且已判非空，按 API 约定由 LLVMDisposeMessage 释放一次，之后不再访问。
     unsafe { LLVMDisposeMessage(msg) };
     let token = text.rsplit(' ').next()?;
     let value = token.parse::<i128>().ok()? as u128;
@@ -173,7 +182,7 @@ fn constant_int_value(raw: LLVMValueRef, width: u32) -> Option<u128> {
     if shape.lanes == 1 {
         return scalar_constant_value(raw, width);
     }
-    // SAFETY: raw 是向量常量；按常量种类枚举 lane，全部只读。
+    // SAFETY: raw 是当前 LLVMContext 内有效的定长向量值；仅按 LLVMIsA* 确认的常量种类读取 operand/element（非常量向量直接返回 None），全部只读。
     unsafe {
         let lanes = shape.lanes;
         let mut value: Option<u128> = None;
@@ -202,6 +211,7 @@ fn constant_int_value(raw: LLVMValueRef, width: u32) -> Option<u128> {
 }
 
 fn has_overflow_flags(raw: LLVMValueRef) -> bool {
+    // SAFETY: raw 是当前函数内存活指令，调用点已按 opcode 限定为 Add/Sub/Mul/Shl/Trunc 等可带溢出标志的运算；LLVMGetNUW/LLVMGetNSW 只读查询标志位。
     unsafe { LLVMGetNUW(raw) != 0 || LLVMGetNSW(raw) != 0 }
 }
 
@@ -256,8 +266,18 @@ fn reachable_blocks(func: FunctionValue<'_>) -> FxHashSet<usize> {
 /// 块内是否含带 operand bundle 的指令（bundle 语义对插入指令敏感）。
 fn block_has_operand_bundle(bb: BasicBlock<'_>) -> bool {
     bb.get_instructions().any(|inst| {
-        // SAFETY: inst 是块内存活指令，读取 bundle 数量只读。
-        (unsafe { LLVMGetNumOperandBundles(inst.as_value_ref()) }) != 0
+        let raw = inst.as_value_ref();
+        // SAFETY: raw 是当前块内迭代取得的存活指令 ValueRef；LLVMGetInstructionOpcode 只读返回其 opcode。
+        let opcode = unsafe { LLVMGetInstructionOpcode(raw) };
+        if !matches!(
+            opcode,
+            LLVMOpcode::LLVMCall | LLVMOpcode::LLVMInvoke | LLVMOpcode::LLVMCallBr
+        ) {
+            return false;
+        }
+        // SAFETY: 仅当 opcode 为 Call/Invoke/CallBr 时调用 LLVMGetNumOperandBundles，
+        // 满足其 unwrap<CallBase> 前提；查询只读且不修改 IR。
+        (unsafe { LLVMGetNumOperandBundles(raw) }) != 0
     })
 }
 
@@ -308,7 +328,9 @@ struct FunctionRewriter<'a, 'ctx> {
     builder: &'a Builder<'ctx>,
     func: FunctionValue<'ctx>,
     cfg: &'a AffineEncodingConfig,
-    /// 仅做边界解码的块：EH pad/token、musttail/受限终结符、operand bundle、不可达块。
+    /// 边界块：EH pad/token、musttail/受限终结符、operand bundle 与不可达块。
+    /// 这些块内不主动改写原指令、不建立 PHI 编码域；普通边界块中的值在消费点
+    /// 可紧跟定义处插入编码，opaque 块中的值永不进入编码域。
     boundary_blocks: FxHashSet<usize>,
     /// 其中的值永不进入编码域：EH pad/token 块（不得在其前后插入指令）与不可达块。
     opaque_source_blocks: FxHashSet<usize>,
@@ -357,13 +379,14 @@ impl<'a, 'ctx> FunctionRewriter<'a, 'ctx> {
     /// 按 `like` 的类型构建常量：标量直接构建，向量构建逐 lane 相同的 splat。
     fn const_int(&self, like: LLVMValueRef, value: u128, width: u32) -> IntValue<'ctx> {
         let Some(shape) = int_shape(like) else {
+            // SAFETY: like 由调用方保证是当前 LLVMContext 内的有效整数值，LLVMTypeOf 返回非空类型；IntType::new 仅构造类型句柄且生命周期覆盖调用。
             return self.scalar_const(unsafe { IntType::new(LLVMTypeOf(like)) }, value, width);
         };
         let lane = self.scalar_const(shape.elem_ty, value, width);
         if shape.lanes == 1 {
             return lane;
         }
-        // SAFETY: lane 是元素整型常量；LLVMConstVector 按 lane 数构造同型向量常量。
+        // SAFETY: lane 是当前 LLVMContext 中元素整型常量，lanes 向量长度恰为 shape.lanes；LLVMConstVector 按同元素类型构造向量常量，返回值由 Context 持有。
         let raw = unsafe {
             let mut lanes = vec![lane.as_value_ref(); shape.lanes as usize];
             LLVMConstVector(lanes.as_mut_ptr(), shape.lanes)
@@ -372,12 +395,12 @@ impl<'a, 'ctx> FunctionRewriter<'a, 'ctx> {
     }
 
     fn int_value(&self, raw: LLVMValueRef) -> IntValue<'ctx> {
-        // SAFETY: 调用方已确认 raw 是整数标量 SSA 值。
+        // SAFETY: raw 是当前 LLVMContext 内非空的整数标量或定长整数向量常量/SSA 值；IntValue::new 仅包装句柄，调用期间该值存活且类型匹配。
         unsafe { IntValue::new(raw) }
     }
 
     fn raw_inst(raw: LLVMValueRef) -> InstructionValue<'ctx> {
-        // SAFETY: 调用方保证 raw 是存活指令。
+        // SAFETY: raw 是当前函数内存活的非空指令句柄；InstructionValue::new 仅包装句柄，不延长底层指令生命周期，调用期间指令保持存活。
         unsafe { InstructionValue::new(raw) }
     }
 
@@ -393,38 +416,56 @@ impl<'a, 'ctx> FunctionRewriter<'a, 'ctx> {
         true
     }
 
-    /// 插入点是否安全：不在 EH pad / `catchswitch` 之前，也不插进 `musttail` 与 `ret` 之间。
+    /// 插入点是否安全：不在 EH pad / `catchswitch` 之前，也不插进 `musttail` 与 `ret`
+    /// 之间（含合法的可选 `bitcast` 前后）。
     fn anchor_is_insertable(anchor: LLVMValueRef) -> bool {
+        // SAFETY: anchor 是当前函数内存活的非空指令（调用方已排除空指针）；LLVMGetInstructionOpcode 只读返回 opcode。
         let opcode = unsafe { LLVMGetInstructionOpcode(anchor) };
         if is_non_insertable_eh_opcode(opcode) {
             return false;
         }
-        if opcode == LLVMOpcode::LLVMRet {
-            let prev = unsafe { LLVMGetPreviousInstruction(anchor) };
-            if !prev.is_null()
-                && unsafe { LLVMGetInstructionOpcode(prev) } == LLVMOpcode::LLVMCall
-                && unsafe { LLVMGetTailCallKind(prev) }
+        let is_musttail_call = |value: LLVMValueRef| {
+            !value.is_null()
+                // SAFETY: value 此前已判非空且来自当前指令链，是存活的相邻指令；LLVMGetInstructionOpcode 只读返回 opcode。
+                && unsafe { LLVMGetInstructionOpcode(value) } == LLVMOpcode::LLVMCall
+                // SAFETY: 前项已确认 value 是当前函数内存活的 Call 指令；LLVMGetTailCallKind 满足调用指令前提，只读查询尾调用种类。
+                && unsafe { LLVMGetTailCallKind(value) }
                     == LLVMTailCallKind::LLVMTailCallKindMustTail
-            {
-                return false;
+        };
+        // SAFETY: anchor 是当前函数内存活的指令；LLVMGetPreviousInstruction 只读返回同块前驱指令或空指针。
+        let prev = unsafe { LLVMGetPreviousInstruction(anchor) };
+        if is_musttail_call(prev) {
+            return false;
+        }
+        if opcode == LLVMOpcode::LLVMRet && !prev.is_null() {
+            // SAFETY: prev 已判非空且来自 anchor 同块指令链；LLVMGetInstructionOpcode 只读查询其 opcode。
+            if unsafe { LLVMGetInstructionOpcode(prev) } == LLVMOpcode::LLVMBitCast {
+                // SAFETY: prev 已确认是锚点前驱中的存活 BitCast 指令；LLVMGetPreviousInstruction 只读返回其同块前驱或空指针。
+                let prev2 = unsafe { LLVMGetPreviousInstruction(prev) };
+                if is_musttail_call(prev2) {
+                    return false;
+                }
             }
         }
         true
     }
 
-    /// 值所属块是否只做边界解码。
+    /// 值所属块是否为边界块（普通边界块中的值仍可能在消费点按定义后锚点编码）。
     fn in_boundary_block(&self, raw: LLVMValueRef) -> bool {
+        // SAFETY: raw 是当前函数内可定位父块的存活指令值；LLVMGetInstructionParent 只读返回所属基本块（空指针由调用方判空）。
         let bb = unsafe { LLVMGetInstructionParent(raw) };
         !bb.is_null() && self.boundary_blocks.contains(&(bb as usize))
     }
 
-    /// 值所属块是否禁止把其值带入编码域。
+    /// 值所属块是否为 opaque 源块（其中的值永不进入编码域）。
     fn in_opaque_block(&self, raw: LLVMValueRef) -> bool {
+        // SAFETY: raw 是当前函数内可定位父块的存活指令值；LLVMGetInstructionParent 只读返回所属基本块（空指针由调用方判空）。
         let bb = unsafe { LLVMGetInstructionParent(raw) };
         !bb.is_null() && self.opaque_source_blocks.contains(&(bb as usize))
     }
 
     fn first_after_phis(bb: LLVMBasicBlockRef) -> LLVMValueRef {
+        // SAFETY: bb 是当前函数内存活的基本块（调用方已判非空）；循环仅在 inst 非空时读取 opcode/next，并只读返回首条非 PHI 指令或终结符。
         unsafe {
             let mut inst = LLVMGetFirstInstruction(bb);
             while !inst.is_null() && LLVMGetInstructionOpcode(inst) == LLVMOpcode::LLVMPHI {
@@ -439,6 +480,7 @@ impl<'a, 'ctx> FunctionRewriter<'a, 'ctx> {
     }
 
     fn entry_anchor(&self) -> LLVMValueRef {
+        // SAFETY: self.func 是当前模块内存活且带函数体的函数；LLVMGetEntryBasicBlock 与指令遍历均只读，所有返回指针先判空再解引用。
         unsafe {
             let entry = LLVMGetEntryBasicBlock(self.func.as_value_ref());
             if entry.is_null() {
@@ -466,6 +508,7 @@ impl<'a, 'ctx> FunctionRewriter<'a, 'ctx> {
         if v.is_null() {
             return None;
         }
+        // SAFETY: v 已判非空且来自当前函数的指令或参数；仅按 is_instruction/is_argument 分支只读查询 opcode、父块、相邻指令或入口锚点，结果先判空。
         unsafe {
             if is_instruction(v) {
                 if LLVMGetInstructionOpcode(v) == LLVMOpcode::LLVMPHI {
@@ -746,9 +789,11 @@ impl<'a, 'ctx> FunctionRewriter<'a, 'ctx> {
     }
 
     fn decode_operands_boundary(&mut self, raw: LLVMValueRef) {
+        // SAFETY: raw 是当前函数内存活的非空指令；LLVMGetNumOperands 只读返回其操作数个数。
         let num_ops = unsafe { LLVMGetNumOperands(raw) };
         for idx in 0..num_ops {
             let idx = idx as c_uint;
+            // SAFETY: raw 是存活指令且 idx < num_ops；LLVMGetOperand 只读按有效索引取得操作数，返回句柄在调用期间有效。
             let op = unsafe { LLVMGetOperand(raw, idx) };
             if op.is_null() || !self.encoded.contains_key(&raw_key(op)) {
                 continue;
@@ -756,6 +801,7 @@ impl<'a, 'ctx> FunctionRewriter<'a, 'ctx> {
             if let Some(plain) = self.ensure_plain_raw(op, raw)
                 && plain != op
             {
+                // SAFETY: raw 是当前函数内存活指令且 idx < num_ops，plain 为同 LLVMContext 同类型的有效值（由解码同型编码值得到）；LLVMSetOperand 维护旧/新 Use 链。
                 unsafe { LLVMSetOperand(raw, idx, plain) };
                 self.modified = true;
             }
@@ -793,9 +839,9 @@ impl<'a, 'ctx> FunctionRewriter<'a, 'ctx> {
         // 禁止覆盖旧编码值的密钥映射（否则其后续使用者会按错误密钥解码）。
         if encoded_key_conflicts(&self.encoded, raw_key(new_raw), key) {
             self.modified = true;
-            // SAFETY: builder 当前位于 raw 之前；freeze 对已定义整数值是恒等精化，
-            // 生成同一值的新 SSA 指令，可安全绑定到新的仿射密钥。
             let dup =
+                // SAFETY: builder 属于当前 LLVMContext 且插入点已定位到 raw 之前；new_raw 为同 LLVMContext 同类型有效值；
+                // LLVMBuildFreeze 在当前位置生成新 SSA 指令，c"ae.copy" 是静态 NUL 结尾名称。
                 unsafe { LLVMBuildFreeze(self.builder.as_mut_ptr(), new_raw, c"ae.copy".as_ptr()) };
             if dup.is_null() {
                 return false;
@@ -822,7 +868,7 @@ impl<'a, 'ctx> FunctionRewriter<'a, 'ctx> {
         self.decode_cache.remove(&old_key);
         self.encode_cache.retain(|(value, _), _| *value != old_key);
         self.rekey_cache.retain(|(value, _), _| *value != old_key);
-        // SAFETY: raw 是当前函数内存活指令，new_raw 为同类型的新值。
+        // SAFETY: raw 是当前函数内存活指令，new_raw 为同 LLVMContext 同类型且已插入定义的新值；LLVMReplaceAllUsesWith 只重写 Use 链，随后才删除旧指令。
         unsafe { LLVMReplaceAllUsesWith(raw, new_raw) };
         old_inst.erase_from_basic_block();
         bind_replacement_key(&mut self.encoded, old_key, raw_key(new_raw), key);
@@ -833,7 +879,9 @@ impl<'a, 'ctx> FunctionRewriter<'a, 'ctx> {
     }
 
     fn rewrite_add_sub(&mut self, raw: LLVMValueRef, width: u32, is_sub: bool) -> bool {
+        // SAFETY: raw 是当前函数内存活的 Add/Sub 指令，索引 0 为有效操作数；LLVMGetOperand 只读取出该操作数。
         let op0 = unsafe { LLVMGetOperand(raw, 0) };
+        // SAFETY: raw 是当前函数内存活的 Add/Sub 指令，索引 1 为有效操作数；LLVMGetOperand 只读取出该操作数。
         let op1 = unsafe { LLVMGetOperand(raw, 1) };
         let Some(s0) = int_shape(op0) else {
             return false;
@@ -935,7 +983,9 @@ impl<'a, 'ctx> FunctionRewriter<'a, 'ctx> {
     }
 
     fn rewrite_mul(&mut self, raw: LLVMValueRef, width: u32) -> bool {
+        // SAFETY: raw 是当前函数内存活的 Mul 指令，索引 0 为有效操作数；LLVMGetOperand 只读取出该操作数。
         let op0 = unsafe { LLVMGetOperand(raw, 0) };
+        // SAFETY: raw 是当前函数内存活的 Mul 指令，索引 1 为有效操作数；LLVMGetOperand 只读取出该操作数。
         let op1 = unsafe { LLVMGetOperand(raw, 1) };
         let Some(s0) = int_shape(op0) else {
             return false;
@@ -1028,6 +1078,7 @@ impl<'a, 'ctx> FunctionRewriter<'a, 'ctx> {
     }
 
     fn rewrite_select(&mut self, raw: LLVMValueRef, width: u32) -> bool {
+        // SAFETY: raw 是当前函数内存活的 Select 指令，索引 0 为条件操作数；LLVMGetOperand 只读取出条件值。
         let cond = unsafe { LLVMGetOperand(raw, 0) };
         let Some(cond_shape) = int_shape(cond) else {
             return false;
@@ -1040,7 +1091,9 @@ impl<'a, 'ctx> FunctionRewriter<'a, 'ctx> {
             return false;
         }
 
+        // SAFETY: raw 是当前函数内存活的 Select 指令，索引 1 为真值操作数；LLVMGetOperand 只读取出该值。
         let op_true = unsafe { LLVMGetOperand(raw, 1) };
+        // SAFETY: raw 是当前函数内存活的 Select 指令，索引 2 为假值操作数；LLVMGetOperand 只读取出该值。
         let op_false = unsafe { LLVMGetOperand(raw, 2) };
         let Some(s_true) = int_shape(op_true) else {
             return false;
@@ -1067,6 +1120,8 @@ impl<'a, 'ctx> FunctionRewriter<'a, 'ctx> {
         let Some(enc_false) = self.value_in_key(op_false, width, out_key, raw) else {
             return false;
         };
+        // SAFETY: raw 是当前函数内存活的 Select 指令；enc_true/enc_false 与原操作数同 LLVMContext 同类型（已验证宽度与 lane 一致），
+        // LLVMSetOperand 分别更新索引 1/2 的 Use 链且保持结果类型不变。
         unsafe {
             LLVMSetOperand(raw, 1, enc_true);
             LLVMSetOperand(raw, 2, enc_false);
@@ -1079,6 +1134,7 @@ impl<'a, 'ctx> FunctionRewriter<'a, 'ctx> {
     }
 
     fn rewrite_trunc(&mut self, raw: LLVMValueRef, result_width: u32) -> bool {
+        // SAFETY: raw 是当前函数内存活的 Trunc 指令，索引 0 为源操作数；LLVMGetOperand 只读取出该值。
         let src = unsafe { LLVMGetOperand(raw, 0) };
         let Some(src_shape) = int_shape(src) else {
             return false;
@@ -1107,10 +1163,12 @@ impl<'a, 'ctx> FunctionRewriter<'a, 'ctx> {
             let Some(enc_src) = self.encode_plain_raw(src, key, src_width, raw) else {
                 return false;
             };
+            // SAFETY: raw 是当前函数内存活的 Trunc 指令；enc_src 与原操作数 0（src）同 LLVMContext 同类型，LLVMSetOperand 更新对应 Use 链。
             unsafe { LLVMSetOperand(raw, 0, enc_src) };
             key
         };
         if clear_flags {
+            // SAFETY: raw 是当前函数内存活的 Trunc 指令且调用点已确认存在溢出标志；LLVMSetNSW/LLVMSetNUW 仅清零标志位，不改变操作数或 Use 链。
             unsafe {
                 LLVMSetNSW(raw, 0);
                 LLVMSetNUW(raw, 0);
@@ -1133,7 +1191,9 @@ impl<'a, 'ctx> FunctionRewriter<'a, 'ctx> {
     }
 
     fn process_icmp(&mut self, raw: LLVMValueRef) {
+        // SAFETY: raw 是当前函数内存活的 ICmp 指令；LLVMGetICmpSameSign 只读查询 samesign 标志。
         let same_sign = unsafe { LLVMGetICmpSameSign(raw) } != 0;
+        // SAFETY: raw 是当前函数内存活的 ICmp 指令；LLVMGetICmpPredicate 只读返回比较谓词。
         let pred = unsafe { LLVMGetICmpPredicate(raw) };
         let is_eq_ne = matches!(
             pred,
@@ -1150,7 +1210,9 @@ impl<'a, 'ctx> FunctionRewriter<'a, 'ctx> {
             self.decode_operands_boundary(raw);
             return;
         }
+        // SAFETY: raw 是当前函数内存活的 ICmp 指令，索引 0 为有效操作数；LLVMGetOperand 只读取出该值。
         let op0 = unsafe { LLVMGetOperand(raw, 0) };
+        // SAFETY: raw 是当前函数内存活的 ICmp 指令，索引 1 为有效操作数；LLVMGetOperand 只读取出该值。
         let op1 = unsafe { LLVMGetOperand(raw, 1) };
         let Some(shape0) = int_shape(op0) else {
             self.decode_operands_boundary(raw);
@@ -1185,6 +1247,8 @@ impl<'a, 'ctx> FunctionRewriter<'a, 'ctx> {
             self.decode_operands_boundary(raw);
             return;
         };
+        // SAFETY: raw 是当前函数内存活的 ICmp 指令；enc0/enc1 与原操作数同 LLVMContext 同类型（已验证形状一致），
+        // LLVMSetOperand 更新两条 Use 链；仅在启用 refinement 时对 ICmp 清除 samesign 标志。
         unsafe {
             LLVMSetOperand(raw, 0, enc0);
             LLVMSetOperand(raw, 1, enc1);
@@ -1197,6 +1261,7 @@ impl<'a, 'ctx> FunctionRewriter<'a, 'ctx> {
     }
 
     fn process_instruction(&mut self, raw: LLVMValueRef) {
+        // SAFETY: raw 是当前函数内存活的非空指令；LLVMGetInstructionOpcode 只读返回 opcode。
         let opcode = unsafe { LLVMGetInstructionOpcode(raw) };
         if opcode == LLVMOpcode::LLVMPHI {
             return;
@@ -1239,12 +1304,14 @@ impl<'a, 'ctx> FunctionRewriter<'a, 'ctx> {
                     LLVMOpcode::LLVMSub => self.rewrite_add_sub(raw, width, true),
                     LLVMOpcode::LLVMMul => self.rewrite_mul(raw, width),
                     LLVMOpcode::LLVMShl => {
+                        // SAFETY: raw 是当前函数内存活的 Shl 指令，索引 1 为移位量操作数；LLVMGetOperand 只读取出该值。
                         let op1 = unsafe { LLVMGetOperand(raw, 1) };
                         let shift = constant_int_value(op1, width);
                         match shift {
                             Some(shift) if shift < u128::from(width) => {
                                 let shift = shift as u32;
                                 let coeff = (1u128 << shift) & width_mask(width);
+                                // SAFETY: raw 是当前函数内存活的 Shl 指令，索引 0 为被移位值操作数；LLVMGetOperand 只读取出该值。
                                 let op0 = unsafe { LLVMGetOperand(raw, 0) };
                                 let Some(shape0) = int_shape(op0) else {
                                     return self.decode_operands_boundary(raw);
@@ -1264,7 +1331,9 @@ impl<'a, 'ctx> FunctionRewriter<'a, 'ctx> {
                     LLVMOpcode::LLVMTrunc => self.rewrite_trunc(raw, width),
                     LLVMOpcode::LLVMSelect => self.rewrite_select(raw, width),
                     LLVMOpcode::LLVMXor => {
+                        // SAFETY: raw 是当前函数内存活的 Xor 指令，索引 0 为有效操作数；LLVMGetOperand 只读取出该值。
                         let op0 = unsafe { LLVMGetOperand(raw, 0) };
+                        // SAFETY: raw 是当前函数内存活的 Xor 指令，索引 1 为有效操作数；LLVMGetOperand 只读取出该值。
                         let op1 = unsafe { LLVMGetOperand(raw, 1) };
                         let all_ones = width_mask(width);
                         if constant_int_value(op0, width) == Some(all_ones) {
@@ -1288,6 +1357,7 @@ impl<'a, 'ctx> FunctionRewriter<'a, 'ctx> {
     /// 判断 PHI 是否可安全进入编码域：块非边界、形状可编码，且每条入边都能在
     /// 前驱终结符前完成重编码（常量必须可折叠、值不能来自不透明块或终结符结果）。
     fn plan_phi(&mut self, phi: LLVMValueRef) -> Option<(AffineKey, u32)> {
+        // SAFETY: phi 是当前函数内存活的 PHI 指令；LLVMGetInstructionParent 只读返回所属基本块（空指针留待调用方判空）。
         let parent = unsafe { LLVMGetInstructionParent(phi) };
         if parent.is_null() || self.boundary_blocks.contains(&(parent as usize)) {
             return None;
@@ -1296,18 +1366,23 @@ impl<'a, 'ctx> FunctionRewriter<'a, 'ctx> {
         if !is_eligible_width(shape.elem_width) {
             return None;
         }
+        // SAFETY: phi 是当前函数内存活的 PHI 指令；LLVMCountIncoming 只读返回入边数量。
         let count = unsafe { LLVMCountIncoming(phi) };
         if count == 0 {
             return None;
         }
         for idx in 0..count {
+            // SAFETY: phi 是存活 PHI 且 idx < count；LLVMGetIncomingValue 只读取得对应入边值。
             let value = unsafe { LLVMGetIncomingValue(phi, idx) };
+            // SAFETY: phi 是存活 PHI 且 idx < count；LLVMGetIncomingBlock 只读取得对应前驱基本块。
             let pred = unsafe { LLVMGetIncomingBlock(phi, idx) };
             if value.is_null() || pred.is_null() {
                 return None;
             }
+            // SAFETY: pred 已判非空且是当前函数内存活的基本块；LLVMGetBasicBlockTerminator 只读返回其终结指令或空指针。
             let term = unsafe { LLVMGetBasicBlockTerminator(pred) };
             if term.is_null()
+                // SAFETY: term 已判非空且来自 pred 的终结指令；LLVMGetInstructionOpcode 只读返回 opcode。
                 || unsafe { LLVMGetInstructionOpcode(term) } == LLVMOpcode::LLVMCatchSwitch
             {
                 return None;
@@ -1321,6 +1396,7 @@ impl<'a, 'ctx> FunctionRewriter<'a, 'ctx> {
                 return None;
             }
             // invoke/callbr 结果只能在终结符之后使用，无法在边上编码。
+            // SAFETY: value 已判非空且 is_instruction 为真，是当前函数内存活指令；LLVMGetNextInstruction 只读返回同块后继或空指针。
             if is_instruction(value) && unsafe { LLVMGetNextInstruction(value) }.is_null() {
                 return None;
             }
@@ -1332,22 +1408,27 @@ impl<'a, 'ctx> FunctionRewriter<'a, 'ctx> {
 
     /// 把已登记为编码值的 PHI 的全部入边统一到自身密钥。
     fn fix_phi_incoming_encoded(&mut self, phi: LLVMValueRef, key: AffineKey, width: u32) {
+        // SAFETY: phi 是当前函数内存活的 PHI 指令；LLVMCountIncoming 只读返回入边数量。
         let count = unsafe { LLVMCountIncoming(phi) };
         for idx in 0..count {
+            // SAFETY: phi 是存活 PHI 且 idx < count；LLVMGetIncomingValue 只读取得对应入边值。
             let value = unsafe { LLVMGetIncomingValue(phi, idx) };
             if value.is_null() {
                 continue;
             }
+            // SAFETY: phi 是存活 PHI 且 idx < count；LLVMGetIncomingBlock 只读取得对应前驱基本块。
             let pred = unsafe { LLVMGetIncomingBlock(phi, idx) };
             let fallback = if pred.is_null() {
                 std::ptr::null_mut()
             } else {
+                // SAFETY: 进入此分支时 pred 已判非空且来自 phi 入边；LLVMGetBasicBlockTerminator 只读返回其终结指令或空指针。
                 unsafe { LLVMGetBasicBlockTerminator(pred) }
             };
             let Some(enc) = self.value_in_key(value, width, key, fallback) else {
                 continue;
             };
             if enc != value {
+                // SAFETY: phi 是当前函数内存活的 PHI 且 idx < count，enc 与原入边值同 LLVMContext 同类型；LLVMSetOperand 仅更新对应入边值 Use 链。
                 unsafe { LLVMSetOperand(phi, idx, enc) };
                 self.modified = true;
             }
@@ -1356,6 +1437,8 @@ impl<'a, 'ctx> FunctionRewriter<'a, 'ctx> {
 
     fn fix_phi_incoming(&mut self, phis: &[LLVMValueRef]) {
         for &phi in phis {
+            // SAFETY: phi 是当前函数内存活的 PHI 指令；入边数读取及 idx < count 范围内的值与块查询均为只读，pred 判空后才查询其终结符；
+            // plain 与原入边同 LLVMContext 同类型，LLVMSetOperand 仅更新对应入边值 Use 链。
             unsafe {
                 let count = LLVMCountIncoming(phi);
                 for idx in 0..count {
@@ -1390,7 +1473,8 @@ fn rewrite_function<'ctx>(
     let reachable = reachable_blocks(func);
     let blocks = compute_rpo(func);
     // 边界块：EH pad/token、musttail/受限终结符、operand bundle 与不可达块。
-    // 这些块内不建立新的编码域，只把已编码操作数解码回明文。
+    // 这些块内原指令不主动改写、不建立 PHI 编码域；opaque 源块中的值永不编码，
+    // 普通边界块中的非 opaque 值可按定义后锚点被消费块带入编码域。
     let mut boundary_blocks: FxHashSet<usize> = FxHashSet::default();
     let mut opaque_source_blocks: FxHashSet<usize> = FxHashSet::default();
     for bb in func.get_basic_blocks() {
@@ -1411,6 +1495,7 @@ fn rewrite_function<'ctx>(
         if !boundary_blocks.contains(&(bb.as_mut_ptr() as usize)) {
             for inst in bb.get_instructions() {
                 let raw = inst.as_value_ref();
+                // SAFETY: raw 来自当前函数基本块内迭代的存活指令；LLVMGetInstructionOpcode 只读返回其 opcode。
                 if unsafe { LLVMGetInstructionOpcode(raw) } != LLVMOpcode::LLVMPHI {
                     original_insts.push(raw);
                 }
@@ -1422,6 +1507,7 @@ fn rewrite_function<'ctx>(
     for bb in func.get_basic_blocks() {
         for inst in bb.get_instructions() {
             let raw = inst.as_value_ref();
+            // SAFETY: raw 来自当前函数全部基本块内迭代的存活指令；LLVMGetInstructionOpcode 只读返回其 opcode。
             if unsafe { LLVMGetInstructionOpcode(raw) } == LLVMOpcode::LLVMPHI {
                 phi_insts.push(raw);
             }
@@ -1434,7 +1520,8 @@ fn rewrite_function<'ctx>(
     let mut rewriter =
         FunctionRewriter::new(builder, func, cfg, boundary_blocks, opaque_source_blocks);
     // 先为可编码 PHI 预分配密钥并登记，普通指令随后按“PHI 已编码”处理；
-    // 入边统一放在全部普通改写之后，此时各指令的最终密钥已确定。
+    // 入边统一放在全部普通改写之后，此时各指令的最终密钥已确定；收尾时若入边值无法
+    // 转换会保留原值并继续（调用方按前置条件保证可转换）。
     let mut encoded_phis: Vec<(LLVMValueRef, AffineKey, u32)> = Vec::new();
     let mut plain_phis: Vec<LLVMValueRef> = Vec::new();
     for &phi in &phi_insts {
@@ -1456,6 +1543,7 @@ fn rewrite_function<'ctx>(
         }
         for inst in bb.get_instructions() {
             let raw = inst.as_value_ref();
+            // SAFETY: raw 来自当前函数边界块内迭代的存活指令；LLVMGetInstructionOpcode 只读返回其 opcode。
             if unsafe { LLVMGetInstructionOpcode(raw) } != LLVMOpcode::LLVMPHI {
                 rewriter.decode_operands_boundary(raw);
             }

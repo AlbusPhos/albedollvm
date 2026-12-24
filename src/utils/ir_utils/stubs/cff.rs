@@ -8,11 +8,11 @@
 
 // src/utils/ir_utils/stubs/cff.rs
 
-//! 控制流平坦化 PRNG helper 桩：在宿主模块外推进 `lib-unknown-rand` 生成器状态。
+//! 控制流平坦化 PRNG helper 桩：通过传入的栈状态槽推进 `lib-unknown-rand` 生成器状态。
 //!
-//! 每个编码器族生成 `init`/`peek`/`consume` 三个 C ABI helper，目标函数入口在栈上
-//! 分配 256B/align16 的不透明状态槽，后续通过指针调用 helper；状态随调用生命周期
-//! 存在，避免全局共享状态在递归/并发/异步场景下破坏编码与解码配对。
+//! 每个生成器族生成 `init`/`peek`/`consume` 三个 C ABI helper；helper IR 由临时工程编译后
+//! 内部化链接进宿主模块，目标函数入口在栈上分配状态槽，后续通过指针调用 helper；状态随调用
+//! 生命周期存在，避免全局共享状态在递归/并发/异步场景下破坏编码与解码配对。
 
 use std::sync::LazyLock;
 

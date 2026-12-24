@@ -9,7 +9,8 @@
 // src/passes/basic_block_split.rs
 
 //! 基本块切分混淆：将长基本块随机切分为多个子块并留下无条件 `br`；
-//! 不透明谓词守卫与假边构造由 `control_flow_entanglement` 负责。
+//! 不透明谓词守卫与假边构造由 `control_flow_entanglement` 负责；配置见
+//! `[basic_block_split]` 与 `docs/passes/basic_block_split.md`。
 
 use lib_unknown::rand::core::{random, random_range};
 use llvm_pass::inkwell::basic_block::BasicBlock;
@@ -128,12 +129,11 @@ fn should_skip_function<'ctx>(tag: &str, func: FunctionValue<'ctx>, func_name: &
     false
 }
 
-/// 入口块必须原地保留的指令：静态 alloca 与入口专用 intrinsic
+/// 入口块必须原地保留的指令：`alloca`（含动态大小）与入口专用 intrinsic
 /// （`llvm.localescape` / `llvm.stackprotector` / `llvm.coro.*`）。
 ///
-/// 这些指令被切分移入子块后 verifier 会拒绝（localescape 的静态 alloca 必须在
-/// 入口块、coro.id 必须位于协程入口序列），因此入口块合法切点严格位于最后一条
-/// 此类指令之后。
+/// 钉住全部入口 alloca 保持栈分配位置稳定；`localescape` 的静态 alloca 与
+/// `coro.id` 等还必须留在入口块/入口序列，否则 verifier 会拒绝。
 fn is_entry_pinned(inst: InstructionValue<'_>) -> bool {
     let raw = inst.as_value_ref();
     // SAFETY: inst 是存活指令；被调名称字节仅在调用期间借用。
