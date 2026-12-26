@@ -39,7 +39,8 @@ static PLUGIN_DYLIB_PATH: LazyLock<PathBuf> = LazyLock::new(|| {
     let root = manifest_dir();
     let target_dir = root.join(format!("target/test-plugin-llvm{LLVM_VERSION_MAJOR}"));
 
-    // Windows 无未解析符号机制，插件必须用 llvm*-link 静态链接 LLVM；
+    // 原生 Windows 的加载型测试会在 assert_loading_supported 提前失败，不会执行到此；
+    // Windows 分支仅与 CI 的 llvm*-link 编译覆盖保持一致，不代表插件可在原生 Windows 加载。
     // 其余平台保持 no-llvm-linking，由宿主 opt / rustc 提供 LLVM 符号。
     let llvm_feature = if cfg!(windows) {
         format!("llvm{LLVM_VERSION_MAJOR}-link")
@@ -228,14 +229,16 @@ pub fn get_plugin_dylib() -> &'static Path {
 
 /// 加载型测试的平台门控。
 ///
-/// Windows 无未解析符号机制，插件必须静态链接 LLVM；静态副本与宿主 rustc / opt 的
-/// LLVM 构成双实例，加载后会堆损坏。原生 Windows 只支持 `cargo test --lib`，
+/// 原生 Windows 无法加载插件：不链接 LLVM 时 Windows 无未解析符号解析机制，
+/// LLVM 符号无法解析；静态链接 LLVM 时插件内的副本与宿主 rustc / opt 的 LLVM
+/// 构成双实例，加载后会堆损坏。原生 Windows 只支持 `cargo test --lib`，
 /// 加载型测试须在 Linux / macOS（交叉或 Wine）或 WSL2（设置 `OLLVM_TEST_WSL2`，
 /// 通常为 `1`）中运行。
 fn assert_loading_supported() {
     if cfg!(windows) && !cfg!(albedollvm_wsl2) {
         panic!(
-            "原生 Windows 不支持加载 LLVM 插件的测试（静态链接的 LLVM 与宿主 rustc/opt 双实例会堆损坏）；\
+            "原生 Windows 不支持加载 LLVM 插件的测试（不链接 LLVM 时符号无法解析；\
+             静态链接 LLVM 时与宿主 rustc/opt 双实例会堆损坏）；\
              请运行 `cargo test --lib`，或在 WSL2 中设置 OLLVM_TEST_WSL2（通常为 1）后运行，\
              或改用 Linux / macOS 的交叉编译测试。"
         );

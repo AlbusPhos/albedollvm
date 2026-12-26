@@ -2,7 +2,7 @@
 
 本文说明如何从 Unix 系宿主（Linux、macOS）或 WSL2 内的 Linux 环境交叉编译 Albedollvm 处理过的 Windows 程序，以及当前已验证的范围和已知限制。
 
-> 关键前提：**插件在构建插件的宿主上加载**。本文的宿主是 Linux、macOS 或 WSL2 中的 Linux；目标产物是 Windows 可执行文件。原生 Windows 宿主不是受支持的插件加载环境。
+> 关键前提：**插件在构建插件的宿主上加载**。本文的宿主是 Linux、macOS 或 WSL2 中的 Linux；目标产物是 Windows 可执行文件。原生 Windows 宿主无法加载插件（见“已知限制 1”）。
 
 ## 支持范围
 
@@ -12,7 +12,7 @@
 | macOS → Windows GNU | 支持 |
 | WSL2 内 Linux → Windows GNU | 支持 |
 | 目标三元组 | `x86_64-pc-windows-gnu` |
-| 原生 Windows 宿主加载插件 | 不支持 |
+| 原生 Windows 宿主加载插件 | 不支持（无法加载，见“已知限制 1”） |
 | `x86_64-pc-windows-msvc` | 未支持、未验证 |
 | Windows ARM64 目标 | 未支持、未验证 |
 | MSYS2 / Cygwin / Git Bash 作为宿主 | 不支持；其中的 `rustc.exe` 仍是 Windows 原生程序 |
@@ -65,7 +65,7 @@ cargo +nightly-2026-12-05 build --release \
 - Linux：`target/release/libalbedollvm.so`
 - macOS：`target/release/libalbedollvm.dylib`
 
-> Windows 原生构建使用 `llvm*-link` 特性把 LLVM 静态链接进插件。该模式仅用于 Windows 原生构建检查，不能作为 `rustc -Z llvm-plugins` 的可靠加载方案（见“已知限制”）。在 WSL2 中请使用 `llvmNN`，不要使用 `llvmNN-link`。
+> `llvm*-link` 是链接模式（静态链接 LLVM），保留给独立进程混淆 / 下游项目使用，不能用于加载进宿主 `rustc` / `clang` / `opt` 的插件，也不是原生 Windows 插件加载方案。在 WSL2（Linux 宿主）中加载插件请使用 `llvmNN`，不要使用 `llvmNN-link`；原生 Windows 宿主无法加载插件的原因见“已知限制 1”。
 
 非默认 LLVM 安装路径按 [构建与 LLVM 版本](building.md) 设置 `LLVM_CONFIG_PATH` 与 `LLVM_SYS_<suffix>_PREFIX`。
 
@@ -178,25 +178,23 @@ Wine 只用于快速反馈；最终验证应在真实 Windows 上进行。
 
 ## 已知限制
 
-1. **原生 Windows 宿主不能可靠加载插件。** Windows 插件必须静态链接 LLVM，而宿主 `rustc` / `opt` 自带另一份 LLVM，两份实例会造成对象所有权与堆问题。请在 Linux、macOS 或 WSL2 的 Linux 宿主中加载插件。
-2. **仅覆盖 Windows GNU 目标。** `x86_64-pc-windows-msvc` 与 Windows ARM64 未支持、未验证。
+1. **原生 Windows 宿主无法加载插件。** 不链接 LLVM（`llvmNN`）时，Windows 没有未解析符号解析机制，插件引用的 LLVM 符号无法解析；静态链接 LLVM（`llvmNN-link`）时，插件内的 LLVM 副本又与宿主 `rustc` / `clang` / `opt` 自带的 LLVM 构成双实例，导致对象所有权与堆损坏。两条路径均不可行，请在 Linux、macOS 或 WSL2 的 Linux 宿主中加载插件；`llvm*-link` 仅保留给独立进程混淆 / 下游项目使用。
+2. **仅覆盖 Windows GNU 目标。** `x86_64-pc-windows-msvc` 与 Windows ARM64 未验证。
 3. **WSL 是 Linux 宿主。** 在 WSL2 中使用 `llvmNN` 宿主模式，不要使用 `llvmNN-link`；`target_dir` 必须是 POSIX 路径。WSL1、MSYS2、Git Bash 不在支持范围内。
 4. **LLVM 主版本三方一致。** 插件特性、加载插件的宿主 `rustc` / `opt`、`[rust_toolchain].toolchain` 必须匹配；否则可能加载失败或跳过注入。
 5. **`rs2ir` 目标必须一致。** 未设置 `[rust_toolchain].target` 时，交叉编译中的 Pass 会检测到 target triple / DataLayout 不一致并跳过。
 6. **Windows 目标的功能限制：**
    - `resolve_declare.stub_mem_builtins` 在 Windows 目标上不启用；
-   - 严格零导入流程目前仅针对 Linux ELF，Windows PE 的导入收敛不等同于严格零导入；
+   - 严格零导入流程目前仅针对 Linux ELF，Windows PE 的导入收敛不等同于严格零导入（暂未验证）；
    - `anti_disassembly` 只支持 x86 / x86_64 / AArch64，Windows GNU x86_64 属于当前验证范围。
 7. **CRT 与 MinGW 运行库是两件事。** `+crt-static` 不能自动消除 C++ 依赖带来的 `libstdc++-6.dll` 等动态依赖。
 8. **Wine 不等同于 Windows。** 系统 API、加载器、运行库和 ABI 边界行为可能有差异，发布前请在真实 Windows 上运行。
-9. **nightly-only。** `-Z llvm-plugins` 需要 nightly 工具链。
-10. **不保证可复现构建。** 各 Pass 在编译期使用随机源进行多态随机化，相同输入可能生成不同产物。
 
 ## 故障排查
 
 | 症状 | 排查方向 |
 |---|---|
-| 找不到 `llvm-config` 或链接 LLVM 失败 | 检查 `LLVM_CONFIG_PATH`、`LLVM_SYS_*_PREFIX` 与启用的 `llvmNN` 特性是否对应 |
+| 找不到 `llvm-config` 或 LLVM 查找失败 | 检查 `LLVM_CONFIG_PATH`、`LLVM_SYS_*_PREFIX` 与启用的 `llvmNN` 特性是否对应 |
 | `cannot find -lgcc` / C++ 链接错误 | 安装 `g++-mingw-w64-x86-64`，设置 `CXX_x86_64_pc_windows_gnu` 与 target linker |
 | 运行时报缺少 `libstdc++-6.dll` 等 | 从 MinGW 安装复制运行库到 exe 同目录 |
 | 日志提示 target triple 不一致 / 跳过 | 检查 `[rust_toolchain].target` 与 `--target` 是否一致 |

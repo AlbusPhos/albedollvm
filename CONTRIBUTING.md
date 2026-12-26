@@ -19,10 +19,10 @@ LLVM 主版本通过互斥 Cargo 特性选择（必须且只能启用一个）�
 | `llvm23` | 23 | `LLVM_SYS_231_PREFIX` | `nightly-2026-12-05` |
 
 - 插件、宿主 `rustc` 与 `opt-<major>` 的 LLVM 主版本必须一致，当前绑定版本见 `llvm_pass::LLVM_VERSION_MAJOR`；非标准 LLVM 安装路径需同时指定 `LLVM_CONFIG_PATH` 与对应 `LLVM_SYS_*_PREFIX`（示例见 [docs/building.md](docs/building.md)）。
-- 构建：`cargo build --release`（默认 llvm23）；切换版本用 `--no-default-features --features llvm<XX>`；Windows 使用 `llvm*-link` 特性。
+- 构建：`cargo build --release`（默认 llvm23）；切换版本用 `--no-default-features --features llvm<XX>`；`llvm*-link` 是链接模式，仅用于独立进程混淆 / 下游项目，不可用于加载进宿主 `rustc` / `clang` / `opt` 的插件。
 - `rs2ir` 被 `slice_obfuscation`、`resolve_declare`、`control_flow_entanglement`（谓词桩）、`control_flow_flattening`（PRNG helper）、`anti_disassembly`（模板）使用，要求 `[rust_toolchain] toolchain` 的 LLVM 主版本与插件一致；`stub_mem_builtins` 与需要 `-Z build-std` 回退的场景（目标标准库未安装或设置 `OLLVM_TEST_FORCE_BUILD_STD=1` 时启用；CI 的 Linux LLVM 21 任务保留全量 build-std 覆盖）还要求匹配工具链安装 `rust-src`（`stub_mem_builtins` 等内部编译路径会注入 `RUSTC_BOOTSTRAP=1`，stable 工具链亦可），缺组件时测试会提前失败并提示 `rustup component add rust-src`。未包含 `__TEST_TOOLCHAIN__` 占位符的纯 IR 测试不依赖匹配工具链；包含占位符的 IR 测试在展开配置时会探测并要求存在 LLVM 主版本匹配的工具链（其中调用 `rs2ir` 且触发 `-Z build-std` 回退的用例同样需要 `rust-src`）。
 - 工具链探测：`OLLVM_TEST_TOOLCHAIN` 优先级最高并校验 LLVM 主版本；未设置时由 `tests/common/toolchain.rs` 自动探测。
-- 平台限制：macOS **不要**设全局 `DYLD_LIBRARY_PATH`（`build.rs` 已写 LLVM rpath，避免干扰宿主 rustc）；Windows 无未解析符号机制，插件以 `llvm*-link` 静态链接 LLVM（CI 使用 `llvm21-link`），原生任务仅可跑 `--lib`；Windows 目标的加载型测试由 Linux / macOS 交叉测试与 WSL2 CI 任务（`albedollvm_wsl2` cfg，WSL2 内构建、真实 Windows 运行）覆盖。用户工程从 Linux / macOS / WSL2 交叉编译到 Windows 的步骤见 [docs/cross-compile-windows.md](docs/cross-compile-windows.md)。
+- 平台限制：macOS **不要**设全局 `DYLD_LIBRARY_PATH`（`build.rs` 已写 LLVM rpath，避免干扰宿主 rustc）；原生 Windows 宿主无法加载插件：不链接 LLVM 时 Windows 没有未解析符号解析机制，LLVM 符号无法解析；静态链接 LLVM 时插件内的 LLVM 副本与宿主 `rustc` / `clang` / `opt` 自带的 LLVM 构成双实例，会造成对象所有权与堆损坏。原生 Windows 任务仅运行 `cargo test --lib`（CI 使用 `llvm21-link` 满足 Windows 链接，不代表支持加载）；Windows 目标产物的测试由 Linux / macOS 交叉测试与 WSL2 CI 任务（`albedollvm_wsl2` cfg，WSL2 内构建、真实 Windows 运行）覆盖；`llvm*-link` 保留给独立进程混淆 / 下游项目使用。用户工程从 Linux / macOS / WSL2 交叉编译到 Windows 的步骤见 [docs/cross-compile-windows.md](docs/cross-compile-windows.md)。
 - Linux → Windows 交叉编译运行测试依赖 `wine` / `wine64` 与 MinGW-w64 链接器 `x86_64-w64-mingw32-gcc`（Debian / Ubuntu：`sudo apt-get install -y wine wine64 gcc-mingw-w64-x86-64`）；macOS → Windows 交叉编译测试依赖 Homebrew `mingw-w64` 与 Gcenx 提供的 x86_64 Wine（Homebrew 的 `wine-stable` cask 自 2026-09-01 起因 Gatekeeper 校验失败被禁用，`--no-quarantine` 已移除），Apple Silicon 还需 Rosetta 2。两类用例的目标三元组均为 `x86_64-pc-windows-gnu`，非对应平台通过文件级 `#![cfg(...)]` 跳过；CI Linux 任务安装 Wine / MinGW-w64，macOS 任务安装 `mingw-w64`、Rosetta 2 与 Gcenx Wine。
 
 本地分级验证（改动越靠近 Pass 本体或共享 `ir_utils`，验证层级越高）：
@@ -219,7 +219,7 @@ feat(conf)!: rename slice_obfuscation legacy threshold field
 
 提交 Bug Issue 时务必附带：
 
-- 启用的 Cargo 特性（`llvm21` / `llvm22` / `llvm23` / `llvm*-link`）及对应 LLVM 版本；
+- 启用的 Cargo 特性（`llvm21` / `llvm22` / `llvm23`，或独立进程 / 下游项目使用的 `llvm*-link`）及对应 LLVM 版本；
 - `rustc -vV`（含宿主 LLVM 主版本）与 `opt-<major> --version`、操作系统 / CPU 架构 / 目标三元组；
 - 目标 Pass 名（含短名）及完整的 `-C passes=` 参数；
 - 最小复现样本（精简 `.ll` 或最小 Cargo 工程）与脱敏后的 `ollvm.toml`（含 `OLLVM_CONFIG` 实际加载路径）；

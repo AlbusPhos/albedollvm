@@ -36,7 +36,7 @@
 
 - **BREAKING**：`[basic_block_split]`、`[control_flow_entanglement]` 与 `[control_flow_flattening]` 的 `skip_total_blocks`（含 `target_func` 规则覆盖）`0` 语义由「跳过所有非空函数」改为「无上限」；需要跳过全部函数时请改用 `target_func` 排除规则。`[mixed_boolean_arithmetic]` / `[affine_encoding]` 的 `skip_total_insts = 0` 仍表示跳过所有非空函数。
 - **BREAKING**：移除 `[mixed_boolean_arithmetic]` 与 `[affine_encoding]` 的 `min_bitwidth`（含 `target_func` 规则覆盖）。两个 Pass 不再提供位宽门控，直接覆盖各自支持的全部位宽：MBA 覆盖所有整数标量与整数向量元素位宽；仿射编码覆盖 `2..=128` 位标量整数与定长整数向量（可缩放向量与 `i1` 不编码）。请从配置中删除 `min_bitwidth`，否则 `deny_unknown_fields` 会导致整份配置解析失败并回退内置默认配置。
-- CI 的 Windows runner 升级至 `windows-2025`；原生 Windows 任务保持 `cargo test --lib`（静态链接 LLVM 的插件与宿主 LLVM 双实例，加载型测试不可行）。新增 WSL2 任务：在 WSL2 中加载 Linux 插件并交叉编译 `x86_64-pc-windows-gnu` 产物，再经 interop 在真实 Windows 上运行 e2e / stress 共 20 个 target。
+- CI 的 Windows runner 升级至 `windows-2025`；原生 Windows 宿主无法加载插件（不链接 LLVM 时符号无法解析；静态链接 LLVM 时与宿主 LLVM 构成双实例并堆损坏），原生 Windows 任务保持 `cargo test --lib`（`llvm21-link` 仅满足 Windows 链接，不代表支持加载）。新增 WSL2 任务：在 WSL2 中加载 Linux 插件并交叉编译 `x86_64-pc-windows-gnu` 产物，再经 interop 在真实 Windows 上运行 e2e / stress 共 20 个 target。
 - 文档明确项目不追求也不保证可复现构建：各 Pass 允许使用运行期随机源进行多态随机化，相同源码、配置与工具链的多次构建可能生成不同 IR 与二进制产物，且当前不提供 `seed` 配置；同时保留「集合遍历顺序不得依赖 `HashMap`/`HashSet` 随机迭代顺序」的实现约定。
 - **BREAKING**：所有配置结构统一启用 `deny_unknown_fields`，未知字段现在会导致整份配置解析失败并回退内置默认配置（此前部分配置段静默忽略未知字段）；请清理拼写错误或失效字段。
 - 测试 harness：嵌套 Cargo 构建统一启用 `--locked`；rustflags 改用 `CARGO_ENCODED_RUSTFLAGS` 传递并保留宿主 flags；`opt` / 插件构建 / 端到端构建 / `cargo clean` 增加超时与输出尾部诊断；target 缓存加入覆盖构建参数与配置文件内容哈希的 `.config_stamp` 失效机制；`remove_leak` 与 `rust_remove_panic` 的 Cargo e2e / stress / 交叉测试改用自包含内联 TOML 配置。

@@ -70,7 +70,7 @@ Cargo 目标名统一为 `<pass>_<layer>_<scenario>`；场景配置就近内联�
 - 插件在 WSL2 的 Linux rustc 中加载，目标为 `x86_64-pc-windows-gnu`；与 Wine 交叉测试不同，产物通过 `OLLVM_TEST_WINDOWS_RUNNER=interop` 交给**真实 Windows** 执行（`cmd.exe` + 文件重定向，规避 WSL interop 的管道 EOF 与路径问题）。
 - 产物先复制到 `OLLVM_TEST_WINDOWS_STAGE_DIR` 指定的 Windows 可见目录；MinGW 运行库（`libstdc++-6.dll` 等）由 harness 通过 `x86_64-w64-mingw32-g++ -print-file-name=` 查询并自动复制到产物目录。
 - e2e 用例以对应 Linux 交叉用例为基线（含 PE 静态断言），stress 用例复用各 Pass 的 `test_cargo_stress.rs` 配置并显式传入 Windows GNU 目标。
-- 该层验证 **Windows 目标产物**的运行期语义，不验证 Windows 宿主的插件加载（原生 Windows 任务仍只运行 `--lib`）；原生 Windows 上 `run_opt` / `get_plugin_dylib` 会直接给出错误与指引，而不是尝试加载插件。
+- 该层验证 **Windows 目标产物**的运行期语义，不验证 Windows 宿主的插件加载：原生 Windows 宿主无法加载插件（不链接 LLVM 时符号无法解析；静态链接 LLVM 时与宿主 LLVM 构成双实例并堆损坏），原生 Windows 任务仍只运行 `--lib`，`llvm*-link` 仅保留给独立进程混淆 / 下游项目使用（见 [Windows 交叉编译指南](cross-compile-windows.md)）；原生 Windows 上 `run_opt` / `get_plugin_dylib` 会直接给出错误与指引，而不是尝试加载插件。
 - CI 任务 `WSL2 test windows-2025` 在 `windows-2025` 镜像上导入 Ubuntu 24.04 WSL2 发行版并运行；可在提交信息中使用 `[TEST_PASSES ...]` 缩小到对应 Pass。
 
 ## 工具链自动探测与 LLVM 版本

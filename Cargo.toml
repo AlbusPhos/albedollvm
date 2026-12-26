@@ -49,6 +49,16 @@ debug = 0
 lto = true
 codegen-units = 1
 
+[features]
+default = ["llvm23"]
+llvm21 = ["llvm-pass/llvm21"]
+llvm22 = ["llvm-pass/llvm22"]
+llvm23 = ["llvm-pass/llvm23"]
+# 链接模式（llvm-sys 正常链接 LLVM）：供独立进程混淆 / 下游项目使用，不可用于加载进宿主 rustc / opt 的插件
+llvm21-link = ["llvm-pass/llvm21-link"]
+llvm22-link = ["llvm-pass/llvm22-link"]
+llvm23-link = ["llvm-pass/llvm23-link"]
+
 
 
 # 测试按 Pass 分组维护：tests/passes/<pass>/test_<layer>_<scenario>.rs
@@ -941,14 +951,3 @@ path = "tests/passes/mixed_boolean_arithmetic/test_cargo_cross_windows_wsl2_x86_
 [[test]]
 name = "toolchain_rules"
 path = "tests/toolchain_rules.rs"
-
-
-[features]
-default = ["llvm23"]
-llvm21 = ["llvm-pass/llvm21"]
-llvm22 = ["llvm-pass/llvm22"]
-llvm23 = ["llvm-pass/llvm23"]
-# 链接模式选择器（llvm-sys 正常链接 LLVM）：Windows CI 使用
-llvm21-link = ["llvm-pass/llvm21-link"]
-llvm22-link = ["llvm-pass/llvm22-link"]
-llvm23-link = ["llvm-pass/llvm23-link"]

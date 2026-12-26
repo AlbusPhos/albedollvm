@@ -67,7 +67,8 @@ jobs:
         uses: EmbarkStudios/cargo-deny-action@v2
 
   # 平台矩阵：Linux 覆盖 LLVM 21/22/23；Windows 使用官方 clang+llvm
-  # 21.1.8 MSVC 归档（带 llvm-config.exe）与 llvm21-link 静态链接模式；
+  # 21.1.8 MSVC 归档（带 llvm-config.exe）与 llvm21-link 链接模式做原生编译检查
+  # （原生 Windows 无法加载插件，llvm21-link 只为满足 Windows 链接）；
   # macOS check 为 LLVM 21、Full test 为 LLVM 23（与宿主 rustc 对齐）。
   check:
     name: check/clippy ${{ matrix.os }} LLVM ${{ matrix.llvm }}
@@ -347,9 +348,10 @@ jobs:
           fi
           cargo test "${args[@]}"
 
-      # 原生 Windows 上插件静态链接的 LLVM 与宿主 rustc/opt 的 LLVM 是双实例，
-      # 加载型测试会堆损坏；这里只跑 lib 单测（含 rs2ir），
-      # Windows 目标的交叉构建与真机运行由 WSL2 任务覆盖。
+      # 原生 Windows 无法加载插件（不链接 LLVM 时符号无法解析；链接时与宿主 rustc/opt
+      # 的 LLVM 构成双实例并堆损坏）；这里只跑 lib 单测（含 rs2ir），并使用
+      # llvm21-link 满足 Windows 链接；Windows 目标产物由 Linux/macOS Wine 交叉测试
+      # 与 WSL2 任务共同覆盖（真机运行由 WSL2 interop 覆盖）。
       - name: cargo test (Windows lib only)
         if: runner.os == 'Windows' && needs.prepare.outputs.scoped != 'true'
         run: cargo test --lib --no-default-features --features "${{ matrix.cargo_feature }}" --locked

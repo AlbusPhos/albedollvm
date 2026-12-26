@@ -79,7 +79,7 @@ OLLVM_CONFIG=/path/to/ollvm.toml \
 
 ### 交叉编译到 Windows
 
-支持从 Linux、macOS 或 WSL2 交叉编译到 `x86_64-pc-windows-gnu`。原生 Windows 宿主不能可靠加载插件；WSL2 属于 Linux 宿主环境。完整步骤、配置与已知限制见 [Windows 交叉编译指南](docs/cross-compile-windows.md)。
+支持从 Linux、macOS 或 WSL2 交叉编译到 `x86_64-pc-windows-gnu`。原生 Windows 宿主无法加载插件（不链接 LLVM 时符号无法解析；静态链接 LLVM 时与宿主 `rustc` / `clang` / `opt` 的 LLVM 构成双实例并导致堆损坏）；WSL2 属于 Linux 宿主环境。完整步骤、配置与已知限制见 [Windows 交叉编译指南](docs/cross-compile-windows.md)。
 
 ## 文档
 
